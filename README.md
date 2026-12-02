@@ -307,7 +307,8 @@ node --import @oxc-node/core/register --test
 ```
 
 The register entry point installs both the ESM loader hooks and a CommonJS
-transform hook.
+transform hook. From CommonJS, `require("@oxc-node/core/register")` works on
+Node.js 22.12 and later, and installs the same hooks.
 
 ## Configuration
 
