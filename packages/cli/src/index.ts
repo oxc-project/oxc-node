@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { fileURLToPath } from "node:url";
 import process from "node:process";
 
 import { Builtins, Cli, Command, Option, Usage } from "clipanion";
@@ -9,6 +10,7 @@ import { runChild, usesNodeWatch } from "./run.js";
 import { runWatch } from "./watch/command.js";
 
 const [node, app, ...stdArgs] = process.argv;
+const replPath = fileURLToPath(new URL(`./repl.js`, import.meta.url));
 
 class MainCommand extends Command {
   static paths = [[]];
@@ -45,9 +47,12 @@ class MainCommand extends Command {
       this.args.push(`--help`);
     }
     const register = import.meta.resolve("@oxc-node/core/register");
-    // With no args this is the REPL. oxnode exits from `runChild` the way the child did.
+    // With no args and a terminal this is the REPL, which removes the types from each input.
+    // Without a terminal Node.js runs stdin as a script, as before.
+    const args = this.args.length === 0 && process.stdin.isTTY ? [replPath] : this.args;
+    // oxnode exits from `runChild` the way the child did.
     return new Promise<never>(() => {
-      runChild(`node`, [`--enable-source-maps`, `--import`, register, ...this.args], {
+      runChild(`node`, [`--enable-source-maps`, `--import`, register, ...args], {
         nodeWatch: usesNodeWatch(this.args),
       });
     });
