@@ -1099,10 +1099,12 @@
     "./regenerator/": "./regenerator/",
     "./regenerator/*.js": "./regenerator/*.js",
     "./register": {
-      "import": "./register.mjs"
+      "import": "./register.mjs",
+      "default": "./register.mjs"
     },
     "./register.mjs": {
-      "import": "./register.mjs"
+      "import": "./register.mjs",
+      "default": "./register.mjs"
     },
     "./signal-ack": {
       "types": "./signal-ack.d.mts",

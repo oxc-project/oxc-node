@@ -42,9 +42,12 @@ const packageJsonExports = {
   },
   "./register": {
     import: "./register.mjs",
+    // `default` for require(esm): `require("@oxc-node/core/register")` from CommonJS.
+    default: "./register.mjs",
   },
   "./register.mjs": {
     import: "./register.mjs",
+    default: "./register.mjs",
   },
   "./signal-ack": {
     types: "./signal-ack.d.mts",
