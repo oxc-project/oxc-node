@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 import { HAS_PTY, runInPty } from "./helpers/pty.js";
@@ -12,7 +12,10 @@ import { HAS_PTY, runInPty } from "./helpers/pty.js";
  * removed from each input (issue #931). These tests run that file with piped input, which
  * is a REPL as well: Node.js treats piped stdin as a script only when no REPL is asked for.
  */
-const register = fileURLToPath(new URL("../../core/register.mjs", import.meta.url));
+// A file URL: on Windows `--import` reads an absolute path such as `D:\\...` as a URL scheme.
+const register = pathToFileURL(
+  fileURLToPath(new URL("../../core/register.mjs", import.meta.url)),
+).href;
 const repl = fileURLToPath(new URL("../../cli/dist/repl.js", import.meta.url));
 
 function run(input: string, args: string[] = [repl]): { stdout: string; stderr: string } {
@@ -22,7 +25,20 @@ function run(input: string, args: string[] = [repl]): { stdout: string; stderr: 
     env: { ...process.env, NODE_OPTIONS: undefined, OXC_LOG: undefined, NODE_DISABLE_COLORS: "1" },
   });
   expect(result.error, result.error?.message).toBeFalsy();
-  return { stdout: result.stdout, stderr: result.stderr };
+  return { stdout: result.stdout, stderr: stripNodeWarnings(result.stderr) };
+}
+
+// The `test-wasi` job loads the WASI binding, so every subprocess prints Node.js'
+// `ExperimentalWarning: WASI is an experimental feature`. Keep every other line.
+function stripNodeWarnings(stderr: string): string {
+  return stderr
+    .split("\n")
+    .filter(
+      (line) =>
+        !line.includes("ExperimentalWarning") && !line.includes("Use `node --trace-warnings"),
+    )
+    .join("\n")
+    .trim();
 }
 
 test("the REPL of plain Node.js cannot read a type annotation", () => {
@@ -77,32 +93,63 @@ test("the REPL stays sloppy mode and still reports a plain syntax error", () => 
 describe.skipIf(!HAS_PTY)("in a terminal", () => {
   const home = mkdtempSync(join(tmpdir(), "oxc-node-repl-"));
   afterAll(() => rmSync(home, { force: true, recursive: true }));
+  const cli = fileURLToPath(new URL("../../cli/dist/index.js", import.meta.url));
+
+  function oxnode(steps: Parameters<typeof runInPty>[1], env: Record<string, string> = {}) {
+    return runInPty([process.execPath, cli], steps, {
+      cwd: home,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: undefined,
+        OXC_LOG: undefined,
+        NO_COLOR: "1",
+        // Not the history file of the person who runs the tests.
+        NODE_REPL_HISTORY: "",
+        HOME: home,
+        // oxnode runs `node` from PATH: make it the one running the tests.
+        PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+        ...env,
+      },
+    });
+  }
 
   test("`oxnode` with no args reads TypeScript", async () => {
-    const cli = fileURLToPath(new URL("../../cli/dist/index.js", import.meta.url));
-    const run = await runInPty(
-      [process.execPath, cli],
-      [
-        { wait: "> ", send: "const n: number = 41\r" },
-        { wait: "> ", send: "n + 1\r" },
-        { wait: "42", send: ".exit\r" },
-      ],
-      {
-        cwd: home,
-        env: {
-          ...process.env,
-          NODE_OPTIONS: undefined,
-          OXC_LOG: undefined,
-          NO_COLOR: "1",
-          // Not the history file of the person who runs the tests.
-          NODE_REPL_HISTORY: "",
-          HOME: home,
-          // oxnode runs `node` from PATH: make it the one running the tests.
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
-        },
-      },
-    );
+    const run = await oxnode([
+      { wait: "> ", send: "const n: number = 41\r" },
+      { wait: "> ", send: "n + 1\r" },
+      { wait: "42", send: ".exit\r" },
+    ]);
     expect(run, run.out).toMatchObject({ code: 0, signal: null, done: 3 });
     expect(run.out).not.toContain("SyntaxError");
+  });
+
+  test("the history file keeps as many entries as `node` keeps", async () => {
+    // The REPL module keeps 30 entries unless told otherwise, and `node` keeps 1000. The file is
+    // shared with `node`, so keeping 30 would cut it down each time `oxnode` starts.
+    const file = join(home, "history");
+    const saved = Array.from({ length: 80 }, (_, i) => `saved${i}`);
+    writeFileSync(file, saved.join("\n") + "\n");
+    const run = await oxnode(
+      [
+        { wait: "> ", send: "1 + 1\r" },
+        { wait: "2", send: ".exit\r" },
+      ],
+      {
+        NODE_REPL_HISTORY: file,
+      },
+    );
+    expect(run, run.out).toMatchObject({ code: 0, signal: null, done: 2 });
+    const kept = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    expect(kept).toEqual(expect.arrayContaining(saved));
+    expect(kept).toContain("1 + 1");
+  });
+
+  test("`.exit` ends oxnode while a timer is still active", async () => {
+    // `node` exits the process when its REPL closes, so an open handle does not keep it running.
+    const run = await oxnode([
+      { wait: "> ", send: "const t: NodeJS.Timeout = setInterval(() => {}, 1000)\r" },
+      { wait: "> ", send: ".exit\r" },
+    ]);
+    expect(run, run.out).toMatchObject({ code: 0, signal: null, done: 2, timedOut: false });
   });
 });

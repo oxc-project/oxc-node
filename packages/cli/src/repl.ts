@@ -31,9 +31,21 @@ export function stripTypes(code: string): Input {
   }
 }
 
+/** The history size of `node`: NODE_REPL_HISTORY_SIZE, or 1000. The REPL module keeps 30. */
+function historySize(): number {
+  const size = Number(process.env.NODE_REPL_HISTORY_SIZE);
+  return size > 0 ? size : 1000;
+}
+
 export function startRepl(): repl.REPLServer {
   // The options that `node` itself starts its REPL with: Ctrl+C ends a loop, not the REPL.
-  const server = repl.start({ useGlobal: true, breakEvalOnSigint: true });
+  // `historySize` goes on to the readline interface; the REPL types do not list it.
+  const options: repl.ReplOptions & { historySize: number } = {
+    useGlobal: true,
+    breakEvalOnSigint: true,
+    historySize: historySize(),
+  };
+  const server = repl.start(options);
   const nodeEval = server.eval;
   // `eval` is read-only in the types. The REPL reads it for each input.
   (server as { eval: repl.REPLEval }).eval = (code, context, filename, callback) => {
@@ -54,4 +66,14 @@ if (replServer.terminal) {
   if (file !== "") {
     replServer.setupHistory(file, () => {});
   }
+  // As `node` does, `.exit` and Ctrl+D end the process, even with a timer or a server still open,
+  // once the history is written. `historyManager.isFlushing` is Node.js 24+, `_flushing` before.
+  replServer.on("exit", () => {
+    const state = replServer as { historyManager?: { isFlushing?: boolean }; _flushing?: boolean };
+    if (state.historyManager?.isFlushing ?? state._flushing) {
+      replServer.once("flushHistory", () => process.exit());
+      return;
+    }
+    process.exit();
+  });
 }
