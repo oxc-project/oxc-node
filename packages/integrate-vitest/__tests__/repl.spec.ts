@@ -159,9 +159,21 @@ test("a block comment after a typed declaration can span lines", () => {
 });
 
 test("an unterminated quote is still an error, as it is in Node.js", () => {
-  // Only a template literal and a block comment go on over more lines.
+  // A quote that ends in the middle of a line is an error. A backslash at the end of the line
+  // is a continuation, and is covered below.
   const { stdout } = run("const s: string = 'abc\n");
   expect(stdout).toContain("SyntaxError");
+});
+
+test("a typed string can continue after a line-ending backslash", () => {
+  // Node.js reads a \\ at the end of a line as a continuation, so the next line closes the string.
+  const plain = run("const s = 'hello\\\nworld'\ns\n", ["--interactive"]);
+  expect(plain.stdout + plain.stderr).toContain("'helloworld'");
+  expect(plain.stdout + plain.stderr).not.toContain("SyntaxError");
+  const { stdout, stderr } = run("const s: string = 'hello\\\nworld'\ns\n");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("'helloworld'");
+  expect(stdout).not.toContain("SyntaxError");
 });
 
 test("NODE_REPL_MODE=strict starts a strict REPL, as in `node`", () => {

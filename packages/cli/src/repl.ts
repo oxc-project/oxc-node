@@ -106,9 +106,9 @@ export function stripTypes(code: string): Input {
 }
 
 // An error at the end of the input, as `function f(a: number) {` has, or one from a template literal
-// or a block comment that is still open: the next line closes it. oxc reports the last two by
-// their token, not by `EOF`, so the input itself says whether one is open. An unfinished quote is
-// an error, as it is in Node.js.
+// or a block comment that is still open, or a string that ends in a line-continuation backslash:
+// the next line closes it. oxc reports these by their token, not by `EOF`, so the input itself
+// says whether one is open. An unfinished quote that is not a continuation is an error, as in Node.js.
 function isUnfinished(message: string, code: string): boolean {
   if (message.includes("but found `EOF`")) {
     return true;
@@ -116,7 +116,8 @@ function isUnfinished(message: string, code: string): boolean {
   return /Unterminated|Unexpected token/.test(message) && endsInTemplateOrComment(code);
 }
 
-// Whether the input ends inside a template literal, in the `${ }` of one, or in a block comment.
+// Whether the input ends inside a template literal, in the `${ }` of one, in a block comment,
+// or in a string that is still open after a line-continuation backslash.
 function endsInTemplateOrComment(code: string): boolean {
   // One entry for each `{` that is open: true when it is the `${` of a template literal.
   const braces: boolean[] = [];
@@ -136,11 +137,32 @@ function endsInTemplateOrComment(code: string): boolean {
     } else if (char === "`") {
       template = true;
     } else if (char === '"' || char === "'") {
-      // A quote ends at its own end or at the end of the line.
-      for (i++; i < code.length && code[i] !== char && code[i] !== "\n"; i++) {
+      // A quote ends at its own end or at the end of the line. A backslash at the end of
+      // the line is a continuation, as in Node.js, so the string stays open.
+      let continued = false;
+      for (i++; i < code.length; i++) {
         if (code[i] === "\\") {
           i++;
+          if (i >= code.length) {
+            return true;
+          }
+          if (code[i] === "\r" && code[i + 1] === "\n") {
+            i++;
+          }
+          if (code[i] === "\n" || code[i] === "\r") {
+            continued = true;
+          }
+          continue;
         }
+        if (code[i] === char) {
+          break;
+        }
+        if (code[i] === "\n") {
+          break;
+        }
+      }
+      if (i >= code.length && continued) {
+        return true;
       }
     } else if (char === "/" && code[i + 1] === "/") {
       const end = code.indexOf("\n", i);
