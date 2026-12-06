@@ -26,6 +26,8 @@ function run(
   const result = spawnSync(process.execPath, ["--import", register, ...args], {
     input,
     encoding: "utf8",
+    // A hang is a failure of the test, not of the run.
+    timeout: 30_000,
     env: {
       ...process.env,
       NODE_OPTIONS: undefined,
@@ -93,6 +95,23 @@ test("a function with types can span lines", () => {
   expect(stderr).toBe("");
   expect(stdout).toContain("42");
   expect(stdout).not.toContain("SyntaxError");
+});
+
+test("many comments before the input do not slow the REPL down", () => {
+  // The check for a "use strict" directive reads the comments that come first. It must read them
+  // once: 28 adjacent comments took seconds, and more of them would hang the REPL.
+  for (const comments of ["/**/".repeat(40), "// note\n".repeat(200), "/* a */ ".repeat(500)]) {
+    const start = performance.now();
+    const { stdout, stderr } = run(`${comments}1 + 1\n`);
+    expect(performance.now() - start).toBeLessThan(10_000);
+    expect(stderr).toBe("");
+    expect(stdout).toContain("2");
+  }
+  // The directive after many comments is still found.
+  const start = performance.now();
+  const { stdout, stderr } = run(`${"/**/".repeat(40)}"use strict"; replLeak = 1\n`);
+  expect(performance.now() - start).toBeLessThan(10_000);
+  expect(stdout + stderr).toContain("ReferenceError: replLeak is not defined");
 });
 
 test("a block that starts with a brace and has types runs as a block", () => {

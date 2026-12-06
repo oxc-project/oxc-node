@@ -12,17 +12,68 @@ const USE_STRICT = /^"use strict";\n/;
 
 // Whether the input starts with a "use strict" directive of its own: the directive prologue is
 // the string statements at the start, and the first of them that reads `use strict` counts.
-const DIRECTIVE =
-  /(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:"([^"\\\n]*)"|'([^'\\\n]*)')(?:[ \t]*;|[ \t]*(?:\n|$)(?!\s*[-+*%.[(,?=<>&|^]))/y;
-
+// It reads the input once from the start, so the time grows with the length of the input.
 function hasUseStrict(code: string): boolean {
-  DIRECTIVE.lastIndex = 0;
-  for (let match = DIRECTIVE.exec(code); match; match = DIRECTIVE.exec(code)) {
-    if ((match[1] ?? match[2]) === "use strict") {
+  let i = 0;
+  for (;;) {
+    i = skipTrivia(code, i);
+    const quote = code[i];
+    if (quote !== '"' && quote !== "'") {
+      return false;
+    }
+    // A string with an escape or a line break is not the directive `use strict`.
+    const end = code.indexOf(quote, i + 1);
+    if (end < 0) {
+      return false;
+    }
+    const value = code.slice(i + 1, end);
+    if (value.includes("\\") || value.includes("\n")) {
+      return false;
+    }
+    i = endOfStatement(code, end + 1);
+    if (i < 0) {
+      return false;
+    }
+    if (value === "use strict") {
       return true;
     }
   }
-  return false;
+}
+
+// The index after the white space and the comments that start at `i`.
+function skipTrivia(code: string, i: number): number {
+  while (i < code.length) {
+    if (/\s/.test(code[i])) {
+      i++;
+    } else if (code.startsWith("//", i)) {
+      const end = code.indexOf("\n", i);
+      i = end < 0 ? code.length : end + 1;
+    } else if (code.startsWith("/*", i)) {
+      const end = code.indexOf("*/", i + 2);
+      i = end < 0 ? code.length : end + 2;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+// The index after a string statement that ends at `i`, or -1 when the string goes on as part of an
+// expression, as in `"a" + b` or a call on the next line.
+function endOfStatement(code: string, i: number): number {
+  while (code[i] === " " || code[i] === "\t" || code[i] === "\r") {
+    i++;
+  }
+  if (code[i] === ";") {
+    return i + 1;
+  }
+  if (i >= code.length) {
+    return i;
+  }
+  if (code[i] === "\n" && !"-+*%.[(,?=<>&|^".includes(code[skipTrivia(code, i)] ?? "")) {
+    return i + 1;
+  }
+  return -1;
 }
 
 type Input = { code: string } | { incomplete: true };
