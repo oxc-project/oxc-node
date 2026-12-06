@@ -292,7 +292,7 @@ importers:
         version: 2.5.0
       postgres:
         specifier: ^4.0.0
-        version: 4.1.1
+        version: 4.2.0
       react:
         specifier: ^19.2.8
         version: 19.3.1
@@ -3619,8 +3619,8 @@ packages:
     resolution: {integrity: sha512-zkd+e9S1AQHhmaBKye9zlFHWjOwVgqXl1q3ECYy8561K7qxR2cREf/STLskulBFd78k6AOFeA+ff1TtEzk9bAA==}
     engines: {node: ^10 || ^12 || >=14}
 
-  postgres@4.1.1:
-    resolution: {integrity: sha512-1kJDojqNZC+iTHHXh6eif0J98LUtyLAePe/qkW1GK35eh2JixlsAiIKq3FGI+xqI+SUGTNodzf7TScVeIIyUug==}
+  postgres@4.2.0:
+    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
     engines: {node: '>=18'}
 
   pretty-format@27.5.1:
@@ -7243,7 +7243,7 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.2
 
-  postgres@4.1.1: {}
+  postgres@4.2.0: {}
 
   pretty-format@27.5.1:
     dependencies:
