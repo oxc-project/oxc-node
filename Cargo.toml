@@ -93,10 +93,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # `optional` + `dep:` in the `napi` feature keeps embedders
 # (`default-features = false`) from compiling mimalloc for a
 # `#[global_allocator]` that can never be declared under them.
-mimalloc-safe = { version = "0.1", features = ["skip_collect_on_exit"], optional = true }
+mimalloc-safe = { version = "0.2", features = ["skip_collect_on_exit"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-mimalloc-safe = { version = "0.1", features = [
+mimalloc-safe = { version = "0.2", features = [
   "skip_collect_on_exit",
   "local_dynamic_tls",
 ], optional = true }
