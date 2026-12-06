@@ -48,16 +48,80 @@ export function stripTypes(code: string): Input {
     }
   }
   // Node.js cannot tell that such an input is unfinished, as it fails on the first type.
-  if (failure instanceof Error && failure.message.includes("but found `EOF`")) {
+  if (failure instanceof Error && isUnfinished(failure.message, code)) {
     return { incomplete: true };
   }
   return { code };
+}
+
+// An error at the end of the input, as `function f(a: number) {` has, or one from a template literal
+// or a block comment that is still open: the next line closes it. oxc reports the last two by
+// their token, not by `EOF`, so the input itself says whether one is open. An unfinished quote is
+// an error, as it is in Node.js.
+function isUnfinished(message: string, code: string): boolean {
+  if (message.includes("but found `EOF`")) {
+    return true;
+  }
+  return /Unterminated|Unexpected token/.test(message) && endsInTemplateOrComment(code);
+}
+
+// Whether the input ends inside a template literal, in the `${ }` of one, or in a block comment.
+function endsInTemplateOrComment(code: string): boolean {
+  // One entry for each `{` that is open: true when it is the `${` of a template literal.
+  const braces: boolean[] = [];
+  let template = false;
+  for (let i = 0; i < code.length; i++) {
+    const char = code[i];
+    if (template) {
+      if (char === "\\") {
+        i++;
+      } else if (char === "`") {
+        template = false;
+      } else if (char === "$" && code[i + 1] === "{") {
+        braces.push(true);
+        template = false;
+        i++;
+      }
+    } else if (char === "`") {
+      template = true;
+    } else if (char === '"' || char === "'") {
+      // A quote ends at its own end or at the end of the line.
+      for (i++; i < code.length && code[i] !== char && code[i] !== "\n"; i++) {
+        if (code[i] === "\\") {
+          i++;
+        }
+      }
+    } else if (char === "/" && code[i + 1] === "/") {
+      const end = code.indexOf("\n", i);
+      if (end < 0) {
+        break;
+      }
+      i = end;
+    } else if (char === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      if (end < 0) {
+        return true;
+      }
+      i = end + 1;
+    } else if (char === "{") {
+      braces.push(false);
+    } else if (char === "}" && braces.pop()) {
+      template = true;
+    }
+  }
+  return template || braces.includes(true);
 }
 
 /** The history size of `node`: NODE_REPL_HISTORY_SIZE, or 1000. The REPL module keeps 30. */
 function historySize(): number {
   const size = Number(process.env.NODE_REPL_HISTORY_SIZE);
   return size > 0 ? size : 1000;
+}
+
+/** The mode that NODE_REPL_MODE asks for, as `node` reads it: `strict`, or sloppy mode. */
+function replMode(): typeof repl.REPL_MODE_STRICT | typeof repl.REPL_MODE_SLOPPY {
+  const mode = process.env.NODE_REPL_MODE?.trim().toLowerCase();
+  return mode === "strict" ? repl.REPL_MODE_STRICT : repl.REPL_MODE_SLOPPY;
 }
 
 export function startRepl(): repl.REPLServer {
@@ -67,6 +131,7 @@ export function startRepl(): repl.REPLServer {
     useGlobal: true,
     breakEvalOnSigint: true,
     historySize: historySize(),
+    replMode: replMode(),
   };
   const server = repl.start(options);
   const nodeEval = server.eval;

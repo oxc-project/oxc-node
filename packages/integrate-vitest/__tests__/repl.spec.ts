@@ -18,11 +18,22 @@ const register = pathToFileURL(
 ).href;
 const repl = fileURLToPath(new URL("../../cli/dist/repl.js", import.meta.url));
 
-function run(input: string, args: string[] = [repl]): { stdout: string; stderr: string } {
+function run(
+  input: string,
+  args: string[] = [repl],
+  env: Record<string, string> = {},
+): { stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, ["--import", register, ...args], {
     input,
     encoding: "utf8",
-    env: { ...process.env, NODE_OPTIONS: undefined, OXC_LOG: undefined, NODE_DISABLE_COLORS: "1" },
+    env: {
+      ...process.env,
+      NODE_OPTIONS: undefined,
+      OXC_LOG: undefined,
+      NODE_REPL_MODE: undefined,
+      NODE_DISABLE_COLORS: "1",
+      ...env,
+    },
   });
   expect(result.error, result.error?.message).toBeFalsy();
   return { stdout: result.stdout, stderr: stripNodeWarnings(result.stderr) };
@@ -105,6 +116,46 @@ test('a "use strict" that the user wrote stays', () => {
   const { stdout } = run(`"use strict"; var a: number = 1\nreplLeak = 2\n`);
   expect(stdout).toContain("2");
   expect(stdout).not.toContain("ReferenceError");
+});
+
+test("a typed template literal can span lines", () => {
+  const { stdout, stderr } = run("const message: string = `hello\nworld`\nmessage\n");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("'hello\\nworld'");
+  expect(stdout).not.toContain("SyntaxError");
+});
+
+test("a template literal with an open `${` can span lines", () => {
+  const { stdout, stderr } = run("const n: number = 1\nconst t: string = `a${\nn + 1}b`\nt\n");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("'a2b'");
+  expect(stdout).not.toContain("SyntaxError");
+});
+
+test("a block comment after a typed declaration can span lines", () => {
+  const { stdout, stderr } = run("const a: number = 7 /* the first line\n and the last */\na\n");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("7");
+  expect(stdout).not.toContain("SyntaxError");
+});
+
+test("an unterminated quote is still an error, as it is in Node.js", () => {
+  // Only a template literal and a block comment go on over more lines.
+  const { stdout } = run("const s: string = 'abc\n");
+  expect(stdout).toContain("SyntaxError");
+});
+
+test("NODE_REPL_MODE=strict starts a strict REPL, as in `node`", () => {
+  const plain = run("replModeLeak = 1\n", ["--interactive"], { NODE_REPL_MODE: "strict" });
+  expect(plain.stdout + plain.stderr).toContain("ReferenceError: replModeLeak is not defined");
+  const { stdout, stderr } = run("replModeLeak = 1\n", [repl], { NODE_REPL_MODE: "strict" });
+  expect(stdout + stderr).toContain("ReferenceError: replModeLeak is not defined");
+  // Without it, or with `sloppy`, the REPL stays sloppy mode.
+  for (const mode of [undefined, "sloppy"]) {
+    const sloppy = run("replModeLeak2 = 1\n", [repl], mode ? { NODE_REPL_MODE: mode } : {});
+    expect(sloppy.stdout).toContain("1");
+    expect(sloppy.stdout).not.toContain("ReferenceError");
+  }
 });
 
 test("the REPL stays sloppy mode and still reports a plain syntax error", () => {
