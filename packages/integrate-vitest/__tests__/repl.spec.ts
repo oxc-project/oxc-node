@@ -84,6 +84,29 @@ test("a function with types can span lines", () => {
   expect(stdout).not.toContain("SyntaxError");
 });
 
+test("a block that starts with a brace and has types runs as a block", () => {
+  // `{ ... }` is first read as an object, which cannot hold a statement. The block is then read as it is.
+  const { stdout, stderr } = run("{ const n: number = 1; console.log(n) }\n");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("1");
+  expect(stdout).not.toContain("SyntaxError");
+});
+
+test('a "use strict" that the user wrote stays', () => {
+  // Node.js runs the input in strict mode, so the undeclared name is an error and not a global.
+  for (const directive of [`"use strict"`, `'use strict'`, `"use asm"; "use strict"`]) {
+    const input = `${directive}; replLeak = 1\n`;
+    const plain = run(input, ["--interactive"]);
+    expect(plain.stdout + plain.stderr).toContain("ReferenceError: replLeak is not defined");
+    const { stdout, stderr } = run(input);
+    expect(stdout + stderr, directive).toContain("ReferenceError: replLeak is not defined");
+  }
+  // The directive is for that input only: the next one is sloppy mode again.
+  const { stdout } = run(`"use strict"; var a: number = 1\nreplLeak = 2\n`);
+  expect(stdout).toContain("2");
+  expect(stdout).not.toContain("ReferenceError");
+});
+
 test("the REPL stays sloppy mode and still reports a plain syntax error", () => {
   const { stdout } = run("undeclared = 5\nconst = 1\n");
   expect(stdout).toContain("5");

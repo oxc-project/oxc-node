@@ -6,8 +6,24 @@ import { join } from "node:path";
 import process from "node:process";
 import repl from "node:repl";
 
-// Every file that `transform` prints starts with this line. The REPL runs sloppy mode.
+// Every file that `transform` prints starts with this line, also when the input has none.
+// The REPL runs sloppy mode, so the line goes unless the user wrote the directive.
 const USE_STRICT = /^"use strict";\n/;
+
+// Whether the input starts with a "use strict" directive of its own: the directive prologue is
+// the string statements at the start, and the first of them that reads `use strict` counts.
+const DIRECTIVE =
+  /(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:"([^"\\\n]*)"|'([^'\\\n]*)')(?:[ \t]*;|[ \t]*(?:\n|$)(?!\s*[-+*%.[(,?=<>&|^]))/y;
+
+function hasUseStrict(code: string): boolean {
+  DIRECTIVE.lastIndex = 0;
+  for (let match = DIRECTIVE.exec(code); match; match = DIRECTIVE.exec(code)) {
+    if ((match[1] ?? match[2]) === "use strict") {
+      return true;
+    }
+  }
+  return false;
+}
 
 type Input = { code: string } | { incomplete: true };
 
@@ -19,16 +35,23 @@ type Input = { code: string } | { incomplete: true };
 export function stripTypes(code: string): Input {
   // Node.js reads `{ a: 1 }` as an object, not as a block. `transform` would print a block.
   const asObject = /^\s*\{/.test(code) && !/;\s*$/.test(code);
-  try {
-    const out = transform("repl.ts", asObject ? `(${code.trim()})` : code);
-    return { code: out.source().replace(USE_STRICT, "") };
-  } catch (error) {
-    // Node.js cannot tell that such an input is unfinished, as it fails on the first type.
-    if (error instanceof Error && error.message.includes("but found `EOF`")) {
-      return { incomplete: true };
+  // An object is read first. A pasted block such as `{ const n: number = 1 }` is not an object,
+  // so it is read as it is next.
+  const sources = asObject ? [`(${code.trim()})`, code] : [code];
+  let failure: unknown;
+  for (const source of sources) {
+    try {
+      const out = transform("repl.ts", source).source();
+      return { code: hasUseStrict(source) ? out : out.replace(USE_STRICT, "") };
+    } catch (error) {
+      failure = error;
     }
-    return { code };
   }
+  // Node.js cannot tell that such an input is unfinished, as it fails on the first type.
+  if (failure instanceof Error && failure.message.includes("but found `EOF`")) {
+    return { incomplete: true };
+  }
+  return { code };
 }
 
 /** The history size of `node`: NODE_REPL_HISTORY_SIZE, or 1000. The REPL module keeps 30. */
