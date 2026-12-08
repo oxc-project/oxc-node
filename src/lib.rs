@@ -18,14 +18,15 @@ use oxc::{
     allocator::{Allocator, CloneIn, TakeIn},
     ast::{
         ast::{
-            Argument, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
-            AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetRest,
-            AwaitExpression, BindingPattern, BindingRestElement, CallExpression, Class,
-            Declaration, Decorator, Directive, ExportDefaultDeclarationKind, Expression,
-            ForOfStatement, FunctionType, IdentifierReference, ImportDeclarationSpecifier,
-            ObjectProperty, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
-            StringLiteral, TSExternalModuleDeclaration, TSGlobalDeclaration, TSModuleReference,
-            TSNamespaceDeclaration, TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
+            Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
+            AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
+            AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
+            BindingRestElement, CallExpression, Class, Declaration, Decorator, Directive,
+            ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType,
+            IdentifierReference, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind,
+            Program, SimpleAssignmentTarget, Statement, StringLiteral, TSExternalModuleDeclaration,
+            TSGlobalDeclaration, TSModuleReference, TSNamespaceDeclaration,
+            TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
         builder::AstBuilder,
     },
@@ -2980,12 +2981,23 @@ fn hoisted_export<'s, 'a>(statement: &'s Statement<'a>) -> Option<(&'s str, &'s 
         return None;
     };
     let value = descriptor.properties.iter().find_map(|property| {
-        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-        if property.key.static_name().is_none_or(|key| key != "get") {
+        // The getter is `get: function () {}` or `get () {}`. The runner writes the shorthand
+        // as a method property named `get`, which `Object.defineProperty` reads as an
+        // accessor whatever the method's kind is.
+        let (key, body) = match property {
+            ObjectPropertyKind::ObjectProperty(property) => {
+                let Expression::FunctionExpression(getter) = &property.value else { return None };
+                (property.key.static_name()?, getter.body.as_ref()?.statements.as_slice())
+            }
+            ObjectPropertyKind::MethodProperty(method) => {
+                (method.key.static_name()?, method.value.body.as_ref()?.statements.as_slice())
+            }
+            _ => return None,
+        };
+        if key != "get" {
             return None;
         }
-        let Expression::FunctionExpression(getter) = &property.value else { return None };
-        match getter.body.as_ref()?.statements.as_slice() {
+        match body {
             [Statement::ReturnStatement(ret)] => ret.argument.as_ref(),
             _ => None,
         }
@@ -3826,7 +3838,11 @@ fn names_a_default(pattern: &BindingPattern<'_>) -> bool {
                 || names_a_default(&assignment.left)
         }
         BindingPattern::ArrayPattern(array) => {
-            array.elements.iter().flatten().any(names_a_default)
+            array
+                .elements
+                .iter()
+                .filter_map(ArrayPatternElement::as_binding_pattern)
+                .any(names_a_default)
                 || array.rest.as_ref().is_some_and(|rest| names_a_default(&rest.argument))
         }
         BindingPattern::ObjectPattern(object) => {
@@ -3888,7 +3904,17 @@ fn pattern_target<'a>(
             let array = array.unbox();
             let mut elements =
                 oxc::allocator::Vec::with_capacity_in(array.elements.len(), &allocator);
-            elements.extend(array.elements.into_iter().map(|element| element.map(maybe_default)));
+            elements.extend(array.elements.into_iter().map(|element| {
+                match element {
+                    ArrayPatternElement::Elision(elision) => {
+                        ArrayAssignmentTargetElement::Elision(elision)
+                    }
+                    element => ArrayAssignmentTargetElement::from(maybe_default(
+                        BindingPattern::try_from(element)
+                            .expect("every non-elision element is a binding pattern"),
+                    )),
+                }
+            }));
             AssignmentTarget::new_array_assignment_target(
                 array.span,
                 elements,

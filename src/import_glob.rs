@@ -19,7 +19,7 @@ use oxc::{
     allocator::{Allocator, TakeIn},
     ast::ast::{
         Argument, ArrayExpressionElement, BindingIdentifier, CallExpression, Expression,
-        IdentifierReference, ImportMeta, ObjectPropertyKind, Program, PropertyKind,
+        IdentifierReference, ImportMeta, ObjectPropertyKind, Program,
     },
     ast_visit::{Visit, VisitMut, walk_mut},
     diagnostics::OxcDiagnostic,
@@ -579,11 +579,9 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<OxcDiagnostic>) -> Gl
         };
         // A computed key, `[a]: 1`, starts after the `[` that its property starts with. The spans
         // tell it in every oxc version: some have a `computed` field, others an expression key.
-        if property.key.span().start != property.span.start
-            || property.shorthand
-            || property.method
-            || !matches!(property.kind, PropertyKind::Init)
-        {
+        // Methods and accessors are a separate `ObjectPropertyKind` variant, already rejected
+        // above.
+        if property.key.span().start != property.span.start || property.shorthand {
             errors.push(not_static(property.span));
             continue;
         }
