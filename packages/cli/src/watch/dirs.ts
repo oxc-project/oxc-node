@@ -190,6 +190,8 @@ interface Entry {
 
 interface WalkedDir {
   dir: string;
+  /** The canonical folders from the root to `dir`, for a rescan's loop check. */
+  branch: string[];
   /** The owners that walked this folder, each at its own level; the `--include` one first. */
   walks: { owner: Owner; level: number; depth: number }[];
 }
@@ -511,22 +513,27 @@ export class DirWatcher {
       return false;
     }
     const fire: Fire = root.missing ? true : listed ? "once" : false;
-    this.#walk(root.owner, root.base, 0, root.depth, fire);
+    this.#walk(root.owner, root.base, 0, root.depth, fire, [realOf(root.base) ?? root.base]);
     root.missing = false;
     return true;
   }
 
-  #walk(owner: Owner, dir: string, level: number, depth: number, fire: Fire) {
+  #walk(owner: Owner, dir: string, level: number, depth: number, fire: Fire, branch: string[]) {
     const k = this.#key(dir);
     const walked = this.#walked.get(k);
     const seen = walked?.walks.find((w) => w.owner === owner);
     // Roots can share folders (`src/*.ts` and `src/**/*.json`): the deeper walk wins.
     if (seen && seen.depth - seen.level >= depth - level) return;
-    if (seen) Object.assign(seen, { level, depth });
-    else if (!walked) this.#walked.set(k, { dir, walks: [{ owner, level, depth }] });
-    // The `--include` walk first: a file it finds is not a glob's.
-    else if (owner.run) walked.walks.push({ owner, level, depth });
-    else walked.walks.unshift({ owner, level, depth });
+    // `branch` holds the canonical folder of every ancestor, as the transform's glob walk does,
+    // so a linked folder that leads back into it is not entered again.
+    if (seen) Object.assign(seen, { level, depth, branch });
+    else if (!walked) this.#walked.set(k, { dir, branch, walks: [{ owner, level, depth }] });
+    else {
+      walked.branch = branch;
+      // The `--include` walk first: a file it finds is not a glob's.
+      if (owner.run) walked.walks.push({ owner, level, depth });
+      else walked.walks.unshift({ owner, level, depth });
+    }
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -535,10 +542,23 @@ export class DirWatcher {
     }
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      // Linked folders are not entered, so a link cannot make a loop.
       if (e.isDirectory()) {
         if (level + 1 < depth && !owner.prune(full))
-          this.#walk(owner, full, level + 1, depth, fire);
+          this.#walk(owner, full, level + 1, depth, fire, [
+            ...branch,
+            path.join(branch[branch.length - 1], e.name),
+          ]);
+      } else if (e.isSymbolicLink() && owner.run && isDir(full)) {
+        // A glob's walk enters a linked folder like the transform does, under the link's path,
+        // unless it leads back into the branch. The `--include` walk does not.
+        const target = realOf(full);
+        if (
+          target !== undefined &&
+          !branch.includes(target) &&
+          level + 1 < depth &&
+          !owner.prune(full)
+        )
+          this.#walk(owner, full, level + 1, depth, fire, [...branch, target]);
       } else {
         // A file, or a link to one: its stat is taken when the owner wants the file.
         const sig = e.isFile() || e.isSymbolicLink() ? () => fileSigOf(full) : undefined;
@@ -877,11 +897,10 @@ export class DirWatcher {
     try {
       st = lstatSync(full, { bigint: true });
     } catch {}
-    // Not following links, as the first walk: a linked folder is not entered.
     if (st?.isDirectory()) {
       for (const w of walked.walks) {
         if (w.level + 1 < w.depth && !w.owner.prune(full)) {
-          this.#walk(w.owner, full, w.level + 1, w.depth, true);
+          this.#walk(w.owner, full, w.level + 1, w.depth, true, walked.branch);
           this.#scheduleSync();
         }
       }
@@ -894,6 +913,21 @@ export class DirWatcher {
       sig = () => own;
     } else if (st?.isSymbolicLink()) {
       sig = onceSig(() => fileSigOf(full));
+    }
+    if (st?.isSymbolicLink() && isDir(full)) {
+      // A glob's walk enters a linked folder as the first walk does, unless it loops back.
+      const target = realOf(full);
+      for (const w of walked.walks) {
+        if (!w.owner.run) {
+          w.owner.found(full, true, sig);
+        } else if (target !== undefined && !walked.branch.includes(target)) {
+          if (w.level + 1 < w.depth && !w.owner.prune(full)) {
+            this.#walk(w.owner, full, w.level + 1, w.depth, true, walked.branch);
+            this.#scheduleSync();
+          }
+        }
+      }
+      return;
     }
     for (const w of walked.walks) w.owner.found(full, true, sig);
   }

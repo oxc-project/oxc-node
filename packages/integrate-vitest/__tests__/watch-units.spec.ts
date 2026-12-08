@@ -1339,6 +1339,57 @@ describe("DirWatcher", () => {
       }
     });
 
+    test.skipIf(process.platform === "win32")(
+      "a linked folder is walked like the transform's glob does, and a file added there counts",
+      async () => {
+        const root = temp();
+        const routes = join(root, "routes");
+        const shared = join(root, "shared");
+        mkdirSync(routes);
+        mkdirSync(shared);
+        writeFileSync(join(shared, "a.ts"), "1");
+        symlinkSync("../shared", join(routes, "linked"));
+        const { w, changes, emit, ready } = linux();
+        try {
+          w.addGlob(globOf(routes, { files: [join(routes, "linked", "a.ts")] }));
+          await ready(routes);
+          // The linked folder gets a watch of its own, as the folders below a root do.
+          await ready(join(routes, "linked"));
+          writeFileSync(join(shared, "new.ts"), "1");
+          emit(join(routes, "linked"), "new.ts");
+          expect(changes).toEqual([join(routes, "linked", "new.ts")]);
+        } finally {
+          w.close();
+        }
+      },
+    );
+
+    test.skipIf(process.platform === "win32")(
+      "a glob's walk does not follow a link back into the branch",
+      async () => {
+        const root = temp();
+        const routes = join(root, "routes");
+        const shared = join(root, "shared");
+        mkdirSync(routes);
+        mkdirSync(shared);
+        writeFileSync(join(routes, "a.ts"), "1");
+        // `self` loops into the branch, and `back` from the shared folder into `routes`:
+        // a link that leads into the branch is skipped, as in the transform's walk.
+        symlinkSync(".", join(routes, "self"));
+        symlinkSync("../shared", join(routes, "linked"));
+        symlinkSync("../routes", join(shared, "back"));
+        const { w, changes, ready } = linux();
+        try {
+          w.addGlob(globOf(routes, { files: [join(routes, "a.ts")] }));
+          await ready(routes);
+          await ready(join(routes, "linked"));
+          expect(changes).toEqual([]);
+        } finally {
+          w.close();
+        }
+      },
+    );
+
     test("a listed file already gone, or an unlisted one found, is a change at once", async () => {
       const root = temp();
       const [a, gone, fresh] = ["a.ts", "gone.ts", "fresh.ts"].map((n) => join(root, n));
