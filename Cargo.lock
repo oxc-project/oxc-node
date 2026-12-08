@@ -807,7 +807,7 @@ dependencies = [
  "napi-derive",
  "oxc",
  "oxc_resolver",
- "oxc_sourcemap",
+ "oxc_sourcemap 11.0.0",
  "phf",
  "serde_json",
  "simdutf8",
@@ -883,7 +883,7 @@ dependencies = [
  "oxc_ecmascript",
  "oxc_index",
  "oxc_semantic",
- "oxc_sourcemap",
+ "oxc_sourcemap 10.0.1",
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
@@ -1063,6 +1063,19 @@ name = "oxc_sourcemap"
 version = "10.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d35ba24711b3dbf3d1e0f41c59244e35be418042088ffee2f632c92b47820e4"
+dependencies = [
+ "base64-simd",
+ "json-escape-simd",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxc_sourcemap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7b84f2c93265466ba1945dc76bde5b54ebd14e160a8f483a84a740b06a8397f"
 dependencies = [
  "base64-simd",
  "json-escape-simd",
