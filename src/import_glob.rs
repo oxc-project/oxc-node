@@ -19,7 +19,7 @@ use oxc::{
     allocator::{Allocator, TakeIn},
     ast::ast::{
         Argument, ArrayExpressionElement, BindingIdentifier, CallExpression, Expression,
-        IdentifierReference, ImportMeta, ObjectPropertyKind, Program, PropertyKind,
+        IdentifierReference, ImportMeta, ObjectPropertyKind, Program,
     },
     ast_visit::{Visit, VisitMut, walk_mut},
     diagnostics::OxcDiagnostic,
@@ -573,16 +573,19 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<OxcDiagnostic>) -> Gl
         return options;
     };
     for property in &object.properties {
+        // A spread, and from oxc 0.162 on a method, getter or setter, are kinds of their own.
         let ObjectPropertyKind::ObjectProperty(property) = property else {
             errors.push(not_static(property.span()));
             continue;
         };
-        // A computed key, `[a]: 1`, starts after the `[` that its property starts with. The spans
-        // tell it in every oxc version: some have a `computed` field, others an expression key.
+        // Before oxc 0.162 a method, getter or setter is an `ObjectProperty` too, and fields
+        // that later versions dropped mark it. The spans and the value tell it in every
+        // version: a computed key (`[a]: 1`), a getter or setter (`get a() {}`) and an `async`
+        // or `*` method start their property before the key, and a method's value is a
+        // function, which is no literal anyway.
         if property.key.span().start != property.span.start
             || property.shorthand
-            || property.method
-            || !matches!(property.kind, PropertyKind::Init)
+            || matches!(property.value, Expression::FunctionExpression(_))
         {
             errors.push(not_static(property.span));
             continue;
