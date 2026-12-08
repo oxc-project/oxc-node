@@ -142,9 +142,9 @@ const BUILTIN_MODULES: Set<&str> = phf::phf_set! {
 /// * [`TsconfigDiscovery::Manual`] pins one config for the loader context. It is
 ///   also the only mode that [`Resolver::resolve`] consults, because that API
 ///   goes through `manual_tsconfig()` internally.
-/// * [`TsconfigDiscovery::Auto`] resolves a config per file, and [`Resolver::resolve`]
-///   ignores it entirely. Only [`Resolver::find_tsconfig`] sees it, so under `Auto`
-///   the config is looked up here and handed to `resolve_with_context`.
+/// * [`TsconfigDiscovery::AutoStrict`] resolves a config per file, and
+///   [`Resolver::resolve`] ignores it entirely. Only [`Resolver::find_tsconfig`]
+///   sees it, so the config is looked up here and handed to `resolve_with_context`.
 enum TsconfigSource {
     /// An explicit config requested through [`set_tsconfig_path`],
     /// `TS_NODE_PROJECT` or `OXC_TSCONFIG_PATH`. The exact same config applies
@@ -321,7 +321,26 @@ impl TsconfigSource {
             Self::warn_skipped_unreadable(resolver, original, &found);
         }
         match found {
-            Ok(tsconfig) => tsconfig,
+            Ok(Some(tsconfig)) => {
+                // oxc_resolver 11.25 loads a config whose `extends` or `references` target did
+                // not load and reports it as a diagnostic; before it failed the whole load.
+                // Either way one bad target is no config at all, as the comment above says.
+                if let Some(diagnostic) = tsconfig.diagnostics().first() {
+                    warn_once(format!(
+                        "{}; ignoring it",
+                        describe_tsconfig_error(&diagnostic.error)
+                    ));
+                    return None;
+                }
+                Some(tsconfig)
+            }
+            Ok(None) => {
+                // Nothing claims the file, so the strict walk read past every config
+                // without selecting one. 11.24 failed the whole load when a config it
+                // walked named a target that did not load; report those as it did.
+                Self::warn_unowned_diagnostics(resolver, original);
+                None
+            }
             Err(err) => {
                 tracing::debug!(path = ?path, error = ?err, "failed to discover tsconfig");
                 // Ignoring a broken config is what keeps one bad ancestor from failing
@@ -388,6 +407,38 @@ impl TsconfigSource {
                 Err(err) if is_io_failure(&err) => warn_unreadable(&err),
                 Ok(_) if !conservative => {}
                 _ => return,
+            }
+        }
+    }
+
+    /// Report, the way the error arm below does, the first problem of an ancestor
+    /// `tsconfig.json` the strict walk read past because none of them claims `path`:
+    /// a target its `extends` or `references` names that did not load. 11.25 keeps
+    /// those in `TsConfig::diagnostics` instead of failing the load, and the walk
+    /// drops the configs it did not select with them.
+    fn warn_unowned_diagnostics(resolver: &Resolver, path: &Path) {
+        for candidate in path.ancestors().skip(1).map(|dir| dir.join("tsconfig.json")) {
+            if !is_tsconfig_file(&candidate) {
+                continue;
+            }
+            match resolver.resolve_tsconfig(&candidate) {
+                // The strict walk skips an unreadable config and keeps walking, and
+                // `warn_skipped_unreadable` has reported it already.
+                Err(err) if is_io_failure(&err) => continue,
+                // A config that fails to load ended the 11.24 walk here too.
+                Err(err) => {
+                    warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
+                    return;
+                }
+                Ok(tsconfig) => {
+                    if let Some(diagnostic) = tsconfig.diagnostics().first() {
+                        warn_once(format!(
+                            "{}; ignoring it",
+                            describe_tsconfig_error(&diagnostic.error)
+                        ));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -4322,7 +4373,7 @@ pub fn create_resolve<'env>(
         path.ends_with('/') || path.ends_with('\\')
     });
     // The importing file itself, when the parent URL is a file's. Discovery
-    // needs the file rather than its directory, because `TsconfigDiscovery::Auto`
+    // needs the file rather than its directory, because `TsconfigDiscovery::AutoStrict`
     // matches a config's `files` / `include` / `exclude` against the file path.
     // A directory parent has no file to discover from, as the entry point has not.
     let parent_file = parent.filter(|_| !parent_is_directory);
@@ -4417,7 +4468,7 @@ pub fn create_resolve<'env>(
                 resolver.resolve(directory, resolver_specifier)
             }
             // `Resolver::resolve` only ever consults a *manually* configured tsconfig,
-            // so under `TsconfigDiscovery::Auto` it would silently ignore `paths` and
+            // so under `TsconfigDiscovery::AutoStrict` it would silently ignore `paths` and
             // `baseUrl`. The obvious alternative, `resolve_file`, rediscovers the
             // config itself, which would bypass `for_path` — losing both its
             // JavaScript probe and its "a broken ancestor config means no config"
@@ -5469,8 +5520,11 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
             None
         }
         // Nothing was requested: let the resolver find, per file, the nearest
-        // `tsconfig.json` that actually claims it.
-        (None, _) => Some(TsconfigDiscovery::Auto),
+        // `tsconfig.json` that actually claims it. Strict, so a config that does
+        // not claim the file is not applied to it even when no other one does;
+        // 11.25's relaxed `Auto` hands back the nearest config for a file no
+        // config claims, which would compile it with options it opted out of.
+        (None, _) => Some(TsconfigDiscovery::AutoStrict),
     };
 
     let mut resolver = Resolver::new(ResolveOptions {
@@ -6306,7 +6360,16 @@ mod tests {
             ..Default::default()
         });
         enable_watch_report();
-        assert!(resolver.find_tsconfig(root.join("src/main.ts")).is_err());
+        // The resolver loads the config and reports the missing target as a diagnostic;
+        // oxc-node still treats the config as none, and the read it attempted is reported.
+        let found = resolver.find_tsconfig(root.join("src/main.ts")).unwrap().unwrap();
+        assert!(
+            found
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| matches!(diagnostic.error, ResolveError::TsconfigNotFound(_)))
+        );
+        assert!(TsconfigSource::discover(&resolver, &root.join("src/main.ts")).is_none());
         let reported = take_watch_dependencies();
         for file in ["tsconfig.json", "cfg/base.json"] {
             assert!(reported.contains(&url_of(&root.join(file))), "{file}: {reported:?}");
