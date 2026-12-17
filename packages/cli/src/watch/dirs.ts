@@ -497,9 +497,13 @@ export class DirWatcher {
       return;
     }
     if (!sig || !glob.counts(file)) return;
-    const next = sig();
-    // A broken link is no file yet: its target may come back. Else it leads to a folder.
-    if (next === undefined && (!link || existsSync(file))) return;
+    let next = sig();
+    if (next === undefined) {
+      if (!link) return;
+      // A broken link is no file yet: its target may come back, or is back since that look. Else
+      // it leads to a folder.
+      if (existsSync(file) && (next = fileSigOf(file)) === undefined) return;
+    }
     const entry = this.#put(file, file, "run", true, next ?? null);
     if (link) this.#follow(entry);
     if (next === undefined) return;
@@ -597,16 +601,14 @@ export class DirWatcher {
     if (!link && !entry.isDirectory()) return false;
     if (level + 1 >= depth || owner.prune(full)) return false;
     if (!link) return true;
-    if (!isDir(full)) {
+    if (!existsSync(full)) {
       // Broken: its target may come back as a folder, so it is a root of its own, missing for now.
-      if (
-        !existsSync(full) &&
-        !this.#roots.some((root) => root.owner === owner && root.base === full)
-      ) {
+      if (!this.#roots.some((root) => root.owner === owner && root.base === full)) {
         this.#roots.push({ owner, base: full, depth: depth - level - 1, missing: true });
       }
       return false;
     }
+    if (!isDir(full)) return false;
     const real = realOf(full);
     if (real === undefined) return false;
     let dir = full;
@@ -652,8 +654,16 @@ export class DirWatcher {
     entry.target = next;
     entry.hops = hopKeys;
     if (real && next && !this.#closed) {
-      const target = this.#files.get(next) ?? this.#put(real, entry.path, undefined, presence);
+      const have = this.#files.get(next);
+      const target = have ?? this.#put(real, entry.path, undefined, presence);
       (target.links ??= new Set()).add(link);
+      // Gone or back between the look at the link and this first one at its target, whose stat
+      // has the change already: no event will show it.
+      if (!have && (entry.sig === null) !== (target.sig === null)) {
+        entry.sig = target.sig;
+        entry.gone = target.sig === null;
+        queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown));
+      }
       hops.forEach((h, i) => {
         const hop = this.#files.get(hopKeys[i]) ?? this.#put(h, entry.path, undefined, presence);
         // A hop can point at another file with the same stat too: see #check.
@@ -744,7 +754,14 @@ export class DirWatcher {
       if (!existsSync(w.dir)) this.#walked.delete(k);
     }
     for (const root of this.#roots) {
-      if (!this.#walkRoot(root)) place(root.base);
+      if (this.#walkRoot(root)) continue;
+      if (!cachedExists(root.base)) {
+        place(root.base);
+        continue;
+      }
+      // A file is there: its folder sees what takes its place.
+      awaited.add(this.#key(root.base));
+      place(path.dirname(root.base));
     }
     for (const f of this.#files.values()) place(path.dirname(f.path));
     for (const d of this.#dropped) place(d);

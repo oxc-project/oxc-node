@@ -1279,9 +1279,9 @@ describe("DirWatcher", () => {
     });
     // `#fireOnce` reports on a microtask.
     const settle = () => new Promise((r) => setImmediate(r));
-    const linux = () => {
+    const linux = (extra: Partial<DirWatcherOptions> = {}) => {
       const fake = fakeWatch();
-      const started = start({ platform: "linux", watch: fake.watch });
+      const started = start({ platform: "linux", watch: fake.watch, ...extra });
       const emit = (dir: string, name: string) => fake.open(dir)[0]?.emit(name);
       const ready = (dir: string) =>
         until(() => fake.open(dir).length === 1, `the watch of ${dir}`);
@@ -1620,6 +1620,87 @@ describe("DirWatcher", () => {
           w.addGlob(globOf(routes, { files: [alias] }));
           await settle();
           expect(changes).toHaveLength(5);
+        } finally {
+          w.close();
+        }
+      },
+    );
+
+    // The walk looks at the link, then at its target: another process can act in between.
+    for (const back of [true, false]) {
+      test.skipIf(process.platform === "win32")(
+        `a linked file whose target ${back ? "comes back" : "goes"} during the walk counts once`,
+        async () => {
+          const root = temp();
+          const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+          mkdirSync(routes);
+          mkdirSync(shared);
+          const [alias, target] = [join(routes, "alias.ts"), join(shared, "start.ts")];
+          symlinkSync("../shared/start.ts", alias);
+          if (!back) writeFileSync(target, "1");
+          let during: (() => void) | undefined;
+          const { w, changes, emit, ready } = linux({
+            debug: (line) => {
+              if (line !== `watch ${alias}`) return;
+              during?.();
+              during = undefined;
+            },
+          });
+          try {
+            const glob = globOf(routes, { files: back ? [] : [alias] });
+            w.addGlob(glob);
+            await ready(shared);
+            // The next run: its folders are watched already, so no new watch looks again.
+            w.dropRun();
+            during = () => (back ? writeFileSync(target, "1") : rmSync(target));
+            w.addGlob(glob);
+            expect(during).toBeUndefined();
+            emit(shared, "start.ts");
+            await settle();
+            expect(changes).toEqual([alias]);
+            // From then on as before.
+            if (back) rmSync(target);
+            else writeFileSync(target, "1");
+            emit(shared, "start.ts");
+            expect(changes).toEqual([alias, alias]);
+          } finally {
+            w.close();
+          }
+        },
+      );
+    }
+
+    // Broken, it may lead to a folder: so it is a root too, until a file is there.
+    test.skipIf(process.platform === "win32")(
+      "a link whose target comes back as a file gets no folder watch, and one as a folder does",
+      async () => {
+        const root = temp();
+        const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+        mkdirSync(routes);
+        mkdirSync(shared);
+        const [alias, target] = [join(routes, "alias.ts"), join(shared, "start.ts")];
+        symlinkSync("../shared/start.ts", alias);
+        const { w, changes, fake, emit, ready } = linux();
+        try {
+          w.addGlob(globOf(routes, { files: [] }));
+          await ready(shared);
+          writeFileSync(target, "1");
+          emit(shared, "start.ts");
+          expect(changes).toEqual([alias]);
+          writeFileSync(join(routes, "b.ts"), "1");
+          emit(routes, "b.ts");
+          emit(routes, "gone.ts");
+          const synced = () => new Promise((r) => setTimeout(r, 100));
+          await synced();
+          expect(fake.open(alias)).toEqual([]);
+          rmSync(target);
+          emit(shared, "start.ts");
+          await synced();
+          mkdirSync(target);
+          writeFileSync(join(target, "c.ts"), "1");
+          emit(shared, "start.ts");
+          await until(() => changes.includes(join(alias, "c.ts")), "the file in the folder");
+          await ready(alias);
         } finally {
           w.close();
         }
