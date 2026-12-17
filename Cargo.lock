@@ -343,9 +343,9 @@ dependencies = [
 
 [[package]]
 name = "globstar"
-version = "0.0.7"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e8da5487797b4528b6a558daae932b4ff73957ac7258c9325a02941e9d35f3e"
+checksum = "dca538c707e068f7366c981e3f98147ef0c47efec03db203d5c87e6151fbce27"
 
 [[package]]
 name = "halfbrown"

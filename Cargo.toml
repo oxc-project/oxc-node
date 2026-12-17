@@ -71,8 +71,9 @@ yarn_pnp = ["oxc_resolver/yarn_pnp"]
 
 [dependencies]
 # The matcher of `import.meta.glob`. On 0.0.x every release may change behavior, so this pins
-# one version: the one Rolldown 1.5 uses, so that an addon that links both gets one copy.
-globstar = "=0.0.7"
+# one version: the one Rolldown 1.5.1 uses, which is on the same `oxc` version, so that an
+# addon that links both gets one copy.
+globstar = "=0.0.8"
 memchr = "2"
 napi = { version = "3.12.2", default-features = false, features = ["serde-json", "napi3"] }
 napi-derive = { version = "3.6.3", default-features = false, features = ["type-def"] }
