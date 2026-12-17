@@ -153,7 +153,10 @@ type Fire = boolean | "once";
  * reported is one. Each owner has its own rules for the folders it enters and the files it keeps.
  */
 interface Owner {
-  /** A glob of the current run: `dropRun` drops its roots and walks. */
+  /**
+   * A glob of the current run: `dropRun` drops its roots and walks. Its walk enters linked
+   * folders, as the transform that listed the files does; the `--include` one does not.
+   */
   run: boolean;
   /** Whether the walk skips a folder below one of the roots. */
   prune(absDir: string): boolean;
@@ -412,10 +415,7 @@ export class DirWatcher {
       if (!this.#lists(glob, file)) continue;
       const k = this.#key(file);
       const have = this.#files.get(k);
-      if (have && have.own === undefined) {
-        have.own = "run";
-        have.presence = true;
-      }
+      if (have) this.#share(have);
       const entry = have ?? this.#put(file, file, "run", true);
       if ((have ? sigOf(file) : entry.sig) === null) this.#fireOnce(k, entry.shown, false);
     }
@@ -450,16 +450,20 @@ export class DirWatcher {
     return below && glob.counts(file);
   }
 
+  // Wanted already, a file keeps that behavior. Only a link's target so far, it is the glob's
+  // now too: an edit stays a change while the link is there (see #check).
+  #share(entry: Entry) {
+    if (entry.own !== undefined) return;
+    entry.own = "run";
+    entry.presence = true;
+  }
+
   // A file a glob's walk found.
   #globFound(glob: GlobWatch, file: string, fire: Fire, sig?: FileSig) {
     const k = this.#key(file);
     const have = this.#files.get(k);
     if (have) {
-      // Wanted already, it keeps that behavior. Only a link's target so far: the glob's now too.
-      if (have.own === undefined) {
-        have.own = "run";
-        have.presence = true;
-      }
+      if (have.own === undefined && glob.counts(file)) this.#share(have);
       return;
     }
     if (!sig || !glob.counts(file)) return;
@@ -535,16 +539,38 @@ export class DirWatcher {
     }
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      // Linked folders are not entered, so a link cannot make a loop.
-      if (e.isDirectory()) {
-        if (level + 1 < depth && !owner.prune(full))
-          this.#walk(owner, full, level + 1, depth, fire);
-      } else {
+      if (this.#enters(owner, full, level, depth, e)) {
+        this.#walk(owner, full, level + 1, depth, fire);
+      } else if (!e.isDirectory()) {
         // A file, or a link to one: its stat is taken when the owner wants the file.
         const sig = e.isFile() || e.isSymbolicLink() ? () => fileSigOf(full) : undefined;
         owner.found(full, fire, sig);
       }
     }
+  }
+
+  // Whether a walk to `depth` goes into `full`, an entry of a folder `level` levels below its
+  // root: a folder, or for a glob a link to one. Never a link back to a folder it is in, which
+  // would make a loop.
+  #enters(
+    owner: Owner,
+    full: string,
+    level: number,
+    depth: number,
+    entry: { isDirectory(): boolean; isSymbolicLink(): boolean },
+  ): boolean {
+    const link = owner.run && entry.isSymbolicLink();
+    if (!link && !entry.isDirectory()) return false;
+    if (level + 1 >= depth || (link && !isDir(full)) || owner.prune(full)) return false;
+    if (!link) return true;
+    const real = realOf(full);
+    if (real === undefined) return false;
+    let dir = full;
+    for (let l = level; l >= 0; l--) {
+      dir = path.dirname(dir);
+      if (realOf(dir) === real) return false;
+    }
+    return true;
   }
 
   // A file an `--include` walk found.
@@ -599,10 +625,12 @@ export class DirWatcher {
     const target = this.#files.get(k);
     if (!target?.links) return;
     target.links.delete(link);
-    if (target.own) return;
+    if (target.own && !target.presence) return;
     const [rest] = target.links;
-    if (rest === undefined) this.#remove(k);
-    else target.shown = this.#files.get(rest)?.path ?? target.shown;
+    if (rest !== undefined) target.shown = this.#files.get(rest)?.path ?? target.shown;
+    // A glob wants it still.
+    else if (target.own) target.shown = target.path;
+    else this.#remove(k);
   }
 
   // `keepSig`: a change made before the next run reports the file again is a change.
@@ -877,16 +905,6 @@ export class DirWatcher {
     try {
       st = lstatSync(full, { bigint: true });
     } catch {}
-    // Not following links, as the first walk: a linked folder is not entered.
-    if (st?.isDirectory()) {
-      for (const w of walked.walks) {
-        if (w.level + 1 < w.depth && !w.owner.prune(full)) {
-          this.#walk(w.owner, full, w.level + 1, w.depth, true);
-          this.#scheduleSync();
-        }
-      }
-      return;
-    }
     // A file's own stat is its `lstat`; a link's is its target's, taken once for every owner.
     let sig: FileSig | undefined;
     if (st?.isFile()) {
@@ -895,7 +913,14 @@ export class DirWatcher {
     } else if (st?.isSymbolicLink()) {
       sig = onceSig(() => fileSigOf(full));
     }
-    for (const w of walked.walks) w.owner.found(full, true, sig);
+    for (const { owner, level, depth } of walked.walks) {
+      if (st && this.#enters(owner, full, level, depth, st)) {
+        this.#walk(owner, full, level + 1, depth, true);
+        this.#scheduleSync();
+      } else if (!st?.isDirectory()) {
+        owner.found(full, true, sig);
+      }
+    }
   }
 
   #checkDir(dir: string, event = true) {
@@ -905,7 +930,7 @@ export class DirWatcher {
   #check(k: string, event = true) {
     const entry = this.#files.get(k)!;
     const next = sigOf(entry.path);
-    if (entry.presence) {
+    if (entry.presence && !entry.links?.size) {
       // Only a glob wants it: a file that appears or disappears is a change, an edit is not.
       const was = entry.sig !== null;
       entry.sig = next;
@@ -947,7 +972,7 @@ export class DirWatcher {
     }
     // A link pointed somewhere else, or removed. Only a link: Windows gives other paths a second
     // spelling (8.3 names), which is the same file.
-    if (entry.own && (entry.target !== undefined || isLink(entry.path))) {
+    if (entry.own && !entry.presence && (entry.target !== undefined || isLink(entry.path))) {
       this.#follow(entry);
     }
     // A link in the middle of a chain: the links through it follow it again, also when it is

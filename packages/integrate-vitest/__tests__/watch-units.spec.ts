@@ -8,6 +8,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
   type FSWatcher,
@@ -1476,6 +1477,143 @@ describe("DirWatcher", () => {
         w.close();
       }
     });
+
+    const linkDir = (target: string, link: string) =>
+      symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+
+    // The transform lists the files of a linked folder under the link's path.
+    test("a linked folder is walked, at the first report and when the link is made", async () => {
+      const root = temp();
+      const [routes, shared, other] = ["routes", "shared", "other"].map((n) => join(root, n));
+      for (const dir of [routes, shared, join(other, "deep")]) mkdirSync(dir, { recursive: true });
+      const linked = join(routes, "linked");
+      writeFileSync(join(shared, "start.ts"), "1");
+      linkDir(shared, linked);
+      const { w, changes, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(routes, { files: [join(linked, "start.ts")] }));
+        await ready(routes);
+        await ready(linked);
+        expect(changes).toEqual([]);
+        writeFileSync(join(shared, "b.ts"), "1");
+        emit(linked, "b.ts");
+        expect(changes).toEqual([join(linked, "b.ts")]);
+        rmSync(join(shared, "start.ts"));
+        emit(linked, "start.ts");
+        expect(changes).toEqual([join(linked, "b.ts"), join(linked, "start.ts")]);
+
+        // A new link is walked at once, to any depth.
+        writeFileSync(join(other, "deep", "c.ts"), "1");
+        const late = join(routes, "late");
+        linkDir(other, late);
+        emit(routes, "late");
+        expect(changes.slice(2)).toEqual([join(late, "deep", "c.ts")]);
+        await ready(join(late, "deep"));
+        writeFileSync(join(other, "deep", "d.ts"), "1");
+        emit(join(late, "deep"), "d.ts");
+        expect(changes.slice(3)).toEqual([join(late, "deep", "d.ts")]);
+        // Removed, the link takes its files along.
+        unlinkSync(late);
+        emit(routes, "late");
+        await until(() => changes.length === 6, "the files of the removed link");
+        expect(changes.slice(4).sort()).toEqual(
+          [join(late, "deep", "c.ts"), join(late, "deep", "d.ts")].sort(),
+        );
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a link back into its own branch is not entered, and --include still enters no link", async () => {
+      const root = temp();
+      const routes = join(root, "routes");
+      const deep = join(routes, "deep");
+      mkdirSync(deep, { recursive: true });
+      writeFileSync(join(deep, "a.ts"), "1");
+      linkDir(routes, join(deep, "up"));
+      const { w, changes, emit, ready, debug } = linux();
+      try {
+        w.addRoot(routes, Infinity);
+        w.addGlob(globOf(routes, { files: [join(deep, "a.ts")] }));
+        await ready(deep);
+        // Made later, to the folder it is in and to the root.
+        linkDir(deep, join(deep, "self"));
+        emit(deep, "self");
+        linkDir(routes, join(routes, "again"));
+        emit(routes, "again");
+        await new Promise((r) => setTimeout(r, 100));
+        expect(changes).toEqual([]);
+        expect(debug.filter((l) => /^watch .*(?:up|self|again)/.test(l))).toEqual([]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("--poll: a file in a linked folder is found by the next walk", async () => {
+      const root = temp();
+      const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+      mkdirSync(routes);
+      mkdirSync(shared);
+      linkDir(shared, join(routes, "linked"));
+      const { w, changes } = start({ poll: 10 });
+      try {
+        w.addGlob(globOf(routes, { files: [] }));
+        writeFileSync(join(shared, "b.ts"), "1");
+        await until(() => changes.length > 0, "the new file");
+        expect(changes).toEqual([join(routes, "linked", "b.ts")]);
+      } finally {
+        w.close();
+      }
+    });
+
+    // `--include config/*.json` follows a link to a file; a glob must not turn that off.
+    test.skipIf(process.platform === "win32")(
+      "the target of an --include link keeps its edits, whether the glob matches it or not",
+      async () => {
+        const root = temp();
+        const [config, shared] = [join(root, "config"), join(root, "shared")];
+        mkdirSync(config);
+        mkdirSync(shared);
+        const [json, ts] = [join(shared, "config.json"), join(shared, "config.ts")];
+        writeFileSync(json, "1");
+        writeFileSync(ts, "1");
+        const [current, code] = [join(config, "current.json"), join(config, "code.json")];
+        symlinkSync("../shared/config.json", current);
+        symlinkSync("../shared/config.ts", code);
+        for (const files of [undefined, [ts]]) {
+          const { w, changes, emit, ready } = linux();
+          try {
+            w.addRoot(config, Infinity);
+            w.addGlob(globOf(shared, { files }));
+            await ready(shared);
+            // `*.ts` does not match it.
+            writeFileSync(json, "22");
+            emit(shared, "config.json");
+            expect(changes).toEqual([current]);
+            // It matches this one, which the link wants too.
+            writeFileSync(ts, "22");
+            emit(shared, "config.ts");
+            expect(changes).toEqual([current, code]);
+            // Without the link, only the glob wants it: an edit is no change any more.
+            rmSync(code);
+            emit(config, "code.json");
+            expect(changes).toEqual([current, code, code]);
+            writeFileSync(ts, "333");
+            emit(shared, "config.ts");
+            expect(changes).toHaveLength(3);
+            rmSync(ts);
+            emit(shared, "config.ts");
+            expect(changes.slice(3)).toEqual([ts]);
+          } finally {
+            w.close();
+            writeFileSync(json, "1");
+            writeFileSync(ts, "1");
+            rmSync(code, { force: true });
+            symlinkSync("../shared/config.ts", code);
+          }
+        }
+      },
+    );
 
     // `oxnode watch` builds each glob's watch from the binding's `GlobMatcher`, whose `mayEnter`
     // is the folder rule the transform listed the files with.

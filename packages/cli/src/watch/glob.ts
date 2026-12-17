@@ -286,16 +286,17 @@ export function globPruneDir(
 
 /**
  * The default test for a glob the app reported, when the embedder gives no `globMatcher`: a
- * file counts when an `include` pattern matches it and no `exclude` pattern does, by
- * `path.matchesGlob`. `dot` and `nocase` do not change it. It has no `mayEnter`, so the walk
+ * file counts when an `include` pattern matches it and no `exclude` pattern matches it or a
+ * folder it is in, by `path.matchesGlob`. `dot` and `nocase` do not change it. It has no `mayEnter`, so the walk
  * skips the folders {@link globPruneDir} names.
  */
 export function defaultGlobMatcher(glob: { include: string[]; exclude?: string[] }): GlobTest {
   const matchesGlob = nodeMatchesGlob("globs");
   const { include, exclude = [] } = glob;
+  const excludes = exclude.flatMap((g) => [g, `${g}/**`]);
   return {
     matches: (file) =>
-      include.some((g) => matchesGlob(file, g)) && !exclude.some((g) => matchesGlob(file, g)),
+      include.some((g) => matchesGlob(file, g)) && !excludes.some((g) => matchesGlob(file, g)),
   };
 }
 

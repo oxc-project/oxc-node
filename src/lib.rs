@@ -618,6 +618,20 @@ fn tsconfig_lookup_path<'a>(cwd: &Path, path: &'a Path) -> Cow<'a, Path> {
     if path.is_absolute() { Cow::Borrowed(path) } else { Cow::Owned(cwd.join(path)) }
 }
 
+/// The working directory of a transformer as an absolute path: tsconfig discovery and
+/// `import.meta.glob` read the file system from it. WASI has no working directory to
+/// resolve a relative one against, so there it stays as it is.
+fn absolute_cwd(cwd: String) -> String {
+    if cfg!(target_family = "wasm") {
+        return cwd;
+    }
+    // `path.resolve("")` is the working directory too.
+    match std::path::absolute(if cwd.is_empty() { "." } else { &cwd }) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => cwd,
+    }
+}
+
 /// Whether a watch parent asked for the files Node.js does not report itself
 /// (issue #450). `register.mjs` turns it on under `WATCH_REPORT_DEPENDENCIES`;
 /// while it is off, recording costs one relaxed load per tsconfig read and
@@ -686,7 +700,8 @@ pub struct WatchGlob {
     pub roots: Vec<WatchGlobRoot>,
     /// The positive patterns: absolute, with `/`, and the literal folder escaped.
     pub include: Vec<String>,
-    /// The negative patterns, without their `!`.
+    /// The negative patterns, absolute too and without their `!`. One that matches a folder
+    /// excludes everything in it.
     pub exclude: Option<Vec<String>>,
     /// `exhaustive`: names that start with `.` and `node_modules` count too.
     pub dot: Option<bool>,
@@ -1442,6 +1457,9 @@ enum ExtensionOrder {
     /// Node.js loads it, and `x.ts`, `x.tsx` or `x.jsx` when it does not (issue
     /// #878). Extensionless specifiers still try TypeScript first.
     Named,
+    /// The file the specifier names and no other, for one that
+    /// [`names_exact_file`], whatever imports it.
+    Exact,
 }
 
 fn resolver_for_conditions(
@@ -1464,6 +1482,9 @@ fn resolver_for_conditions(
         ExtensionOrder::Package => options,
         ExtensionOrder::Source => source_order(options),
         ExtensionOrder::Named => named_order(options),
+        ExtensionOrder::Exact => {
+            ResolveOptions { extension_alias: Vec::new(), ..source_order(options) }
+        }
     };
     let resolver = Arc::new(base.clone_with_options(options));
     resolvers.push((conditions.to_vec(), order, symlinks, Arc::clone(&resolver)));
@@ -1748,6 +1769,16 @@ fn has_malformed_escape(pathname: &str) -> bool {
     memchr::memchr_iter(b'%', bytes).any(|index| {
         !bytes.get(index + 1..index + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
     })
+}
+
+/// Whether the URL pathname `pathname`, decoded to `decoded`, names a JavaScript file and
+/// no TypeScript one in its place: its extension is spelled with an escape (`./x.%6As`).
+/// `import.meta.glob` writes such a specifier for a match that has a TypeScript file of
+/// the same name beside it, as `./x.js` would load that one.
+fn names_exact_file(pathname: &str, decoded: &str) -> bool {
+    [".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|extension| decoded.ends_with(extension) && !pathname.ends_with(extension))
 }
 
 /// The resolver request — the directory to resolve from and the specifier —
@@ -2156,7 +2187,7 @@ impl OxcTransformer {
     pub fn new(cwd: Option<String>, helper_module_name: Option<String>) -> Self {
         Self {
             cwd: match cwd {
-                Some(cwd) => cwd,
+                Some(cwd) => absolute_cwd(cwd),
                 None => env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap(),
             },
             helper_module_name,
@@ -4600,7 +4631,7 @@ pub fn create_resolve<'env>(
 
     let in_node_modules =
         |path: &Path| path.to_str().is_some_and(|path| path.contains(NODE_MODULES_PATH));
-    let order = extension_order(parent, parent_file);
+    let mut order = extension_order(parent, parent_file);
     // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
     // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
     // has no parent URL: a preload's parent is the working directory.
@@ -4610,9 +4641,6 @@ pub fn create_resolve<'env>(
     } else {
         preserve.preserve_symlinks
     };
-    let resolver = resolver_for_conditions(base_resolver, &context.conditions, order, symlinks);
-    let resolver = resolver.as_ref();
-
     let directory = match parent {
         Some(directory) if parent_is_directory => directory,
         Some(parent_file) => parent_file
@@ -4648,7 +4676,11 @@ pub fn create_resolve<'env>(
             let specifier_path = file_url_to_path(file_specifier)
                 .ok_or_else(|| Error::new(Status::GenericFailure, "Specifier is not a file URL"))?;
             suffix = &file_specifier[pathname.len()..];
-            resolver_request(Path::new("/"), &specifier_path.to_string_lossy())
+            let decoded = specifier_path.to_string_lossy();
+            if names_exact_file(pathname, &decoded) {
+                order = ExtensionOrder::Exact;
+            }
+            resolver_request(Path::new("/"), &decoded)
         }
     } else if is_path_reference
         // `memchr3` takes at most three bytes, and two passes still beat one
@@ -4666,12 +4698,18 @@ pub fn create_resolve<'env>(
             // file-name character. Escapes that do not decode to UTF-8
             // (`%FF`) are malformed to Node too.
             let pathname_slashes = pathname.replace('\\', "/");
-            decode_url_path(&pathname_slashes)
-                .and_then(|decoded| resolver_request(directory, &decoded))
+            decode_url_path(&pathname_slashes).and_then(|decoded| {
+                if names_exact_file(pathname, &decoded) {
+                    order = ExtensionOrder::Exact;
+                }
+                resolver_request(directory, &decoded)
+            })
         }
     } else {
         Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
     };
+    let resolver = resolver_for_conditions(base_resolver, &context.conditions, order, symlinks);
+    let resolver = resolver.as_ref();
     // The resolved file's URL, with the query and fragment kept back above.
     let url_of = |resolution: &Resolution| {
         let mut url = oxc_resolved_path_to_url(resolution);

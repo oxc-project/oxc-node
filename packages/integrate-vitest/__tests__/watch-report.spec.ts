@@ -3,6 +3,16 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { MessagePort } from "node:worker_threads";
+import {
+  createRelay,
+  flush,
+  watchSink,
+  withFlush,
+  type WatchGlob,
+  type WatchGlobMessage,
+  type WatchMessage,
+} from "@oxc-node/core/watch-report";
 import { afterAll, describe, expect, test } from "vitest";
 
 /**
@@ -217,6 +227,73 @@ describe("tsconfig files", () => {
     expect(messages).toContainEqual({ "watch:import": [url], "oxc-node": true });
   });
 });
+
+describe("createImporter()", () => {
+  // It transforms files itself, outside the load hook that sends the reports.
+  test("the globs and the tsconfig of each file it runs are reported while the process runs", async () => {
+    const importer = pathToFileURL(join(CORE, "importer.mjs")).href;
+    const index = pathToFileURL(join(CORE, "index.js")).href;
+    const root = project({
+      "package.json": ESM,
+      "cfg/tsconfig.json": "{}",
+      "cfg/config.ts":
+        'export default Object.keys(import.meta.glob("./routes/*.ts")) as string[];\n',
+      "cfg/routes/a.ts": "export {};\n",
+      "main.mjs": [
+        `import { createImporter } from ${JSON.stringify(importer)};`,
+        `import { takeWatchGlobs } from ${JSON.stringify(index)};`,
+        "const importer = createImporter(import.meta.url, { moduleCache: false });",
+        "for (let i = 0; i < 3; i++) {",
+        '  console.log(await importer.import("./cfg/config.ts", { default: true }));',
+        "}",
+        "console.log(takeWatchGlobs().length);",
+        "",
+      ].join("\n"),
+    });
+    // With the register hooks, and alone.
+    for (const args of [REGISTER, []]) {
+      const { messages, paths, stdout, stderr, code } = await spy(root, [...args, "./main.mjs"], {
+        WATCH_REPORT_DEPENDENCIES: "1",
+        OXC_IMPORT_GLOB: "1",
+      });
+      expect(code, stderr).toBe(0);
+      expect(stdout).toBe("[ './routes/a.ts' ]\n".repeat(3) + "0\n");
+      const globs = messages.flatMap(
+        (message) => (message as { "watch:glob"?: { files: string[] }[] })["watch:glob"] ?? [],
+      );
+      expect(globs).toHaveLength(3);
+      expect(globs[0].files).toEqual([join(root, "cfg/routes/a.ts").replaceAll(sep, "/")]);
+      expect(paths).toContain("cfg/tsconfig.json");
+    }
+  });
+});
+
+// Checked by `pnpm lint`, which type-checks: a sink for `watch:import` messages alone is
+// enough without `takeGlobs`, and not with it.
+export function sinkTypes(sink: (message: WatchMessage) => void, port: MessagePort) {
+  const take = () => ["file:///app/config.json"];
+  const takeGlobs = (): WatchGlob[] => [];
+  const both = (message: WatchMessage | WatchGlobMessage) => port.postMessage(message);
+  const hook = (url: string) => url.length;
+  flush(sink, take);
+  createRelay(sink, take).close();
+  withFlush(hook, sink, take)("x").toFixed();
+  flush(both, take, takeGlobs);
+  createRelay(both, take, takeGlobs).close();
+  withFlush(hook, both, take, takeGlobs)("x").toFixed();
+  // What `watchSink()` returns takes both.
+  const own = watchSink();
+  if (own) {
+    flush(own, take);
+    flush(own, take, takeGlobs);
+  }
+  // @ts-expect-error: this sink takes no `watch:glob` message.
+  flush(sink, take, takeGlobs);
+  // @ts-expect-error: nor here.
+  createRelay(sink, take, takeGlobs);
+  // @ts-expect-error: nor here.
+  withFlush(hook, sink, take, takeGlobs);
+}
 
 describe("paths a failed resolve looked for", () => {
   test("TypeScript candidates, a directory index and a paths alias target", async () => {
@@ -504,7 +581,7 @@ describe("glob reports", () => {
       {
         roots: [{ base: `${slashed}/jobs` }],
         include: [`${slashed}/jobs/**/*.ts`],
-        exclude: ["**/*.test.ts"],
+        exclude: [`${slashed}/jobs/**/*.test.ts`],
         dot: true,
         files: [`${slashed}/jobs/deep/b.ts`],
       },

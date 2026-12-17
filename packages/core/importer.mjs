@@ -12,7 +12,26 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import vm from "node:vm";
 
-import { createResolve, transformModuleRunner, transformsDep } from "./index.js";
+import {
+  createResolve as bindingResolve,
+  enableWatchReport,
+  takeWatchDependencies,
+  takeWatchGlobs,
+  transformModuleRunner as bindingTransform,
+  transformsDep,
+} from "./index.js";
+import { watchSink, withFlush } from "./watch-report.mjs";
+
+// Under a watch parent, what the binding records for the runner's files is sent right away:
+// they pass no load hook, and the process may load nothing else for as long as it runs.
+const watch = watchSink();
+if (watch) {
+  enableWatchReport();
+}
+const reporting = (fn) =>
+  watch ? withFlush(fn, watch, takeWatchDependencies, takeWatchGlobs) : fn;
+const createResolve = reporting(bindingResolve);
+const transformModuleRunner = reporting(bindingTransform);
 
 const IMPORT_CONDITIONS = ["node", "import"];
 const REQUIRE_CONDITIONS = ["node", "require"];

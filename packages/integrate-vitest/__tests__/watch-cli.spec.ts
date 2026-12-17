@@ -724,6 +724,37 @@ ${KEEP}`,
     await o.waitFor(runLine("./routes/a.ts s2"), 20_000, from);
     expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/c.ts"));
   });
+
+  for (const args of [[], ["--poll=20"]]) {
+    test(`a file added to a linked folder restarts${args.length ? ", with --poll" : ""}`, async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `const routes = Object.keys(import.meta.glob("./routes/**/*.ts")).join(",");
+console.log("RUN", routes, process.pid);
+${KEEP}`,
+        "routes/a.ts": value("a"),
+        "shared/start.ts": value("start"),
+      });
+      const linked = join(root, "routes", "linked");
+      symlinkSync(join(root, "shared"), linked, POSIX ? "dir" : "junction");
+      const o = startOxnode(["watch", ...args, "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+      const listed = "./routes/a.ts,./routes/linked/start.ts";
+      await o.waitFor(runLine(listed));
+      if (args.length === 0) await o.waitDebug(new RegExp(`^ready ${escapeRe(linked)}$`, "m"));
+      await globReported(o, join(root, "routes"));
+      const create = (file: string, contents: string) => {
+        rmSync(file, { force: true });
+        write(file, contents);
+      };
+      await o.editUntil(
+        join(root, "shared", "z.ts"),
+        () => value("z"),
+        runLine(`${listed},./routes/linked/z.ts`),
+        create,
+      );
+      expect(o.stdout()).toMatch(reason("routes/linked/z.ts"));
+    });
+  }
 });
 
 describe.skipIf(EMULATED)("the terminal", () => {

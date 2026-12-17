@@ -277,7 +277,7 @@ import { watchSink, withFlush } from "@oxc-node/core/watch-report";
 import { enableWatchReport, takeWatchDependencies, takeWatchGlobs } from "<your binding>";
 
 if (isMainThread) installSignalAck(); // first, before the app's code
-const sink = watchSink(); // once per thread; share it between your --require and --import
+const sink = watchSink(); // one per thread, also for @oxc-node/core/importer
 if (sink) enableWatchReport(); // before the first resolve or transform
 const hooks = sink
   ? {
@@ -290,7 +290,8 @@ const hooks = sink
 `flush(sink, take, takeGlobs)` sends what the binding recorded, for code that
 is not a hook (a CommonJS transform): each URL in a message of its own, then
 the expanded `import.meta.glob` calls in one `watch:glob` message.
-`takeGlobs` is optional, in all three functions. `sink({ "watch:glob": [glob] })` sends a glob
+`takeGlobs` is optional, in all three functions; with it, a sink of your own gets
+`watch:glob` messages too. `sink({ "watch:glob": [glob] })` sends a glob
 report; the sink drops a repeated `watch:import` URL, never a glob report. `createRelay(sink, take, takeGlobs)` returns a port for hooks
 registered with `module.register()`, which run on a thread with no IPC.
 From a CommonJS `--require` preload, `require()` of these two entries works on
@@ -311,9 +312,11 @@ What the two sides agree on, for a loader that does not use these entries:
   `{ "watch:glob": [glob] }`, so that a matching file that appears or goes
   restarts the app. Each `glob` has `roots` (`{ base, depth? }`: folders to
   walk, `depth` 1 for the files in `base` only, absent for no limit),
-  `include` and `exclude` (absolute patterns with `/`), `dot` and `nocase`,
+  `include` and `exclude` (absolute patterns with `/`; an `exclude` that
+  matches a folder covers everything in it), `dot` and `nocase`,
   and `files` (what the app found). Paths are `file:` URLs or absolute
-  paths. The watcher walks the roots. It skips `.git` and what `--exclude`
+  paths. The watcher walks the roots, and enters a linked folder unless the
+  link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
   it also skips `node_modules`, and folders that start with `.` unless `dot`
   is set. A file that `matches` accepts is a change when it appears, and a
@@ -585,6 +588,13 @@ Vite does:
 | `Object.values(import.meta.glob(...))`   | the values only, as an array                                   |
 
 The keys start with `./` or `../` and are sorted; the file itself is left out.
+Each entry loads the file its key names. With `hello.ts` beside it,
+`./hello.js` loads `hello.js`, where an import you write yourself loads
+`hello.ts`; the generated import spells that extension with an escape
+(`./hello.%6As`), which is the same URL.
+A negative `**` pattern starts at the folder that the other patterns share, so
+the names of the folders above have no effect, and a negative pattern that
+matches a folder excludes everything in it. Links to folders are followed.
 A pattern uses the syntax of the [`globstar`](https://crates.io/crates/globstar)
 crate, which Rolldown's glob plugin uses too: `*`, `**`, `?`, `[...]`, `{a,b}`
 and `\`. The `picomatch` forms that Vite reads are rewritten to it first:

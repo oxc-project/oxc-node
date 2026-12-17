@@ -29,11 +29,14 @@ describe("globs the app reports", () => {
   test("the default matcher: an include matches and no exclude does", () => {
     const test = defaultGlobMatcher({
       include: ["/p/routes/*.ts", "/p/api/**/*.ts"],
-      exclude: ["/p/**/*.test.ts"],
+      exclude: ["/p/**/*.test.ts", "/p/api/**/__tests__"],
     });
     expect(test.matches("/p/routes/a.ts")).toBe(true);
     expect(test.matches("/p/api/v1/b.ts")).toBe(true);
     expect(test.matches("/p/routes/a.test.ts")).toBe(false);
+    // A folder that an exclude names, with what is in it.
+    expect(test.matches("/p/api/__tests__/b.ts")).toBe(false);
+    expect(test.matches("/p/api/v1/__tests__/deep/b.ts")).toBe(false);
     expect(test.matches("/p/routes/a.js")).toBe(false);
     expect(test.matches("/p/routes/deep/a.ts")).toBe(false);
     // It does not say which folders the walk enters: `globPruneDir` does.

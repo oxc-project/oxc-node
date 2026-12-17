@@ -22,8 +22,8 @@ export interface WatchOptions {
    * Builds the test for one entry of a `watch:glob` report: `matches(file)`, whether a file
    * counts for it, and optionally `mayEnter(dir)`, whether the walk enters a folder. Each gets an
    * absolute path with `/` on every platform, its case kept. Default: an `include` pattern
-   * matches the file and no `exclude` pattern does, by `path.matchesGlob`; without `mayEnter`,
-   * the walk skips `node_modules`, and folders that start with `.` unless `dot` is set.
+   * matches the file and no `exclude` pattern matches it or a folder it is in, by
+   * `path.matchesGlob`; without `mayEnter`, the walk skips `node_modules`, and folders that start with `.` unless `dot` is set.
    */
   globMatcher?: (glob: WatchGlob) => {
     matches(file: string): boolean;
@@ -37,6 +37,7 @@ export interface WatchGlob {
   roots: { base: string; depth?: number }[];
   /** Absolute patterns with `/`. */
   include: string[];
+  /** The same for what does not count: one that matches a folder excludes everything in it. */
   exclude?: string[];
   /** Match files whose name starts with `.`, and walk such folders. */
   dot?: boolean;

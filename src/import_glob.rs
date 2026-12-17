@@ -273,25 +273,33 @@ impl<'a> Expander<'a, '_> {
             None => self.importer_dir.to_owned(),
         };
         let mut include = Vec::new();
-        let mut exclude = Vec::new();
         let mut roots = Vec::new();
+        let mut negatives = Vec::new();
         for (pattern, _) in &patterns {
-            let (negative, pattern) = match pattern.strip_prefix('!') {
-                Some(negative) => (true, negative),
-                None => (false, pattern.as_str()),
-            };
+            if let Some(negative) = pattern.strip_prefix('!') {
+                // `!**/dir/` names the folder, as `!**/dir` does.
+                negatives.extend(translate(negative.strip_suffix('/').unwrap_or(negative)));
+                continue;
+            }
             for pattern in translate(pattern) {
-                if negative && pattern.starts_with("**") {
-                    exclude.push(pattern);
-                } else if negative {
-                    exclude.push(resolve(&dir, &pattern).pattern);
-                } else {
-                    let resolved = resolve(&dir, &pattern);
-                    include.push(resolved.pattern);
-                    roots.push(WatchGlobRoot { base: resolved.dir, depth: resolved.depth });
-                }
+                let resolved = resolve(&dir, &pattern);
+                include.push(resolved.pattern);
+                roots.push(WatchGlobRoot { base: resolved.dir, depth: resolved.depth });
             }
         }
+        // A `!**` pattern starts at the folder the positive patterns share, as in Vite, so
+        // the names of the folders above it have no effect.
+        let shared = common_dir(roots.iter().map(|root| root.base.as_str()));
+        let exclude: Vec<String> = negatives
+            .iter()
+            .map(|pattern| {
+                if pattern.starts_with("**") {
+                    format!("{}/{pattern}", escape(shared))
+                } else {
+                    resolve(&dir, pattern).pattern
+                }
+            })
+            .collect();
         let nocase = options.case_sensitive == Some(false);
         let set = GlobSet::from_patterns(&include, &exclude, options.exhaustive, nocase);
         let mut files = Vec::new();
@@ -345,7 +353,7 @@ impl<'a> Expander<'a, '_> {
                 continue;
             }
             // The key is the path; the specifier is a URL, which Node.js decodes.
-            let specifier = json(&url_specifier(&path));
+            let specifier = json(&import_specifier(file, &path));
             let value = if options.eager {
                 let name = format!("{}{index}_{i}", self.prefix);
                 let _ = match import {
@@ -391,6 +399,29 @@ fn json(text: &str) -> String {
 /// module, so its imports never become `require()` calls, which take paths.
 fn url_specifier(path: &str) -> Cow<'_, str> {
     encode_file_url_path(path)
+}
+
+/// The specifier of the generated import of `file`, whose path from the importer is `path`.
+/// The resolver tries `x.ts` for `./x.js`, which is right for an import somebody wrote, but
+/// `file` is the file to load. With such a TypeScript file beside it, the specifier spells
+/// the extension with an escape (`./x.%6As`), which the resolver takes literally
+/// ([`crate::names_exact_file`]); for Node.js it is the URL of the same file.
+fn import_specifier(file: &str, path: &str) -> String {
+    let specifier = url_specifier(path);
+    let file = Path::new(file);
+    let sources: &[&str] = match file.extension().and_then(|extension| extension.to_str()) {
+        Some("js" | "jsx") => &["ts", "tsx"],
+        Some("mjs") => &["mts"],
+        Some("cjs") => &["cts"],
+        _ => &[],
+    };
+    if !sources.iter().any(|source| file.with_extension(source).is_file()) {
+        return specifier.into_owned();
+    }
+    let dot = specifier.rfind('.').unwrap_or_default();
+    let (name, extension) = specifier.split_at(dot + 1);
+    let (first, rest) = extension.split_at(1);
+    format!("{name}%{:02X}{rest}", first.as_bytes()[0])
 }
 
 /// The name in `import { name as local }`: a string for anything but an identifier name.
@@ -1065,11 +1096,30 @@ fn resolve(dir: &str, pattern: &str) -> Resolved {
     Resolved { dir, pattern: glob, depth }
 }
 
+/// The deepest folder that holds every folder of `dirs`, without a `/` at its end: empty for
+/// `/`, and for no folder at all.
+fn common_dir<'p>(mut dirs: impl Iterator<Item = &'p str>) -> &'p str {
+    let Some(first) = dirs.next() else { return "" };
+    let first = first.trim_end_matches('/');
+    dirs.fold(first, |common, dir| {
+        let mut end = 0;
+        for (a, b) in common.split('/').zip(dir.split('/')) {
+            if a != b {
+                break;
+            }
+            end += a.len() + 1;
+        }
+        &common[..end.saturating_sub(1)]
+    })
+}
+
 /// The patterns of one glob call, and the rules that both the transform and the watcher
 /// match files and enter folders with ([`crate::GlobMatcher`]), so the two cannot disagree.
 pub(crate) struct GlobSet {
     include: Vec<Pattern>,
     exclude: Vec<Pattern>,
+    /// The folder the positive patterns share ([`common_dir`]).
+    shared: String,
     /// `exhaustive`: no name is hidden.
     dot: bool,
     nocase: bool,
@@ -1116,15 +1166,18 @@ impl Pattern {
 
 impl GlobSet {
     /// `include` and `exclude` are absolute patterns with `/` in `globstar`'s syntax;
-    /// `exclude` is without the `!`, and one that starts with `**` matches anywhere.
+    /// `exclude` is without the `!`.
     pub(crate) fn from_patterns(
         include: &[String],
         exclude: &[String],
         dot: bool,
         nocase: bool,
     ) -> Self {
+        let include: Vec<Pattern> =
+            include.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect();
         Self {
-            include: include.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect(),
+            shared: common_dir(include.iter().map(|pattern| pattern.dir.as_str())).to_owned(),
+            include,
             exclude: exclude.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect(),
             dot,
             nocase,
@@ -1138,18 +1191,19 @@ impl GlobSet {
 
     /// Whether the absolute path `path`, with `/`, counts: a positive pattern matches it,
     /// it is not in `node_modules` below that pattern's folder unless `exhaustive`, and no
-    /// negative pattern matches it.
+    /// negative pattern excludes it.
     pub(crate) fn is_match(&self, path: &str) -> bool {
         let path = self.fold(path);
         self.include.iter().any(|pattern| {
             pattern.matches(&path) && (self.dot || pattern.outside_node_modules(&path))
-        }) && !self.exclude.iter().any(|pattern| pattern.matches(&path))
+        }) && !self.excludes(&path)
     }
 
     /// Whether the walk enters the absolute folder `dir`, with `/`, here and in the watcher
-    /// ([`crate::GlobMatcher`]): a positive pattern may match something below it, and the
-    /// folder is not named `node_modules`, unless `exhaustive`. A folder that starts with
-    /// `.` is entered only when a pattern spells its `.`, or with `exhaustive`.
+    /// ([`crate::GlobMatcher`]): a positive pattern may match something below it, no
+    /// negative pattern excludes it, and the folder is not named `node_modules`, unless
+    /// `exhaustive`. A folder that starts with `.` is entered only when a pattern spells its
+    /// `.`, or with `exhaustive`.
     pub(crate) fn enters(&self, dir: &str) -> bool {
         let name = dir.rsplit('/').next().unwrap_or(dir);
         (self.dot || name != "node_modules") && self.may_enter(dir)
@@ -1157,7 +1211,23 @@ impl GlobSet {
 
     fn may_enter(&self, dir: &str) -> bool {
         let dir = self.fold(dir);
-        self.include.iter().any(|pattern| pattern.may_enter(&dir))
+        self.include.iter().any(|pattern| pattern.may_enter(&dir)) && !self.excludes(&dir)
+    }
+
+    /// Whether a negative pattern matches `path` or a folder it is in, below the folder the
+    /// positive patterns share: one that names a folder excludes all of it, as in Vite, also
+    /// for a positive pattern whose walk starts inside.
+    fn excludes(&self, path: &str) -> bool {
+        if self.exclude.is_empty() {
+            return false;
+        }
+        let matches = |path: &str| self.exclude.iter().any(|pattern| pattern.matches(path));
+        let below = match path.strip_prefix(self.shared.as_str()) {
+            Some(below) if below.starts_with('/') => path.len() - below.len() + 1,
+            _ => return matches(path),
+        };
+        path[below..].match_indices('/').any(|(at, _)| matches(&path[..below + at]))
+            || matches(path)
     }
 }
 
@@ -1635,7 +1705,7 @@ mod tests {
                         format!("{}/**/*.ts", escape(&fixture.path("a"))),
                         format!("{}/{{b,c}}/*.ts", escape(&base)),
                     ],
-                    exclude: Some(vec!["**/x.ts".to_owned()]),
+                    exclude: Some(vec![format!("{}/**/x.ts", escape(&base))]),
                     dot: Some(true),
                     nocase: Some(true),
                     files: Some(vec![]),
@@ -1876,6 +1946,132 @@ mod tests {
         assert!(plain.contains("import * as __vite_glob_0_0 from"), "{plain}");
     }
 
+    // The resolver tries `x.ts` for `./x.js`: a generated import names the file it matched.
+    #[test]
+    fn a_javascript_match_names_its_own_file() {
+        let fixture = Fixture::new(
+            "exact",
+            &[
+                "r/a.js",
+                "r/a.ts",
+                "r/b.jsx",
+                "r/b.tsx",
+                "r/c.mjs",
+                "r/c.mts",
+                "r/d.cjs",
+                "r/d.cts",
+                "r/e.js",
+                "r/f.js",
+                "r/f.mts",
+                "r/g.h.js",
+                "r/g.h.tsx",
+                "main.js",
+            ],
+        );
+        fixture.write("main.ts", "");
+        let main = fixture.path("main.ts");
+        let all = code(&main, "import.meta.glob('./r/*.{js,jsx,mjs,cjs}');\n");
+        assert_eq!(
+            imports(&all),
+            [
+                "./r/a.%6As",
+                "./r/b.%6Asx",
+                "./r/c.%6Djs",
+                "./r/d.%63js",
+                // Nothing else the specifier could name.
+                "./r/e.js",
+                "./r/f.js",
+                "./r/g.h.%6As",
+            ]
+        );
+        assert_eq!(
+            keys(&all),
+            [
+                "./r/a.js",
+                "./r/b.jsx",
+                "./r/c.mjs",
+                "./r/d.cjs",
+                "./r/e.js",
+                "./r/f.js",
+                "./r/g.h.js"
+            ]
+        );
+        // A TypeScript file is what its specifier names already.
+        assert_eq!(imports(&code(&main, "import.meta.glob('./r/a.ts');\n")), ["./r/a.ts"]);
+        // `main.js` is not the importer.
+        let eager = code(&main, "import.meta.glob('./*.js', { eager: true });\n");
+        assert!(eager.contains("import * as __vite_glob_0_0 from \"./main.%6As\";"), "{eager}");
+    }
+
+    // As `tinyglobby` in Vite: a negative pattern is matched below the folder the positive
+    // patterns share.
+    #[test]
+    fn a_negative_pattern_ignores_the_folders_above_the_glob() {
+        let files = [".worktrees/app/routes/a.ts", ".worktrees/app/routes/a.test.ts"];
+        let fixture = Fixture::new("hidden-parent", &files);
+        let main = fixture.path(".worktrees/app/main.mjs");
+        let source = "Object.keys(import.meta.glob(['./routes/**/*.ts', '!**/*.test.ts']));";
+        let (listed, globs) = run(&main, source).unwrap();
+        assert_eq!(keys(&listed), ["./routes/a.ts"]);
+        // The watcher applies the same rule.
+        let [glob] = globs.as_slice() else { panic!("{globs:?}") };
+        let matcher =
+            GlobMatcher::new(glob.include.clone(), glob.exclude.clone(), glob.dot, glob.nocase);
+        assert!(matcher.matches(fixture.path(".worktrees/app/routes/b.ts")));
+        assert!(!matcher.matches(fixture.path(".worktrees/app/routes/b.test.ts")));
+        // A folder above that the pattern names excludes nothing either.
+        let source =
+            "Object.keys(import.meta.glob(['./routes/*.ts', '!**/app/**', '!**/routes/*.ts']));";
+        assert_eq!(keys(&code(&main, source)), ["./routes/a.test.ts", "./routes/a.ts"]);
+    }
+
+    #[test]
+    fn a_negative_pattern_that_names_a_folder_excludes_what_is_in_it() {
+        let fixture = Fixture::new(
+            "negative-folder",
+            &[
+                "r/a.ts",
+                "r/__tests__/b.ts",
+                "r/__tests__/deep/c.ts",
+                "r/x/__tests__/d.ts",
+                "r/x/e.ts",
+            ],
+        );
+        let main = fixture.path("main.mjs");
+        let keys =
+            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        assert_eq!(keys("['./r/**/*.ts', '!**/__tests__']"), ["./r/a.ts", "./r/x/e.ts"]);
+        assert_eq!(keys("['./r/**/*.ts', '!**/__tests__/']"), ["./r/a.ts", "./r/x/e.ts"]);
+        assert_eq!(
+            keys("['./r/**/*.ts', '!./r/__tests__']"),
+            ["./r/a.ts", "./r/x/__tests__/d.ts", "./r/x/e.ts"]
+        );
+        assert_eq!(
+            keys("['./r/**/*.ts', '!**/__TESTS__'], { caseSensitive: false }"),
+            ["./r/a.ts", "./r/x/e.ts"]
+        );
+        // Another pattern that starts in the folder does not list it.
+        assert_eq!(
+            keys("['./r/**/*.ts', './r/__tests__/deep/*.ts', '!**/__tests__']"),
+            ["./r/a.ts", "./r/x/e.ts"]
+        );
+        // The folder all patterns start in is not below itself.
+        assert_eq!(keys("['./r/__tests__/*.ts', '!**/__tests__']"), ["./r/__tests__/b.ts"]);
+
+        let matcher = GlobMatcher::new(
+            vec!["/p/r/**/*.ts".into(), "/p/r/__tests__/deep/*.ts".into()],
+            Some(vec!["/p/r/**/__tests__".into()]),
+            None,
+            None,
+        );
+        assert!(matcher.matches("/p/r/a.ts".into()));
+        assert!(!matcher.matches("/p/r/__tests__/b.ts".into()));
+        assert!(!matcher.matches("/p/r/__tests__/deep/c.ts".into()));
+        assert!(matcher.may_enter("/p/r/x".into()));
+        assert!(!matcher.may_enter("/p/r/__tests__".into()));
+        assert!(!matcher.may_enter("/p/r/__tests__/deep".into()));
+    }
+
     // The rules the watcher's `GlobMatcher` applies are the transform's.
     #[test]
     fn glob_matcher_matches_as_the_transform_lists() {
@@ -1887,7 +2083,7 @@ mod tests {
                 Some(nocase),
             )
         };
-        let routes = matcher(&["/p/routes/**/*.ts"], &["**/*.test.ts"], false, false);
+        let routes = matcher(&["/p/routes/**/*.ts"], &["/p/routes/**/*.test.ts"], false, false);
         assert!(routes.matches("/p/routes/a.ts".into()));
         assert!(routes.matches("/p/routes/deep/a.ts".into()));
         assert!(!routes.matches("/p/routes/a.test.ts".into()));
@@ -1913,9 +2109,24 @@ mod tests {
         // `globstar` rejects an unclosed brace: it matches nothing, so it excludes nothing.
         assert!(!matcher(&["/p/{a,b/*.ts"], &[], false, false).matches("/p/{a,b/x.ts".into()));
         assert!(matcher(&["/p/*.ts"], &["/p/*.{ts"], false, false).matches("/p/x.ts".into()));
-        let windows = matcher(&["C:/p/*.ts"], &["**/b.ts"], false, false);
+        let windows = matcher(&["C:/p/*.ts"], &["C:/p/**/b.ts"], false, false);
         assert!(windows.matches("C:/p/a.ts".into()));
         assert!(!windows.matches("C:/p/b.ts".into()));
+    }
+
+    #[test]
+    fn the_folder_that_patterns_share() {
+        let common = |dirs: &[&'static str]| common_dir(dirs.iter().copied());
+        assert_eq!(common(&[]), "");
+        assert_eq!(common(&["/"]), "");
+        assert_eq!(common(&["/p/a"]), "/p/a");
+        assert_eq!(common(&["/p/a", "/p/a/b"]), "/p/a");
+        assert_eq!(common(&["/p/a/b", "/p/a"]), "/p/a");
+        assert_eq!(common(&["/p/ab", "/p/a"]), "/p");
+        assert_eq!(common(&["/p", "/q"]), "");
+        assert_eq!(common(&["/p", "/"]), "");
+        assert_eq!(common(&["C:/p/a", "C:/p/b"]), "C:/p");
+        assert_eq!(common(&["C:/", "C:/p"]), "C:");
     }
 
     #[cfg(unix)]

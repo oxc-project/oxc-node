@@ -187,6 +187,122 @@ describe("the forms", () => {
   });
 });
 
+describe("a match loads its own file", () => {
+  // The resolver tries `x.ts` for a handwritten `./x.js`.
+  test("with a TypeScript file of the same name beside it, eager and lazy", () => {
+    const root = project({
+      "package.json": ESM,
+      "routes/hello.js": 'export default "js";\n',
+      "routes/hello.ts": 'export default "ts" as string;\n',
+      "routes/view.jsx": 'export default "jsx";\n',
+      "routes/view.tsx": 'export default "tsx" as string;\n',
+      "routes/mod.mjs": 'export default "mjs";\n',
+      "routes/mod.mts": 'export default "mts" as string;\n',
+      "routes/common.cjs": 'module.exports = "cjs";\n',
+      "routes/common.cts": 'export = "cts" as string;\n',
+      "main.ts": [
+        'import handwritten from "./routes/hello.js";',
+        'const eager = import.meta.glob("./routes/*", { eager: true, import: "default" });',
+        'const lazy = import.meta.glob("./routes/*", { import: "default" });',
+        "const loaded: Record<string, unknown> = {};",
+        "for (const [key, load] of Object.entries(lazy)) loaded[key] = await load();",
+        "console.log(JSON.stringify({ handwritten, eager, loaded }));",
+        "",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.ts");
+    expect(result.status, result.stderr).toBe(0);
+    const modules = {
+      "./routes/common.cjs": "cjs",
+      "./routes/common.cts": "cts",
+      "./routes/hello.js": "js",
+      "./routes/hello.ts": "ts",
+      "./routes/mod.mjs": "mjs",
+      "./routes/mod.mts": "mts",
+      "./routes/view.jsx": "jsx",
+      "./routes/view.tsx": "tsx",
+    };
+    expect(JSON.parse(result.stdout)).toEqual({
+      handwritten: "ts",
+      eager: modules,
+      loaded: modules,
+    });
+  });
+
+  test("in createImporter()", () => {
+    const root = project({
+      "package.json": ESM,
+      "cfg/hello.js": 'export default "js";\n',
+      "cfg/hello.ts": 'export default "ts" as string;\n',
+      "cfg/config.ts": [
+        'import handwritten from "./hello.js";',
+        'const eager = import.meta.glob("./hello.js", { eager: true, import: "default" });',
+        'const lazy = import.meta.glob("./hello.js", { import: "default" });',
+        'export default [handwritten, eager["./hello.js"], await lazy["./hello.js"]()];',
+        "",
+      ].join("\n"),
+      "main.mjs": [
+        `import { createImporter } from ${JSON.stringify(pathToFileURL(join(CORE, "importer.mjs")).href)};`,
+        "const importer = createImporter(import.meta.url);",
+        'console.log(await importer.import("./cfg/config.ts", { default: true }));',
+        "",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.mjs");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("[ 'ts', 'js', 'js' ]\n");
+  });
+
+  test("not the importer, and once for the URL that Node.js gives the file", () => {
+    const root = project({
+      "package.json": ESM,
+      "main.js": 'export default "js";\nexport const url = import.meta.url;\n',
+      "main.ts": [
+        'const eager = import.meta.glob("./*.js", { eager: true });',
+        "const module = eager['./main.js'] as { default: string; url: string };",
+        "console.log(module.default, module.url.endsWith('/main.js'));",
+        "export default 1 as number;",
+        "",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.ts");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("js true\n");
+  });
+});
+
+describe("OxcTransformer", () => {
+  // WASI has no working directory to resolve a relative one against.
+  test.skipIf(process.env.NAPI_RS_FORCE_WASI === "true")(
+    "a relative working directory, with both transforms",
+    () => {
+      const root = project({
+        "package.json": ESM,
+        "app/routes/a.ts": HEALTH,
+        "run.mjs": [
+          `import { OxcTransformer } from ${JSON.stringify(pathToFileURL(join(CORE, "index.js")).href)};`,
+          "const source = 'export const routes = import.meta.glob(\"./routes/*.ts\");';",
+          "for (const cwd of ['app', './app', process.cwd() + '/app']) {",
+          "  const transformer = new OxcTransformer(cwd);",
+          "  const sync = transformer.transform('main.ts', source).source();",
+          "  const async = (await transformer.transformAsync('main.ts', source)).source();",
+          "  console.log(sync.includes('./routes/a.ts'), async === sync);",
+          "}",
+          "",
+        ].join("\n"),
+      });
+      const result = spawnSync(process.execPath, ["run.mjs"], {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, NODE_OPTIONS: undefined, OXC_LOG: undefined, OXC_IMPORT_GLOB: "1" },
+        timeout: 30_000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe("true true\n".repeat(3));
+    },
+  );
+});
+
 describe("errors", () => {
   test("a pattern that is not a literal, with a code frame", () => {
     const root = project({

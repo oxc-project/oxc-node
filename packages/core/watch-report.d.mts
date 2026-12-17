@@ -16,6 +16,7 @@ export interface WatchGlob {
   roots: { base: string; depth?: number }[];
   /** Absolute patterns with `/`, for the watcher's `globMatcher`. */
   include: string[];
+  /** The same for what does not count: one that matches a folder excludes everything in it. */
   exclude?: string[];
   /** Match files whose name starts with `.`, and walk such folders. */
   dot?: boolean;
@@ -30,7 +31,11 @@ export interface WatchGlobMessage {
   "oxc-node"?: true;
 }
 
-export type WatchSink = (message: WatchMessage | WatchGlobMessage) => void;
+/** Takes the reports of files. */
+export type WatchSink = (message: WatchMessage) => void;
+
+/** Takes the reports of globs too, as a caller that passes `takeGlobs` needs. */
+export type WatchGlobSink = (message: WatchMessage | WatchGlobMessage) => void;
 
 /** The binding's `takeWatchDependencies`: the URLs recorded since the last call. */
 export type TakeWatchDependencies = () => string[];
@@ -41,16 +46,17 @@ export type TakeWatchGlobs = () => WatchGlob[];
 /**
  * Where this thread sends its reports, or `null` when nobody is watching
  * (`WATCH_REPORT_DEPENDENCIES` is unset, or the main thread has no IPC channel).
- * Call it once per thread and share the result.
+ * Each thread has one: a second call returns the same.
  */
-export declare function watchSink(): WatchSink | null;
+export declare function watchSink(): WatchGlobSink | null;
 
 /**
  * Send what the binding recorded, one URL per message, marked `"oxc-node": true`, and then
  * what `takeGlobs` returns, in one `watch:glob` message when it is not empty.
  */
+export declare function flush(sink: WatchSink, take: TakeWatchDependencies): void;
 export declare function flush(
-  sink: WatchSink,
+  sink: WatchGlobSink,
   take: TakeWatchDependencies,
   takeGlobs?: TakeWatchGlobs,
 ): void;
@@ -60,6 +66,11 @@ export declare function withFlush<F extends (...args: any[]) => any>(
   fn: F,
   sink: WatchSink,
   take: TakeWatchDependencies,
+): F;
+export declare function withFlush<F extends (...args: any[]) => any>(
+  fn: F,
+  sink: WatchGlobSink,
+  take: TakeWatchDependencies,
   takeGlobs?: TakeWatchGlobs,
 ): F;
 
@@ -68,8 +79,9 @@ export declare function withFlush<F extends (...args: any[]) => any>(
  * calling thread forwards to `sink`. It also drains `take` and `takeGlobs` before the
  * process ends.
  */
+export declare function createRelay(sink: WatchSink, take: TakeWatchDependencies): MessagePort;
 export declare function createRelay(
-  sink: WatchSink,
+  sink: WatchGlobSink,
   take: TakeWatchDependencies,
   takeGlobs?: TakeWatchGlobs,
 ): MessagePort;

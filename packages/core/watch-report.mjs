@@ -13,13 +13,21 @@ import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
 
+let threadSink = null;
+
 /**
  * Where this thread sends its reports, or `null` when nobody is watching. With
- * `null` nothing is wrapped, opened or listened to.
+ * `null` nothing is wrapped, opened or listened to. One per thread, which the
+ * register hooks and the importer share: a second one on the main thread would
+ * forward each worker's report again.
  *
  * @returns {((message: { "watch:import": string[] } | { "watch:glob": object[] }) => void) | null}
  */
 export function watchSink() {
+  return (threadSink ??= openSink());
+}
+
+function openSink() {
   if (!process.env.WATCH_REPORT_DEPENDENCIES) {
     return null;
   }
