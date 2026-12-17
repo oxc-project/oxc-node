@@ -8,6 +8,7 @@ import {
   atomicWrite,
   CLI,
   cleanEnv,
+  createAnew,
   EMULATED,
   isGone,
   MAJOR,
@@ -687,7 +688,7 @@ ${KEEP}`,
     const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
     await o.waitFor(runLine("./routes/a.ts s1"));
     await o.waitDebug(new RegExp(`^ready ${escapeRe(routes)}$`, "m"));
-    await globReported(o, routes);
+    await reported(o, routes, "glob");
     await reported(o, join(root, "sentinel.ts"));
 
     // Neither a new file the glob does not match nor an edit of a.ts, which the app
@@ -701,16 +702,12 @@ ${KEEP}`,
     expect(firstReason(o.stdout().slice(from))).toMatch(reason("sentinel.ts"));
 
     // Each try creates the file anew: an edit would not restart the app.
-    await globReported(o, routes);
-    const create = (file: string, contents: string) => {
-      rmSync(file, { force: true });
-      write(file, contents);
-    };
+    await reported(o, routes, "glob");
     const b = join(routes, "b.ts");
-    await o.editUntil(b, () => value("b"), runLine("./routes/a.ts,./routes/b.ts s2"), create);
+    await o.editUntil(b, () => value("b"), runLine("./routes/a.ts,./routes/b.ts s2"), createAnew);
     expect(o.stdout()).toMatch(reason("routes/b.ts"));
 
-    await globReported(o, routes);
+    await reported(o, routes, "glob");
     from = o.mark();
     before = o.runs().length;
     renameSync(b, join(routes, "c.ts"));
@@ -718,7 +715,7 @@ ${KEEP}`,
     // A rename is one restart.
     expect(o.runs().length).toBe(before + 1);
 
-    await globReported(o, routes);
+    await reported(o, routes, "glob");
     from = o.mark();
     rmSync(join(routes, "c.ts"));
     await o.waitFor(runLine("./routes/a.ts s2"), 20_000, from);
@@ -741,16 +738,12 @@ ${KEEP}`,
       const listed = "./routes/a.ts,./routes/linked/start.ts";
       await o.waitFor(runLine(listed));
       if (args.length === 0) await o.waitDebug(new RegExp(`^ready ${escapeRe(linked)}$`, "m"));
-      await globReported(o, join(root, "routes"));
-      const create = (file: string, contents: string) => {
-        rmSync(file, { force: true });
-        write(file, contents);
-      };
+      await reported(o, join(root, "routes"), "glob");
       await o.editUntil(
         join(root, "shared", "z.ts"),
         () => value("z"),
         runLine(`${listed},./routes/linked/z.ts`),
-        create,
+        createAnew,
       );
       expect(o.stdout()).toMatch(reason("routes/linked/z.ts"));
     });
@@ -777,12 +770,12 @@ ${KEEP}`,
         const both = "./routes/a.ts,./routes/alias.ts";
         await o.waitFor(runLine(both));
         if (args.length === 0) await o.waitDebug(new RegExp(`^ready ${escapeRe(shared)}$`, "m"));
-        await globReported(o, routes);
+        await reported(o, routes, "glob");
         let from = o.mark();
         rmSync(join(shared, "start.ts"));
         await o.waitFor(runLine("./routes/a.ts"), 20_000, from);
         expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/alias.ts"));
-        await globReported(o, routes);
+        await reported(o, routes, "glob");
         from = o.mark();
         write(join(shared, "start.ts"), value("back"));
         await o.waitFor(runLine(both), 20_000, from);
@@ -802,13 +795,9 @@ ${KEEP}`,
     const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
     await o.waitFor(runLine("./routes/a.ts"));
     await o.waitDebug(new RegExp(`^ready ${escapeRe(join(root, "routes"))}$`, "m"));
-    await globReported(o, root);
-    const create = (file: string, contents: string) => {
-      rmSync(file, { force: true });
-      write(file, contents);
-    };
+    await reported(o, root, "glob");
     const b = join(root, "routes", "b.ts");
-    await o.editUntil(b, () => value("b"), runLine("./routes/a.ts,./routes/b.ts"), create);
+    await o.editUntil(b, () => value("b"), runLine("./routes/a.ts,./routes/b.ts"), createAnew);
     expect(o.runs()[0]).toMatch(/^\.\/routes\/a\.ts /);
     expect(firstReason(o.stdout())).toMatch(reason("routes/b.ts"));
   });
@@ -984,17 +973,11 @@ function escapeRe(text: string) {
 }
 
 /**
- * Waits until the last run has reported `file` again: before each run oxnode drops what the run
- * before imported, and each report logs `watch <file>` anew.
+ * Waits until the last run has reported `path` again: before each run oxnode drops what the run
+ * before imported, and each report logs `watch <file>` anew, or `glob <root>` for a glob.
  */
-function reported(o: Oxnode, file: string) {
-  const line = `^watch ${escapeRe(file)}$`;
-  return o.waitDebug(new RegExp(`(?:${line}[\\s\\S]*?){${o.runs().length}}`, "m"));
-}
-
-/** Waits until the last run has reported its glob with the root `dir`: each report logs `glob <dir>`. */
-function globReported(o: Oxnode, dir: string) {
-  const line = `^glob ${escapeRe(dir)}$`;
+function reported(o: Oxnode, path: string, what: "watch" | "glob" = "watch") {
+  const line = `^${what} ${escapeRe(path)}$`;
   return o.waitDebug(new RegExp(`(?:${line}[\\s\\S]*?){${o.runs().length}}`, "m"));
 }
 

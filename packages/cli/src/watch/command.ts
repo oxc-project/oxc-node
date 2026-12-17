@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import type { WatchGlob, WatchOptions } from "../../watch.d.ts";
 import { createSignalAck, FORWARDED, gateSignals, SignalGate, sigintFromTerminal } from "../run.js";
 import { nestedWatcher, parseWatchArgs, tsconfigEnv } from "./args.js";
 import { DirWatcher } from "./dirs.js";
@@ -26,7 +27,7 @@ import {
 } from "./kill-tree.js";
 import { createLog, debug } from "./log.js";
 import { step, type Effect, type Event, type State } from "./machine.js";
-import { fromOxcNode, parseWatchGlobs, parseWatchMessage, type WatchGlob } from "./messages.js";
+import { fromOxcNode, parseWatchGlobs, parseWatchMessage } from "./messages.js";
 
 const isBareReturn = (chunk: string) => /[\r\n]/.test(chunk) && chunk.replace(/[\r\n]/g, "") === "";
 /** How soon a rerun looks again for what the app left running: fast first, then every 250 ms. */
@@ -34,34 +35,6 @@ const TREE_POLL_MS = 25;
 const TREE_POLL_MAX_MS = 250;
 /** How long after a force kill oxnode waits for what is left: SIGKILL cannot end a process stuck on a hung mount. */
 const FORCE_WAIT_MS = 1000;
-
-export interface WatchOptions {
-  /**
-   * The Node.js flags that load the app's hooks, put before the user's Node.js options:
-   * `node <loaderArgs> <node options> <entry> <script args>`.
-   * Default: `["--enable-source-maps", "--import", "@oxc-node/core/register" as a URL]`.
-   */
-  loaderArgs?: string[];
-  /**
-   * Folders of the loader's own files, which show up in the module graph but are never
-   * watched. Each folder's real path counts too. Default: the folder of
-   * `@oxc-node/core/register` when `loaderArgs` is not given, else none.
-   */
-  ignoreDirs?: string[];
-  /**
-   * The command as the user types it, in errors, the usage line and `--help`. Its first
-   * word tags the log lines. Default: `"oxnode watch"`.
-   */
-  name?: string;
-  /**
-   * Builds the test for one entry of a `watch:glob` report: `matches(file)`, whether a file
-   * counts for it, and optionally `mayEnter(dir)`, whether the walk enters a folder. Each gets an
-   * absolute path with `/` on every platform, its case kept. Default: an `include` pattern
-   * matches the file and no `exclude` pattern does, by `path.matchesGlob`; without `mayEnter`,
-   * the walk skips `node_modules`, and folders that start with `.` unless `dot` is set.
-   */
-  globMatcher?: (glob: WatchGlob) => GlobTest;
-}
 
 /**
  * Run the watcher until it stops, and resolve with the exit code. Until then it owns

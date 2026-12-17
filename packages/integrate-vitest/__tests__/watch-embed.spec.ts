@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, test } from "vitest";
 
 import {
   cleanEnv,
+  createAnew,
   EMULATED,
   POSIX,
   project,
@@ -314,12 +315,8 @@ ${KEEP}`;
     await o.waitDebug(new RegExp(`^ready ${escape(routes)}$`, "m"));
 
     // Each try creates the file anew: an edit would not restart the app.
-    const create = (file: string, contents: string) => {
-      rmSync(file, { force: true });
-      write(file, contents);
-    };
     const b = join(routes, "b.mjs");
-    await o.editUntil(b, () => "export default 2;\n", /^RUN a\.mjs,b\.mjs\n/m, create);
+    await o.editUntil(b, () => "export default 2;\n", /^RUN a\.mjs,b\.mjs\n/m, createAnew);
     expect(o.stdout()).toMatch(/\[vpx\] change in \.[\\/]routes[\\/]b\.mjs, restarting\n/);
     // The matcher gets absolute paths with `/`.
     expect(o.stdout()).toContain(`MATCH ${b.replaceAll("\\", "/")}\n`);

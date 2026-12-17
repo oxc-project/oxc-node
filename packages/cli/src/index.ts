@@ -3,29 +3,25 @@
 import { createRequire } from "node:module";
 import process from "node:process";
 
-import type { GlobMatcher as GlobMatcherClass } from "@oxc-node/core";
 import { Builtins, Cli, Command, Option, Usage } from "clipanion";
 
 import pkgJson from "../package.json" with { type: "json" };
+import type { WatchGlob } from "../watch.d.ts";
 import { runChild, usesNodeWatch } from "./run.js";
 import { runWatch } from "./watch/command.js";
-import type { WatchGlob } from "./watch/messages.js";
 
 const [node, app, ...stdArgs] = process.argv;
 
-// The binding's `GlobMatcher`, which the transform listed the files with. A type import
-// only: the binding loads on the first report, so a run without globs never loads it here.
-let GlobMatcher: typeof GlobMatcherClass | undefined;
-
 /**
  * Matches the files of a `watch:glob` report, and the folders its walk enters, as
- * `import.meta.glob` listed them: the matcher has both `matches` and `mayEnter`.
+ * `import.meta.glob` listed them: the binding's matcher has both `matches` and `mayEnter`. The
+ * binding loads here, so a run without globs never loads it.
  */
-function globMatcher(glob: WatchGlob): GlobMatcherClass {
-  GlobMatcher ??= (
-    createRequire(import.meta.url)("@oxc-node/core") as typeof import("@oxc-node/core")
-  ).GlobMatcher;
-  return new GlobMatcher(glob.include, glob.exclude, glob.dot, glob.nocase);
+function globMatcher({ include, exclude, dot, nocase }: WatchGlob) {
+  const { GlobMatcher }: typeof import("@oxc-node/core") = createRequire(import.meta.url)(
+    "@oxc-node/core",
+  );
+  return new GlobMatcher(include, exclude, dot, nocase);
 }
 
 class MainCommand extends Command {

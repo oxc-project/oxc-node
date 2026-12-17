@@ -31,12 +31,8 @@ import {
 } from "../../cli/src/watch/kill-tree.js";
 import { DEFAULT_NAMES, help, namesFor, usage } from "../../cli/src/watch/help.js";
 import { createLog } from "../../cli/src/watch/log.js";
-import {
-  fromOxcNode,
-  parseWatchGlobs,
-  parseWatchMessage,
-  type WatchGlob,
-} from "../../cli/src/watch/messages.js";
+import { fromOxcNode, parseWatchGlobs, parseWatchMessage } from "../../cli/src/watch/messages.js";
+import type { WatchGlob } from "../../cli/watch.d.ts";
 
 const abs = (p: string) => resolve(p);
 

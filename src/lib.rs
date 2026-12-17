@@ -168,7 +168,8 @@ enum TsconfigSource {
     Auto,
 }
 
-/// Extensions that TypeScript only treats as program inputs when `allowJs` is on.
+/// Extensions that TypeScript only treats as program inputs when `allowJs` is on, and that a
+/// specifier may name a TypeScript file with: the aliases of [`source_order`].
 const JS_EXTENSIONS: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
 
 /// The outcome of [`TsconfigSource::walk_nearest`].
@@ -716,10 +717,9 @@ pub struct WatchGlob {
 /// as [`WATCH_QUEUE`] is.
 static WATCH_GLOBS: LazyLock<Mutex<Vec<WatchGlob>>> = LazyLock::new(Default::default);
 
-/// Queue what a transform expanded for the watch parent. The transform builds no entry
-/// while recording is off.
+/// Queue what a transform expanded for the watch parent, while recording is on.
 fn report_watch_globs(globs: Vec<WatchGlob>) {
-    if globs.is_empty() {
+    if !watching() || globs.is_empty() {
         return;
     }
     WATCH_GLOBS.lock().unwrap_or_else(PoisonError::into_inner).extend(globs);
@@ -742,8 +742,10 @@ pub struct GlobMatcher {
     set: import_glob::GlobSet,
 }
 
+#[cfg_attr(feature = "napi", napi)]
 impl GlobMatcher {
     /// `include`, `exclude`, `dot` and `nocase` of a [`WatchGlob`].
+    #[cfg_attr(feature = "napi", napi(constructor))]
     pub fn new(
         include: Vec<String>,
         exclude: Option<Vec<String>>,
@@ -761,41 +763,16 @@ impl GlobMatcher {
     }
 
     /// Whether `file`, an absolute path with `/`, counts.
+    #[cfg_attr(feature = "napi", napi)]
     pub fn matches(&self, file: String) -> bool {
         self.set.is_match(&file)
     }
 
     /// Whether the walk enters the folder `dir`, an absolute path with `/`, as the
     /// transform's walk does: a file below it may count.
+    #[cfg_attr(feature = "napi", napi)]
     pub fn may_enter(&self, dir: String) -> bool {
         self.set.enters(&dir)
-    }
-}
-
-#[cfg(feature = "napi")]
-#[napi]
-impl GlobMatcher {
-    #[napi(constructor)]
-    pub fn new_js(
-        include: Vec<String>,
-        exclude: Option<Vec<String>>,
-        dot: Option<bool>,
-        nocase: Option<bool>,
-    ) -> Self {
-        Self::new(include, exclude, dot, nocase)
-    }
-
-    /// Whether `file`, an absolute path with `/`, counts.
-    #[napi(js_name = "matches")]
-    pub fn matches_js(&self, file: String) -> bool {
-        self.matches(file)
-    }
-
-    /// Whether the walk enters the folder `dir`, an absolute path with `/`, as the
-    /// transform's walk does: a file below it may count.
-    #[napi(js_name = "mayEnter")]
-    pub fn may_enter_js(&self, dir: String) -> bool {
-        self.may_enter(dir)
     }
 }
 
@@ -978,12 +955,6 @@ impl Drop for LoaderEnvironmentGuard {
     }
 }
 
-/// This invocation's environment, for a task that reads it later on another thread.
-#[cfg(feature = "napi")]
-fn current_loader_environment() -> Option<LoaderEnvironment> {
-    LOADER_ENVIRONMENT.with(|current| current.borrow().clone())
-}
-
 /// Rust embedders without a JavaScript invocation retain the native environment.
 fn loader_env(name: &str) -> Option<String> {
     LOADER_ENVIRONMENT.with(|current| match current.borrow().as_ref() {
@@ -996,7 +967,11 @@ fn loader_env(name: &str) -> Option<String> {
 /// Obtain this from [`OxcTransformer::capture_context`]. Clones share the caller's
 /// frozen configuration and resolver caches. This API does not require `napi`.
 #[derive(Clone)]
-pub struct CapturedLoaderContext(Arc<LoaderContext>);
+pub struct CapturedLoaderContext {
+    context: Arc<LoaderContext>,
+    /// The caller's `process.env`: `OXC_IMPORT_GLOB` is read when the file is transformed.
+    environment: Option<LoaderEnvironment>,
+}
 
 impl CapturedLoaderContext {
     /// Run synchronous work with this context, then restore the executing thread's
@@ -1005,7 +980,8 @@ impl CapturedLoaderContext {
     /// The context applies only while the closure runs. Returning a future does
     /// not carry the context into that future's later execution.
     pub fn with<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _context = LoaderContextGuard::enter(Arc::clone(&self.0));
+        let _environment = LoaderEnvironmentGuard::install(self.environment.clone());
+        let _context = LoaderContextGuard::enter(Arc::clone(&self.context));
         run()
     }
 }
@@ -2125,8 +2101,6 @@ pub fn transform_async_js(
 #[cfg(feature = "napi")]
 pub struct TransformTask {
     context: CapturedLoaderContext,
-    /// The caller's `process.env`: `OXC_IMPORT_GLOB` is read when the file is transformed.
-    environment: Option<LoaderEnvironment>,
     cwd: String,
     helper_module_name: Option<String>,
     path: String,
@@ -2140,7 +2114,6 @@ impl Task for TransformTask {
     type JsValue = Output;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let _environment = LoaderEnvironmentGuard::install(self.environment.clone());
         self.context.with(|| {
             let src_path = Path::new(&self.path);
             let cwd = PathBuf::from(&self.cwd);
@@ -2208,7 +2181,10 @@ impl OxcTransformer {
     pub fn capture_context(&self) -> CapturedLoaderContext {
         let _ = select_tsconfig(PathBuf::from(&self.cwd));
         let _ = freeze_transform_deps();
-        CapturedLoaderContext(loader_context())
+        CapturedLoaderContext {
+            context: loader_context(),
+            environment: LOADER_ENVIRONMENT.with(|current| current.borrow().clone()),
+        }
     }
 
     pub fn transform(&self, path: String, source: Either<String, &[u8]>) -> Result<Output> {
@@ -2242,7 +2218,6 @@ impl OxcTransformer {
     ) -> AsyncTask<TransformTask> {
         AsyncTask::new(TransformTask {
             context: self.capture_context(),
-            environment: current_loader_environment(),
             path,
             source,
             cwd: self.cwd.clone(),
@@ -2668,11 +2643,7 @@ fn oxc_transform<S: TryAsStr>(
         if is_cts(source_type) && cts_uses_import_meta(source_str, source_type) {
             return Err(cts_module_syntax_error(src_path));
         }
-        let msg = join_errors(diagnostics.into_vec(), source_str, src_path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to parse {}:\n{}", src_path.display(), msg),
-        ));
+        return Err(diagnostics_error("parse", diagnostics.into_vec(), source_str, src_path));
     }
     // A `.ts`/`.js` file inside a CommonJS package is reported as `commonjs`, but nothing
     // here downlevels ESM syntax — the module transform only rewrites TypeScript's
@@ -2745,7 +2716,6 @@ fn oxc_transform<S: TryAsStr>(
     let output = transform_program(
         &allocator,
         src_path,
-        cwd,
         &mut program,
         source_str,
         compiler_options,
@@ -2753,26 +2723,33 @@ fn oxc_transform<S: TryAsStr>(
         enable_top_level_await && !flip_to_module,
         helper_module_name,
         module_runner,
-        expands_import_glob(&module_record),
+        glob_importer(&module_record, src_path, cwd),
     )?;
     Ok((output, flip_to_module))
 }
 
-/// Whether [`transform_program`] runs the `import.meta.glob` pass on a file: the
-/// parser found an `import.meta`, and the pass is on for this thread ([`get_import_glob`]).
-fn expands_import_glob(module_record: &ModuleRecord<'_>) -> bool {
-    !module_record.import_metas.is_empty() && get_import_glob()
+/// The importer for the `import.meta.glob` pass of [`transform_program`], or `None` where it
+/// does not run: the parser found no `import.meta`, the pass is off for this thread
+/// ([`get_import_glob`]), or `src_path` is no file. A relative `src_path` is the transformer's,
+/// against its working directory, `cwd`.
+fn glob_importer(
+    module_record: &ModuleRecord<'_>,
+    src_path: &Path,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    if module_record.import_metas.is_empty() || !get_import_glob() {
+        return None;
+    }
+    import_glob::importer_path(src_path, cwd)
 }
 
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
 /// parsing so the CommonJS sniff path can decide from the parse result and transform
-/// straight away, without a second parse. `cwd` is as for [`oxc_transform`]: the
-/// `import.meta.glob` pass resolves a relative `src_path` against it.
+/// straight away, without a second parse. `glob_importer` is [`glob_importer`]'s answer.
 #[allow(clippy::too_many_arguments)]
 fn transform_program<'a>(
     allocator: &'a Allocator,
     src_path: &Path,
-    cwd: Option<&Path>,
     program: &mut Program<'a>,
     source_str: &str,
     compiler_options: Option<&CompilerOptions>,
@@ -2780,7 +2757,7 @@ fn transform_program<'a>(
     enable_top_level_await: bool,
     helper_module_name: Option<&str>,
     mut module_runner: Option<&mut ModuleRunner>,
-    import_glob: bool,
+    glob_importer: Option<String>,
 ) -> Result<Output> {
     let legacy_decorators =
         compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
@@ -2822,7 +2799,7 @@ fn transform_program<'a>(
     // differ from the source: `[[Set]]` field semantics, and legacy decorators, which are
     // applied to the lowered class.
     let lower_class_features = set_public_class_fields || legacy_decorators;
-    let TransformerReturn { diagnostics, .. } = Transformer::new(
+    let TransformerReturn { diagnostics, scoping, .. } = Transformer::new(
         allocator,
         src_path,
         &TransformOptions {
@@ -2934,11 +2911,7 @@ fn transform_program<'a>(
         {
             return Err(require_async_module_error(src_path));
         }
-        let msg = join_errors(diagnostics.into_vec(), source_str, src_path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to transform {}:\n{}", src_path.display(), msg),
-        ));
+        return Err(diagnostics_error("transform", diagnostics.into_vec(), source_str, src_path));
     }
 
     if cts {
@@ -2957,14 +2930,11 @@ fn transform_program<'a>(
 
     // After the TypeScript transform, as Vite's plugin runs after Vite's: what is left
     // is JavaScript. The module runner below turns the generated imports into its calls.
-    if import_glob
-        && let Err(errors) = import_glob::expand(allocator, src_path, cwd, program, source_str)
+    if let Some(importer) = glob_importer
+        && let Err(errors) =
+            import_glob::expand(allocator, &importer, program, &scoping, source_str)
     {
-        let msg = join_errors(errors, source_str, src_path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to transform {}:\n{}", src_path.display(), msg),
-        ));
+        return Err(diagnostics_error("transform", errors, source_str, src_path));
     }
 
     let esm = matches!(module_target, Some(Module::Esm));
@@ -4679,8 +4649,7 @@ pub fn create_resolve<'env>(
             let specifier_path = file_url_to_path(file_specifier)
                 .ok_or_else(|| Error::new(Status::GenericFailure, "Specifier is not a file URL"))?;
             suffix = &file_specifier[pathname.len()..];
-            let decoded = specifier_path.to_string_lossy();
-            resolver_request(Path::new("/"), &decoded)
+            resolver_request(Path::new("/"), &specifier_path.to_string_lossy())
         }
     } else if is_path_reference
         // `memchr3` takes at most three bytes, and two passes still beat one
@@ -5096,11 +5065,7 @@ fn load_commonjs_esm(
     // From here on the file is handed back transformed, so surface parse errors exactly
     // as the source-bearing path would.
     if !diagnostics.is_empty() {
-        let msg = join_errors(diagnostics.into_vec(), source, &path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to parse {}:\n{}", path.display(), msg),
-        ));
+        return Err(diagnostics_error("parse", diagnostics.into_vec(), source, &path));
     }
     // Where `tsc` would compile it to CommonJS, it stays CommonJS, compiled here and
     // handed back with its source: `cjs-module-lexer` reads an ES module importer's named
@@ -5111,7 +5076,6 @@ fn load_commonjs_esm(
         let transformed = transform_program(
             &allocator,
             &path,
-            None,
             &mut program,
             source,
             resolved_compiler_options,
@@ -5119,7 +5083,7 @@ fn load_commonjs_esm(
             false,
             helper_module_name.as_deref(),
             Some(&mut ModuleRunner::commonjs()),
-            expands_import_glob(&module_record),
+            glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
         return Ok(Some(LoadFnOutput {
@@ -5135,7 +5099,6 @@ fn load_commonjs_esm(
     let transformed = transform_program(
         &allocator,
         &path,
-        None,
         &mut program,
         source,
         resolved_compiler_options,
@@ -5143,7 +5106,7 @@ fn load_commonjs_esm(
         false,
         helper_module_name.as_deref(),
         None,
-        expands_import_glob(&module_record),
+        glob_importer(&module_record, &path, None),
     )?;
     tracing::debug!("loaded {} format: module", url);
     Ok(Some(LoadFnOutput {
@@ -5194,7 +5157,6 @@ fn reject_cts_module_syntax(
     let _ = transform_program(
         &allocator,
         path,
-        None,
         &mut program,
         source,
         resolved_compiler_options,
@@ -5203,7 +5165,7 @@ fn reject_cts_module_syntax(
         None,
         None,
         // Only the verdict on the module syntax is kept.
-        false,
+        None,
     );
     if has_cts_module_declaration(&program) { Err(cts_module_syntax_error(path)) } else { Ok(None) }
 }
@@ -5895,6 +5857,12 @@ fn has_decorator(program: &Program<'_>, source: &str) -> bool {
     let mut finder = DecoratorFinder(false);
     finder.visit_program(program);
     finder.0
+}
+
+/// `Failed to parse <path>` or `Failed to transform <path>`, with the report of [`join_errors`].
+fn diagnostics_error(action: &str, errors: Vec<OxcDiagnostic>, source: &str, path: &Path) -> Error {
+    let report = join_errors(errors, source, path);
+    Error::new(Status::GenericFailure, format!("Failed to {action} {}:\n{report}", path.display()))
 }
 
 /// Render each diagnostic as a colorless report with its location — a

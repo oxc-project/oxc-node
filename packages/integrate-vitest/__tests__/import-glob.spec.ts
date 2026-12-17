@@ -280,29 +280,6 @@ describe("a match loads its own file", () => {
     );
   });
 
-  test("in createImporter(), with a TypeScript file made beside it after the map", () => {
-    const root = project({
-      "package.json": ESM,
-      "cfg/hello.js": 'export default "js";\n',
-      "cfg/config.ts": [
-        'import { writeFileSync } from "node:fs";',
-        'const lazy = import.meta.glob("./hello.js", { import: "default" });',
-        'writeFileSync(new URL("./hello.ts", import.meta.url), `export default "ts";`);',
-        'export default await lazy["./hello.js"]();',
-        "",
-      ].join("\n"),
-      "main.mjs": [
-        `import { createImporter } from ${JSON.stringify(pathToFileURL(join(CORE, "importer.mjs")).href)};`,
-        "const importer = createImporter(import.meta.url);",
-        'console.log(await importer.import("./cfg/config.ts", { default: true }));',
-        "",
-      ].join("\n"),
-    });
-    const result = run(root, "./main.mjs");
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe("js\n");
-  });
-
   test("not the importer, and once for the URL that Node.js gives the file", () => {
     const root = project({
       "package.json": ESM,

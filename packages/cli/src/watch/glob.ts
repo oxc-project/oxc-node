@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import path from "node:path";
 
 import type { GlobWatch } from "./dirs.js";
-import type { WatchGlob } from "./messages.js";
+import type { WatchGlob, WatchOptions } from "../../watch.d.ts";
 
 // "oxc": reported by oxc-node (a tsconfig, a missing file), not by Node.js. Like "graph",
 // it counts for one run.
@@ -25,12 +25,7 @@ export interface Matcher {
 }
 
 /** What the embedder's `globMatcher` returns for one `watch:glob` entry. */
-export interface GlobTest {
-  /** Whether a file counts: an absolute path with `/` on every platform, its case kept. */
-  matches(file: string): boolean;
-  /** Whether the walk enters a folder, an absolute path with `/`: the rule the app's files were listed with. */
-  mayEnter?(dir: string): boolean;
-}
+export type GlobTest = ReturnType<NonNullable<WatchOptions["globMatcher"]>>;
 
 /** `path.posix.matchesGlob`, which Node.js 22.5 added; `what` names the globs that need it. */
 function nodeMatchesGlob(what: string): (p: string, g: string) => boolean {
@@ -268,33 +263,25 @@ function literalDir(glob: string): string {
 }
 
 /**
- * The folders the walk of a glob that the app reported skips when the embedder's matcher has no
- * `mayEnter`: `.git` and what `--exclude` covers, and, unless an `include` pattern starts in or
- * below them, `node_modules`, and folders whose name starts with `.` if `dot` is not set.
+ * The `mayEnter` of a glob whose matcher has none: not `node_modules`, nor, without `dot`, a
+ * folder whose name starts with `.`, unless an `include` pattern starts in or below it.
  */
-export function globPruneDir(
-  matcher: Pick<Matcher, "excludesDir">,
-  dot: boolean,
-  platform: NodeJS.Platform,
-  include: string[] = [],
-): (absDir: string) => boolean {
-  const win = platform === "win32";
-  const norm = (p: string) => (win ? p.replaceAll("\\", "/").toLowerCase() : p);
-  const starts = include.map((g) => `${norm(literalDir(g))}/`);
+function defaultMayEnter(glob: WatchGlob, win: boolean): (dir: string) => boolean {
+  const norm = (p: string) => (win ? p.toLowerCase() : p);
+  const starts = glob.include.map((g) => `${norm(literalDir(g))}/`);
   return (absDir) => {
     const dir = norm(absDir);
     const name = path.posix.basename(dir);
-    if (name === ".git" || matcher.excludesDir(absDir)) return true;
-    if (name !== "node_modules" && (dot || !name.startsWith("."))) return false;
-    return !starts.some((start) => start.startsWith(`${dir}/`));
+    if (name !== "node_modules" && (glob.dot || !name.startsWith("."))) return true;
+    return starts.some((start) => start.startsWith(`${dir}/`));
   };
 }
 
 /**
  * The default test for a glob the app reported, when the embedder gives no `globMatcher`: a
  * file counts when an `include` pattern matches it and no `exclude` pattern matches it or a
- * folder it is in, by `path.matchesGlob`. `dot` and `nocase` do not change it. It has no `mayEnter`, so the walk
- * skips the folders {@link globPruneDir} names.
+ * folder it is in, by `path.matchesGlob`. `dot` and `nocase` do not change it. It has no
+ * `mayEnter`, so {@link defaultMayEnter} picks the folders.
  */
 export function defaultGlobMatcher(glob: { include: string[]; exclude?: string[] }): GlobTest {
   const matchesGlob = nodeMatchesGlob("globs");
@@ -310,8 +297,8 @@ export function defaultGlobMatcher(glob: { include: string[]; exclude?: string[]
  * The watch of one entry of a `watch:glob` report, by `test`, what the embedder's `globMatcher`
  * returned for it. `--exclude` holds for every file and folder, the files the app listed too,
  * and the walk skips `.git`, as Vite's watcher does. Beyond that, `mayEnter` decides which
- * folders the walk enters, the rule the app's files were listed with; without it, the rule of
- * {@link globPruneDir}.
+ * folders the walk enters, the rule the app's files were listed with; without it,
+ * {@link defaultMayEnter} does.
  */
 export function globWatch(
   glob: WatchGlob,
@@ -320,31 +307,25 @@ export function globWatch(
   platform: NodeJS.Platform,
 ): GlobWatch {
   const win = platform === "win32";
-  const slash = win ? (p: string) => p.replaceAll("\\", "/") : (p: string) => p;
-  const isGit = (dir: string) => {
-    const name = (win ? path.win32 : path.posix).basename(dir);
-    return (win ? name.toLowerCase() : name) === ".git";
+  const slash = (p: string) => (win ? p.replaceAll("\\", "/") : p);
+  const isGit = win ? /\/\.git$/i : /\/\.git$/;
+  const mayEnter = test.mayEnter?.bind(test) ?? defaultMayEnter(glob, win);
+  // The embedder's code: what it throws for does not count.
+  const ask = (rule: (p: string) => boolean, p: string) => {
+    try {
+      return rule(p);
+    } catch {
+      return false;
+    }
   };
   return {
     roots: glob.roots.map((r) => ({ base: r.base, depth: r.depth ?? Infinity })),
     files: glob.files,
-    counts: (file) => {
-      if (matcher.excludes(file)) return false;
-      try {
-        return test.matches(slash(file));
-      } catch {
-        return false;
-      }
+    // `--exclude` second: its globs cost more than the embedder's matcher.
+    counts: (file) => ask((p) => test.matches(p), slash(file)) && !matcher.excludes(file),
+    prune: (absDir) => {
+      const dir = slash(absDir);
+      return isGit.test(dir) || matcher.excludesDir(absDir) || !ask(mayEnter, dir);
     },
-    prune: test.mayEnter
-      ? (dir) => {
-          if (matcher.excludesDir(dir) || isGit(dir)) return true;
-          try {
-            return !test.mayEnter!(slash(dir));
-          } catch {
-            return true;
-          }
-        }
-      : globPruneDir(matcher, glob.dot ?? false, platform, glob.include),
   };
 }

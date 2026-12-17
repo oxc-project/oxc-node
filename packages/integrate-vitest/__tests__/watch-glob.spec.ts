@@ -3,7 +3,6 @@ import { describe, expect, test } from "vitest";
 import {
   defaultGlobMatcher,
   expandBraces,
-  globPruneDir,
   globWatch,
   makeMatcher,
 } from "../../cli/src/watch/glob.js";
@@ -39,7 +38,7 @@ describe("globs the app reports", () => {
     expect(test.matches("/p/api/v1/__tests__/deep/b.ts")).toBe(false);
     expect(test.matches("/p/routes/a.js")).toBe(false);
     expect(test.matches("/p/routes/deep/a.ts")).toBe(false);
-    // It does not say which folders the walk enters: `globPruneDir` does.
+    // It does not say which folders the walk enters.
     expect("mayEnter" in test).toBe(false);
   });
 
@@ -94,15 +93,10 @@ describe("globs the app reports", () => {
     expect(watch.prune("/proj/src/.git")).toBe(true);
     expect(watch.prune("/proj/src/dist")).toBe(true);
     expect(asked).toEqual(["/proj/src/node_modules", "/proj/src/.config", "/proj/src/no"]);
-    // `--exclude` holds for a file before the embedder's matcher is asked.
+    // `--exclude` holds for a file that the embedder's matcher accepts.
     expect(watch.counts("/proj/src/skip.ts")).toBe(false);
     expect(watch.counts("/proj/src/a.ts")).toBe(true);
     expect(watch.counts("/proj/src/a.md")).toBe(false);
-    // Without `mayEnter`: the rule of `globPruneDir`.
-    const plain = globWatch(glob, { matches: () => true }, matcher([]), "linux");
-    expect(plain.prune("/proj/src/node_modules")).toBe(true);
-    expect(plain.prune("/proj/src/.config")).toBe(true);
-    expect(plain.prune("/proj/src/routes")).toBe(false);
   });
 
   test("Windows: the embedder's matcher gets paths with /, and .git is skipped in any case", () => {
@@ -122,24 +116,36 @@ describe("globs the app reports", () => {
     expect(seen).toEqual(["C:/proj/a.ts", "C:/proj/sub"]);
   });
 
-  test("the walk skips node_modules and .git, dot folders unless dot, and what --exclude covers", () => {
-    const prune = globPruneDir(matcher([], ["dist/**"]), false, "linux");
-    expect(prune("/proj/src/node_modules")).toBe(true);
-    expect(prune("/proj/.git")).toBe(true);
-    expect(prune("/proj/src/.hidden")).toBe(true);
-    expect(prune("/proj/dist")).toBe(true);
-    expect(prune("/proj/src/routes")).toBe(false);
-    const dot = globPruneDir(matcher([]), true, "linux");
-    expect(dot("/proj/src/.hidden")).toBe(false);
-    expect(dot("/proj/src/node_modules")).toBe(true);
-    expect(dot("/proj/.git")).toBe(true);
-  });
+  describe("without it, the walk skips", () => {
+    const pruneOf = (
+      dot: boolean,
+      excludes: Parameters<typeof globWatch>[2],
+      platform: NodeJS.Platform = "linux",
+    ) => {
+      const glob = { roots: [], include: [], dot };
+      const watch = globWatch(glob, { matches: () => true }, excludes, platform);
+      return (dir: string) => watch.prune(dir);
+    };
 
-  test("Windows: names in any case", () => {
-    const prune = globPruneDir({ excludesDir: () => false }, false, "win32");
-    expect(prune("C:\\proj\\Node_Modules")).toBe(true);
-    expect(prune("C:\\proj\\.GIT")).toBe(true);
-    expect(prune("C:\\proj\\src")).toBe(false);
+    test("node_modules and .git, dot folders unless dot, and what --exclude covers", () => {
+      const prune = pruneOf(false, matcher([], ["dist/**"]));
+      expect(prune("/proj/src/node_modules")).toBe(true);
+      expect(prune("/proj/.git")).toBe(true);
+      expect(prune("/proj/src/.hidden")).toBe(true);
+      expect(prune("/proj/dist")).toBe(true);
+      expect(prune("/proj/src/routes")).toBe(false);
+      const dot = pruneOf(true, matcher([]));
+      expect(dot("/proj/src/.hidden")).toBe(false);
+      expect(dot("/proj/src/node_modules")).toBe(true);
+      expect(dot("/proj/.git")).toBe(true);
+    });
+
+    test("names in any case on Windows", () => {
+      const prune = pruneOf(false, { excludes: () => false, excludesDir: () => false }, "win32");
+      expect(prune("C:\\proj\\Node_Modules")).toBe(true);
+      expect(prune("C:\\proj\\.GIT")).toBe(true);
+      expect(prune("C:\\proj\\src")).toBe(false);
+    });
   });
 });
 

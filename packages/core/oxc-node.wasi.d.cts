@@ -9,6 +9,7 @@ export declare const __napiBindingTarget: "wasm32-wasi";
  * the rules the transform listed its files with. For the `globMatcher` of `runWatch`.
  */
 export declare class GlobMatcher {
+  /** `include`, `exclude`, `dot` and `nocase` of a [`WatchGlob`]. */
   constructor(
     include: Array<string>,
     exclude?: Array<string> | undefined | null,

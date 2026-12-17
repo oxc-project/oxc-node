@@ -14,6 +14,7 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  * the rules the transform listed its files with. For the `globMatcher` of `runWatch`.
  */
 export declare class GlobMatcher {
+  /** `include`, `exclude`, `dot` and `nocase` of a [`WatchGlob`]. */
   constructor(include: Array<string>, exclude?: Array<string> | undefined | null, dot?: boolean | undefined | null, nocase?: boolean | undefined | null)
   /** Whether `file`, an absolute path with `/`, counts. */
   matches(file: string): boolean

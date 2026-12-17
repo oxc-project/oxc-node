@@ -18,19 +18,21 @@ use std::{
 use oxc::{
     allocator::{Allocator, TakeIn},
     ast::ast::{
-        Argument, ArrayExpressionElement, BindingIdentifier, CallExpression, Expression,
-        IdentifierReference, ImportMeta, ObjectPropertyKind, Program,
+        Argument, ArrayExpressionElement, CallExpression, Expression, ImportMeta,
+        ObjectPropertyKind, Program,
     },
-    ast_visit::{Visit, VisitMut, walk_mut},
+    ast_visit::{VisitMut, walk_mut},
     diagnostics::OxcDiagnostic,
+    semantic::Scoping,
     span::{GetSpan, Span},
 };
 
-use globstar::{CompileOptions, DirMatch, Glob};
+use globstar::{CompileOptions, Glob};
 
 use crate::{
-    WatchGlob, WatchGlobRoot, encode_file_url_path, file_url_to_path, generated_expression,
-    has_module_declaration, parse_generated_module, report_watch_globs, scheme_len, watching,
+    EXACT_FILE, JS_EXTENSIONS, WatchGlob, WatchGlobRoot, encode_file_url_path, file_url_to_path,
+    generated_expression, has_module_declaration, parse_generated_module, report_watch_globs,
+    scheme_len,
 };
 
 /// The prefix of the names eager imports bind, as in Vite.
@@ -38,43 +40,36 @@ const NAME_PREFIX: &str = "__vite_glob_";
 
 /// Expand every glob call in `program`, the importer's syntax tree after the TypeScript
 /// transform, and record the calls for the watch parent. `source` is the importer's
-/// source: the spans of the errors point into it. A relative `src_path` is resolved
-/// against `cwd`, the transformer's working directory.
+/// source: the spans of the errors point into it. `importer` is [`importer_path`]'s, and
+/// `scoping` the transformer's.
 pub(crate) fn expand<'a>(
     allocator: &'a Allocator,
-    src_path: &Path,
-    cwd: Option<&Path>,
+    importer: &str,
     program: &mut Program<'a>,
+    scoping: &Scoping,
     source: &str,
 ) -> Result<(), Vec<OxcDiagnostic>> {
-    let globs = expand_calls(allocator, src_path, cwd, program, source, watching())?;
-    report_watch_globs(globs);
+    report_watch_globs(expand_calls(allocator, importer, program, scoping, source)?);
     Ok(())
 }
 
-/// [`expand`], returning the watch entries instead of recording them, and only when
-/// `report` asks for them.
+/// [`expand`], returning the watch entries instead of recording them.
 fn expand_calls<'a>(
     allocator: &'a Allocator,
-    src_path: &Path,
-    cwd: Option<&Path>,
+    importer: &str,
     program: &mut Program<'a>,
+    scoping: &Scoping,
     source: &str,
-    report: bool,
 ) -> Result<Vec<WatchGlob>, Vec<OxcDiagnostic>> {
-    if !has_glob_word(source.as_bytes()) {
+    if memchr::memmem::find(source.as_bytes(), b"glob").is_none() {
         return Ok(Vec::new());
     }
-    // A `data:` URL or a custom scheme has no folder to match files in.
-    let Some(importer) = importer_path(src_path, cwd) else { return Ok(Vec::new()) };
-    let prefix = free_prefix(program, source);
     let mut expander = Expander {
         allocator,
         source,
-        importer_dir: parent(&importer),
-        importer: &importer,
-        prefix,
-        report,
+        importer_dir: parent(importer),
+        importer,
+        prefix: free_prefix(scoping, source),
         calls: 0,
         other_import_metas: 0,
         imports: String::new(),
@@ -106,60 +101,18 @@ fn expand_calls<'a>(
     Ok(globs)
 }
 
-/// Whether `source` holds `glob` as a word of its own, as a glob call spells it: with no
-/// identifier byte (`[A-Za-z0-9_$]`, the `\` of an escape, or a byte of a non-ASCII
-/// character) on either side. A name that only contains it, such as `globalThis`, skips
-/// the pass.
-fn has_glob_word(source: &[u8]) -> bool {
-    let in_name = |byte: u8| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'\\') || byte >= 0x80
-    };
-    memchr::memmem::find_iter(source, b"glob").any(|at| {
-        !(at > 0 && in_name(source[at - 1])) && !source.get(at + 4).is_some_and(|&b| in_name(b))
-    })
-}
-
 /// The prefix of the names the eager imports bind: [`NAME_PREFIX`], with `_` added until no
-/// name of the source starts with it. A name in the source text counts, also one in a string
-/// that `eval` could read. A name spelled with a `\u` escape is in the text only in that
-/// spelling, so then the identifiers of the syntax tree count too: the declared ones, and the
-/// references that a new module binding would shadow.
-fn free_prefix(program: &Program<'_>, source: &str) -> String {
-    let mut names = Vec::new();
-    if memchr::memmem::find(source.as_bytes(), b"\\u").is_some() {
-        let mut scan = NameScan { names: &mut names };
-        scan.visit_program(program);
-    }
+/// name of the program starts with it, declared or global. A name in the source text counts
+/// too, as in a string that `eval` could read.
+fn free_prefix(scoping: &Scoping, source: &str) -> String {
     let mut prefix = NAME_PREFIX.to_owned();
     while memchr::memmem::find(source.as_bytes(), prefix.as_bytes()).is_some()
-        || names.iter().any(|name| name.starts_with(&prefix))
+        || scoping.symbol_names().any(|name| name.starts_with(&prefix))
+        || scoping.root_unresolved_references().keys().any(|name| name.starts_with(&prefix))
     {
         prefix.push('_');
     }
     prefix
-}
-
-/// The identifiers of a program that start with [`NAME_PREFIX`].
-struct NameScan<'n> {
-    names: &'n mut Vec<String>,
-}
-
-impl NameScan<'_> {
-    fn note(&mut self, name: &str) {
-        if name.starts_with(NAME_PREFIX) {
-            self.names.push(name.to_owned());
-        }
-    }
-}
-
-impl<'a> Visit<'a> for NameScan<'_> {
-    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
-        self.note(it.name.as_str());
-    }
-
-    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        self.note(it.name.as_str());
-    }
 }
 
 /// What a glob call is replaced with.
@@ -180,10 +133,8 @@ struct Expander<'a, 'i> {
     /// The importer, absolute and with `/`.
     importer: &'i str,
     importer_dir: &'i str,
-    /// [`NAME_PREFIX`], with `_` added until the source does not contain it.
+    /// [`free_prefix`]'s.
     prefix: String,
-    /// Whether to build the watch entries.
-    report: bool,
     /// The glob calls seen so far, in source order.
     calls: usize,
     /// The `import.meta` expressions that are not the callee of an expanded call.
@@ -273,7 +224,6 @@ impl<'a> Expander<'a, '_> {
             None => self.importer_dir.to_owned(),
         };
         let mut include = Vec::new();
-        let mut folders = Vec::new();
         let mut negatives = Vec::new();
         for (pattern, _) in &patterns {
             if let Some(negative) = pattern.strip_prefix('!') {
@@ -281,55 +231,39 @@ impl<'a> Expander<'a, '_> {
                 negatives.extend(translate(negative.strip_suffix('/').unwrap_or(negative)));
                 continue;
             }
-            for pattern in translate(pattern) {
-                let resolved = resolve(&dir, &pattern);
-                include.push(resolved.pattern);
-                folders.push((resolved.dir, resolved.depth));
-            }
+            include.extend(translate(pattern).iter().map(|pattern| resolve(&dir, pattern)));
         }
         // A `!**` pattern starts at the folder the positive patterns share, as in Vite, so
         // the names of the folders above it have no effect.
-        let shared = common_dir(folders.iter().map(|(dir, _)| dir.as_str()));
+        let shared = shared_dir(&include);
         let exclude: Vec<String> = negatives
             .iter()
             .map(|pattern| {
                 if pattern.starts_with("**") {
-                    format!("{}/{pattern}", escape(shared))
+                    format!("{}/{pattern}", escape(&shared))
                 } else {
-                    resolve(&dir, pattern).pattern
+                    resolve(&dir, pattern)
                 }
             })
             .collect();
-        let nocase = options.case_sensitive == Some(false);
-        let set = GlobSet::from_patterns(&include, &exclude, options.exhaustive, nocase);
+        let set = GlobSet::from_patterns(&include, &exclude, options.exhaustive, options.nocase);
         let mut files = Vec::new();
         let mut roots = Vec::new();
-        if !folders.is_empty() {
+        if !include.is_empty() {
             // One walk, as in Vite: each file is found once, under its name on disk, also
             // where two patterns spell a folder in two ways.
-            let levels = |dir: &str| dir[shared.len()..].trim_end_matches('/').matches('/').count();
-            let depth = folders
-                .iter()
-                .map(|(dir, depth)| Some(depth.as_ref()? + u32::try_from(levels(dir)).ok()?))
-                .try_fold(0, |deepest, depth| Some(deepest.max(depth?)));
-            // `/` and `C:/` keep their `/`.
-            let base = if shared.is_empty() || shared.ends_with(':') {
-                format!("{shared}/")
-            } else {
-                shared.to_owned()
-            };
-            roots = walk(WatchGlobRoot { base, depth }, &set, &mut files);
+            roots = walk(walk_root(&include, shared), &set, &mut files);
         }
         files.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         let text = self.generate(index, form, &dir, &options, &files);
         // The watcher gets the importer too: the glob matches it.
-        if self.report && !include.is_empty() {
+        if !include.is_empty() {
             self.globs.push(WatchGlob {
                 roots,
                 include,
                 exclude: (!exclude.is_empty()).then_some(exclude),
                 dot: options.exhaustive.then_some(true),
-                nocase: nocase.then_some(true),
+                nocase: options.nocase.then_some(true),
                 files: Some(files),
             });
         }
@@ -401,24 +335,23 @@ fn json(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_default()
 }
 
-/// A relative path as a relative URL: a specifier of `import` is a URL, so `%` would start an
-/// escape, `#` a fragment and `?` a query, and the URL parser reads `\` as `/` and drops tabs
-/// and line breaks. The path is percent-encoded as `pathToFileURL` encodes one, `/` and `.`
-/// kept, and Node.js decodes it back to the path. A file with a glob call stays an ES
-/// module, so its imports never become `require()` calls, which take paths.
-fn url_specifier(path: &str) -> Cow<'_, str> {
-    encode_file_url_path(path)
-}
-
-/// The specifier of the generated import of the file at `path`, relative to the importer. The
-/// resolver tries `x.ts` for `./x.js`, which is right for an import somebody wrote, but a map
-/// loads the file it lists, also when `x.ts` is made after it. So a specifier that the
-/// resolver would try other extensions for says that it is exact ([`crate::EXACT_FILE`]).
+/// The specifier of the generated import of the file at `path`, relative to the importer.
+///
+/// A specifier of `import` is a URL, so `%` would start an escape, `#` a fragment and `?` a
+/// query, and the URL parser reads `\` as `/` and drops tabs and line breaks. The path is
+/// percent-encoded as `pathToFileURL` encodes one, and Node.js decodes it back to the path. A
+/// file with a glob call stays an ES module, so its imports never become `require()` calls,
+/// which take paths.
+///
+/// The resolver tries `x.ts` for `./x.js`, which is right for an import somebody wrote, but a
+/// map loads the file it lists, also when `x.ts` is made after it. So the specifier of a
+/// JavaScript file says that it is exact ([`EXACT_FILE`]).
 fn import_specifier(path: &str) -> String {
-    let specifier = url_specifier(path);
-    let aliased = [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| specifier.ends_with(ext));
+    let specifier = encode_file_url_path(path);
+    let aliased =
+        specifier.rsplit_once('.').is_some_and(|(_, extension)| JS_EXTENSIONS.contains(&extension));
     match specifier.rsplit_once('/') {
-        Some((dir, name)) if aliased => format!("{dir}{}{name}", crate::EXACT_FILE),
+        Some((dir, name)) if aliased => format!("{dir}{EXACT_FILE}{name}"),
         _ => specifier.into_owned(),
     }
 }
@@ -441,7 +374,8 @@ struct GlobOptions {
     import: Option<String>,
     exhaustive: bool,
     base: Option<(String, Span)>,
-    case_sensitive: Option<bool>,
+    /// `caseSensitive: false`.
+    nocase: bool,
 }
 
 fn syntax_error(message: &str, span: Span) -> OxcDiagnostic {
@@ -532,9 +466,6 @@ fn is_relative(path: &str) -> bool {
 
 /// A pattern: a string, or a template without expressions, by its raw text.
 fn pattern_literal(expression: &Expression<'_>) -> Result<(String, Span), OxcDiagnostic> {
-    let not_string = |kind: &str, span: Span| {
-        syntax_error(&format!("Expected glob to be a string, but got \"{kind}\""), span)
-    };
     match expression {
         Expression::StringLiteral(string) => match string.value.as_str() {
             Some(value) => Ok((value.to_owned(), string.span)),
@@ -549,16 +480,17 @@ fn pattern_literal(expression: &Expression<'_>) -> Result<(String, Span), OxcDia
                 template.span,
             )),
         },
-        Expression::NumericLiteral(literal) => Err(not_string("number", literal.span)),
-        Expression::BooleanLiteral(literal) => Err(not_string("boolean", literal.span)),
-        Expression::BigIntLiteral(literal) => Err(not_string("bigint", literal.span)),
-        Expression::NullLiteral(literal) => Err(not_string("object", literal.span)),
-        Expression::RegExpLiteral(literal) => Err(not_string("object", literal.span)),
-        expression => Err(syntax_error("Could only use literals", expression.span())),
+        expression => Err(match Literal::of(expression) {
+            Some(literal) => syntax_error(
+                &format!("Expected glob to be a string, but got \"{}\"", literal.type_name()),
+                expression.span(),
+            ),
+            None => syntax_error("Could only use literals", expression.span()),
+        }),
     }
 }
 
-/// An option value that is a literal.
+/// The value of a literal.
 enum Literal {
     String(String),
     Boolean(bool),
@@ -603,27 +535,14 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<OxcDiagnostic>) -> Gl
         return options;
     };
     for property in &object.properties {
-        // A spread, and from oxc 0.162 on a method, getter or setter, are kinds of their own.
+        // A spread, a method, a getter or a setter.
         let ObjectPropertyKind::ObjectProperty(property) = property else {
             errors.push(not_static(property.span()));
             continue;
         };
-        // Before oxc 0.162 a method, getter or setter is an `ObjectProperty` too, and fields
-        // that later versions dropped mark it. The spans and the value tell it in every
-        // version: a computed key (`[a]: 1`), a getter or setter (`get a() {}`) and an `async`
-        // or `*` method start their property before the key, and a method's value is a
-        // function, which is no literal anyway.
-        if property.key.span().start != property.span.start
-            || property.shorthand
-            || matches!(property.value, Expression::FunctionExpression(_))
-        {
-            errors.push(not_static(property.span));
-            continue;
-        }
-        // An identifier, a string or a number; `static_name` reads each in every oxc version.
-        let Some(key) =
-            property.key.static_name().and_then(|name| name.as_str().map(str::to_owned))
-        else {
+        // A computed key has no literal name.
+        let name = property.key.literal_name().filter(|_| !property.shorthand);
+        let Some(key) = name.as_ref().and_then(|name| name.as_str()) else {
             errors.push(not_static(property.span));
             continue;
         };
@@ -641,7 +560,7 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<OxcDiagnostic>) -> Gl
             errors.push(not_static(property.span));
             continue;
         };
-        let expected = match key.as_str() {
+        let expected = match key {
             "eager" | "exhaustive" | "caseSensitive" => "boolean",
             "import" | "base" => "string",
             _ => {
@@ -652,10 +571,10 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<OxcDiagnostic>) -> Gl
                 continue;
             }
         };
-        match (key.as_str(), value) {
+        match (key, value) {
             ("eager", Literal::Boolean(value)) => options.eager = value,
             ("exhaustive", Literal::Boolean(value)) => options.exhaustive = value,
-            ("caseSensitive", Literal::Boolean(value)) => options.case_sensitive = Some(value),
+            ("caseSensitive", Literal::Boolean(value)) => options.nocase = !value,
             ("import", Literal::String(value)) => options.import = Some(value),
             ("base", Literal::String(value)) => options.base = Some((value, property.value.span())),
             (_, value) => errors.push(
@@ -673,7 +592,7 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<OxcDiagnostic>) -> Gl
 /// The importer as an absolute, normalized path with `/`, or `None` when `src_path` is
 /// not a file: a `data:` URL or a custom scheme. The load hook passes a `file:` URL; a
 /// transformer may pass a path relative to its working directory, `cwd`.
-fn importer_path(src_path: &Path, cwd: Option<&Path>) -> Option<String> {
+pub(crate) fn importer_path(src_path: &Path, cwd: Option<&Path>) -> Option<String> {
     let text = src_path.to_str()?;
     let path = if text.starts_with("file:") {
         file_url_to_path(text)?
@@ -699,8 +618,7 @@ fn is_url(text: &str) -> bool {
     scheme_len(text).is_some_and(|len| len >= 2)
 }
 
-/// The length of the root of a path with `/`: `/`, `C:/` or `//server/share/`, and 0
-/// for a relative path.
+/// The length of the root of an absolute path with `/`: `/`, `C:/` or `//server/share/`.
 fn root_len(path: &str) -> usize {
     let bytes = path.as_bytes();
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
@@ -719,8 +637,8 @@ fn root_len(path: &str) -> usize {
     usize::from(path.starts_with('/'))
 }
 
-/// A path with `/`, with no `.`, empty, or resolvable `..` segment, as `path.posix.normalize`
-/// makes it. It ends with `/` only when it is a root.
+/// An absolute path with `/`, with no `.`, `..` or empty segment. It ends with `/` only when
+/// it is a root.
 fn normalize(path: &str) -> String {
     let root = &path[..root_len(path)];
     let mut parts: Vec<&str> = Vec::new();
@@ -728,24 +646,17 @@ fn normalize(path: &str) -> String {
         match part {
             "" | "." => {}
             ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else if root.is_empty() {
-                    parts.push("..");
-                }
+                parts.pop();
             }
             part => parts.push(part),
         }
     }
     let mut normalized = String::with_capacity(path.len());
     normalized.push_str(root);
-    if !root.is_empty() && !root.ends_with('/') {
+    if !root.ends_with('/') {
         normalized.push('/');
     }
     normalized.push_str(&parts.join("/"));
-    if normalized.is_empty() {
-        normalized.push('.');
-    }
     normalized
 }
 
@@ -767,27 +678,17 @@ fn parent(path: &str) -> &str {
     }
 }
 
-/// `to` relative to the folder `from`, both normalized and absolute.
-fn relative(from: &str, to: &str) -> String {
-    let (from_root, to_root) = (&from[..root_len(from)], &to[..root_len(to)]);
-    if from_root != to_root {
-        return to.to_owned();
-    }
-    let segments = |path: &'_ str, root: usize| -> Vec<String> {
-        path[root..].split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect()
-    };
-    let from = segments(from, from_root.len());
-    let to = segments(to, to_root.len());
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let mut parts = vec![".."; from.len() - common];
-    parts.extend(to[common..].iter().map(String::as_str));
-    parts.join("/")
-}
-
-/// `file` as an import from the folder `dir`: relative, starting with `./` or `../`.
+/// `file` as an import from the folder `dir`: relative, starting with `./` or `../`. Both are
+/// normalized and have the same root, as every pattern is relative to the importer.
 fn relative_import(dir: &str, file: &str) -> String {
-    let path = relative(dir, file);
-    if is_relative(&path) { path } else { format!("./{path}") }
+    fn segments(path: &str) -> Vec<&str> {
+        path.split('/').filter(|part| !part.is_empty()).collect()
+    }
+    let (from, to) = (segments(dir), segments(file));
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let ups = from.len() - common;
+    let start = if ups == 0 { "./".to_owned() } else { "../".repeat(ups) };
+    start + &to[common..].join("/")
 }
 
 /// The characters that are glob syntax, unless escaped with `\`.
@@ -845,8 +746,7 @@ fn translate(pattern: &str) -> Vec<String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut translated = String::with_capacity(pattern.len());
     rewrite(&chars, false, &mut translated);
-    let literal =
-        translated != pattern && first_glob_char(pattern).is_none() && chars.contains(&'(');
+    let literal = translated != pattern && first_glob_char(pattern).is_none();
     if literal { vec![translated, pattern.to_owned()] } else { vec![translated] }
 }
 
@@ -1062,37 +962,40 @@ fn range_class(body: &[char]) -> Option<String> {
     Some(format!("[{low}-{high}]"))
 }
 
-/// A relative pattern joined to its folder.
-struct Resolved {
-    /// The folder before the first glob character, literal.
-    dir: String,
-    /// `dir` escaped, `/`, and the rest of the pattern.
-    pattern: String,
-    /// The levels below `dir` the pattern reaches, or `None` for any number.
-    depth: Option<u32>,
-}
-
 /// `pattern`, which starts with `./` or `../`, joined to the folder `dir`. Glob characters
 /// in `dir`, and in the folders the pattern names before its first glob character, are
 /// literal.
-fn resolve(dir: &str, pattern: &str) -> Resolved {
+fn resolve(dir: &str, pattern: &str) -> String {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
     let head = first_glob_char(pattern).map_or(pattern, |at| &pattern[..at]);
-    let (literal, rest) = match head.rfind('/') {
-        Some(at) => (&pattern[..at], &pattern[at + 1..]),
-        None => ("", pattern),
+    let (dir, rest) = match head.rfind('/') {
+        Some(at) => (join(dir, &unescape(&pattern[..at])), &pattern[at + 1..]),
+        None => (dir.to_owned(), pattern),
     };
-    let dir = if literal.is_empty() { dir.to_owned() } else { join(dir, &unescape(literal)) };
-    // `globstar` reads only a literal `**` as any number of levels. A brace expands to no
-    // more `/` than its text holds, so the segments of the text bound every alternative.
-    let depth =
-        (!rest.contains("**")).then(|| u32::try_from(rest.split('/').count()).unwrap_or(u32::MAX));
-    let mut glob = escape(&dir);
-    if !glob.ends_with('/') {
-        glob.push('/');
-    }
-    glob.push_str(rest);
-    Resolved { dir, pattern: glob, depth }
+    let dir = escape(&dir);
+    if dir.ends_with('/') { format!("{dir}{rest}") } else { format!("{dir}/{rest}") }
+}
+
+/// [`common_dir`] of the folders that the absolute patterns `include` start in.
+fn shared_dir(include: &[String]) -> String {
+    let dirs: Vec<String> = include.iter().map(|glob| literal_dir(glob)).collect();
+    common_dir(dirs.iter().map(String::as_str)).to_owned()
+}
+
+/// The walk for the absolute patterns `include`: from `shared`, their [`shared_dir`], to the
+/// deepest level that one of them reaches.
+fn walk_root(include: &[String], shared: String) -> WatchGlobRoot {
+    // `globstar` reads only a literal `**` as any number of levels, and the literal folder of
+    // a pattern has its `*` escaped. A brace expands to no more `/` than its text holds, so
+    // the `/` in the text bound every alternative.
+    let slashes = |text: &str| text.matches('/').count();
+    let depth = (!include.iter().any(|glob| glob.contains("**"))).then(|| {
+        let deepest = include.iter().map(|glob| slashes(glob)).max().unwrap_or_default();
+        u32::try_from(deepest - slashes(&shared)).unwrap_or(u32::MAX)
+    });
+    // `/` and `C:/` keep their `/`.
+    let is_root = shared.is_empty() || shared.ends_with(':');
+    WatchGlobRoot { base: if is_root { shared + "/" } else { shared }, depth }
 }
 
 /// The deepest folder that holds every folder of `dirs`, without a `/` at its end: empty for
@@ -1167,9 +1070,7 @@ impl Pattern {
 
     /// Whether something below the folder `dir` may match.
     fn may_enter(&self, dir: &str) -> bool {
-        self.glob.as_ref().is_some_and(|glob| {
-            !matches!(glob.match_dir(dir.as_bytes()), DirMatch::Pruned | DirMatch::Match)
-        })
+        self.glob.as_ref().is_some_and(|glob| glob.match_dir(dir.as_bytes()).may_match_below())
     }
 }
 
@@ -1183,10 +1084,9 @@ impl GlobSet {
         nocase: bool,
     ) -> Self {
         // Of the folders as written: the walk starts there, whatever the case of its name.
-        let dirs: Vec<String> = include.iter().map(|glob| literal_dir(glob)).collect();
-        let shared = common_dir(dirs.iter().map(String::as_str));
+        let shared = shared_dir(include);
         Self {
-            shared: if nocase { shared.to_lowercase() } else { shared.to_owned() },
+            shared: if nocase { shared.to_lowercase() } else { shared },
             include: include.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect(),
             exclude: exclude.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect(),
             dot,
@@ -1329,6 +1229,7 @@ mod tests {
     use oxc::{
         codegen::Codegen,
         parser::{Parser, ParserReturn},
+        semantic::SemanticBuilder,
         span::SourceType,
     };
     use oxc_sourcemap::SourceMap;
@@ -1387,7 +1288,9 @@ mod tests {
         let ParserReturn { mut program, diagnostics, .. } =
             Parser::new(&allocator, source, SourceType::mjs()).parse();
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        match expand_calls(&allocator, Path::new(importer), None, &mut program, source, true) {
+        let importer = importer_path(Path::new(importer), None).unwrap();
+        let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
+        match expand_calls(&allocator, &importer, &mut program, &scoping, source) {
             Ok(globs) => Ok((Codegen::new().build(&program).code, globs)),
             Err(errors) => Err(errors
                 .into_iter()
@@ -1421,6 +1324,11 @@ mod tests {
             .filter(|&at| parts.get(at + 1).is_some_and(|next| next.starts_with(": ")))
             .map(|at| parts[at].to_owned())
             .collect()
+    }
+
+    /// The keys of `import.meta.glob(<arguments>)` in the module `importer`.
+    fn keys_of(importer: &str, arguments: &str) -> Vec<String> {
+        keys(&code(importer, &format!("Object.keys(import.meta.glob({arguments}));")))
     }
 
     /// The specifiers of the `import()` calls in `code`.
@@ -1750,15 +1658,6 @@ mod tests {
                 },
             ]
         );
-        // No entry unless asked.
-        let allocator = Allocator::default();
-        let source = "import.meta.glob('./*.ts');\n";
-        let mut program = Parser::new(&allocator, source, SourceType::mjs()).parse().program;
-        assert!(
-            expand_calls(&allocator, Path::new(&main), None, &mut program, source, false)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     // Without `exhaustive`, as picomatch without `dot` and with `**/node_modules/**`
@@ -1778,8 +1677,7 @@ mod tests {
             ],
         );
         let main = fixture.path("main.mjs");
-        let keys =
-            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        let keys = |arguments: &str| keys_of(&main, arguments);
         assert_eq!(keys("'./r/**/*.ts'"), ["./r/a.ts"]);
         assert_eq!(keys("'./r/**/.*.ts'"), ["./r/.hidden.ts", "./r/sub/.z.ts"]);
         assert_eq!(keys("'./r/.dir/*.ts'"), ["./r/.dir/x.ts"]);
@@ -1859,8 +1757,7 @@ mod tests {
             ],
         );
         let main = fixture.path("main.mjs");
-        let keys =
-            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        let keys = |arguments: &str| keys_of(&main, arguments);
         assert_eq!(keys("'./r/x.(ts|tsx)'"), ["./r/x.ts", "./r/x.tsx"]);
         assert_eq!(keys("['./r/*.(ts|tsx|mdx)', '!./r/*.(mdx)']"), ["./r/x.ts", "./r/x.tsx"]);
         assert_eq!(keys("'./r/a{1..2}.js'"), ["./r/a1.js", "./r/a2.js"]);
@@ -1880,8 +1777,7 @@ mod tests {
             &["r/a/.config/x.ts", "r/a/b/.config/y.ts", "r/a/.other/z.ts", "r/a/w.ts"],
         );
         let main = fixture.path("main.mjs");
-        let keys =
-            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        let keys = |arguments: &str| keys_of(&main, arguments);
         assert_eq!(keys("'./r/*/.config/*.ts'"), ["./r/a/.config/x.ts"]);
         assert_eq!(keys("'./r/**/.config/*.ts'"), ["./r/a/.config/x.ts", "./r/a/b/.config/y.ts"]);
         assert_eq!(keys("'./r/**/*.ts'"), ["./r/a/w.ts"]);
@@ -1924,9 +1820,9 @@ mod tests {
             assert!(eager.contains(expected), "{expected} in {eager}");
         }
         // Characters a file name cannot hold on every platform.
-        assert_eq!(url_specifier("./a?b\\c\td\ne\rf.ts"), "./a%3Fb%5Cc%09d%0Ae%0Df.ts");
-        assert_eq!(url_specifier("./é f.ts"), "./%C3%A9%20f.ts");
-        assert_eq!(url_specifier("../a/b.c.ts"), "../a/b.c.ts");
+        assert_eq!(import_specifier("./a?b\\c\td\ne\rf.ts"), "./a%3Fb%5Cc%09d%0Ae%0Df.ts");
+        assert_eq!(import_specifier("./é f.ts"), "./%C3%A9%20f.ts");
+        assert_eq!(import_specifier("../a/b.c.ts"), "../a/b.c.ts");
     }
 
     // As in Vite, which finds the calls in the source text, an escaped `glob` is no glob call,
@@ -1942,20 +1838,6 @@ mod tests {
         ] {
             let out = code(&main, source);
             assert!(out.contains("import.meta.glob(\"./r/*.ts\")"), "{source}: {out}");
-        }
-    }
-
-    // The pass runs only on a source that spells `glob` as a word of its own.
-    #[test]
-    fn the_pass_needs_glob_as_a_word() {
-        assert!(has_glob_word(b"import.meta.glob('./*.ts')"));
-        assert!(has_glob_word(b"import.meta.glob<T>('./*.ts')"));
-        assert!(has_glob_word(b"glob"));
-        assert!(has_glob_word(b"globalThis; /* glob */"));
-        for source in
-            ["globalThis.x", "$glob", "_glob", "glob$", "globs", "\\u0067glob", "églob", "glob1"]
-        {
-            assert!(!has_glob_word(source.as_bytes()), "{source}");
         }
     }
 
@@ -2061,8 +1943,7 @@ mod tests {
             ],
         );
         let main = fixture.path("main.mjs");
-        let keys =
-            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        let keys = |arguments: &str| keys_of(&main, arguments);
         assert_eq!(keys("['./r/**/*.ts', '!**/__tests__']"), ["./r/a.ts", "./r/x/e.ts"]);
         assert_eq!(keys("['./r/**/*.ts', '!**/__tests__/']"), ["./r/a.ts", "./r/x/e.ts"]);
         assert_eq!(
@@ -2110,8 +1991,7 @@ mod tests {
         ];
         let fixture = Fixture::new("spelling", &files);
         let main = fixture.path("main.mjs");
-        let keys =
-            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        let keys = |arguments: &str| keys_of(&main, arguments);
         let nocase = "{ caseSensitive: false }";
         assert_eq!(keys("['./routes/*.ts', './ROUTES/*.ts']"), ["./routes/health.ts"]);
         assert_eq!(
@@ -2409,7 +2289,7 @@ mod tests {
         assert_eq!(parent("/a/b.ts"), "/a");
         assert_eq!(parent("/b.ts"), "/");
         assert_eq!(parent("C:/b.ts"), "C:/");
-        assert_eq!(relative("/a/b", "/a/c/d.ts"), "../c/d.ts");
+        assert_eq!(relative_import("/a/b", "/a/c/d.ts"), "../c/d.ts");
         assert_eq!(relative_import("/a", "/a/d.ts"), "./d.ts");
         assert_eq!(relative_import("/", "/d.ts"), "./d.ts");
         assert!(is_url("data:text/javascript,1") && is_url("custom+x:a") && !is_url("C:/a.ts"));
@@ -2421,16 +2301,24 @@ mod tests {
             Some(format!("{cwd}/src/main.ts"))
         );
         assert_eq!(importer_path(Path::new("src/main.ts"), None), None);
-        // Braces no longer walk any depth: their text bounds it.
-        assert_eq!(resolve("/app", "./{a,b/c}/*.ts").depth, Some(3));
-        let r = resolve("/app/x [1]", "./a/\\{b\\}/*.ts");
+        let walk_of = |dir: &str, pattern: &str| {
+            let include = [resolve(dir, pattern)];
+            let WatchGlobRoot { base, depth } = walk_root(&include, shared_dir(&include));
+            let [pattern] = include;
+            (base, pattern, depth)
+        };
+        let is = |base: &str, pattern: &str, depth| (base.to_owned(), pattern.to_owned(), depth);
+        // The text of a brace bounds the depth.
+        assert_eq!(walk_of("/app", "./{a,b/c}/*.ts"), is("/app", "/app/{a,b/c}/*.ts", Some(3)));
         assert_eq!(
-            (r.dir.as_str(), r.pattern.as_str(), r.depth),
-            ("/app/x [1]/a/{b}", "/app/x \\[1\\]/a/\\{b\\}/*.ts", Some(1))
+            walk_of("/app/x [1]", "./a/\\{b\\}/*.ts"),
+            is("/app/x [1]/a/{b}", "/app/x \\[1\\]/a/\\{b\\}/*.ts", Some(1))
         );
-        let r = resolve("/", "./*.ts");
-        assert_eq!((r.dir.as_str(), r.pattern.as_str()), ("/", "/*.ts"));
-        assert_eq!(resolve("/app", "../**/x.ts").depth, None);
-        assert_eq!(resolve("/app", "./a.ts").dir, "/app");
+        assert_eq!(walk_of("/", "./*.ts"), is("/", "/*.ts", Some(1)));
+        assert_eq!(walk_of("C:/", "./*.ts"), is("C:/", "C:/*.ts", Some(1)));
+        assert_eq!(walk_of("/app", "../**/x.ts"), is("/", "/**/x.ts", None));
+        assert_eq!(walk_of("/app", "./a.ts"), is("/app", "/app/a.ts", Some(1)));
+        // A folder with `*` in its name is literal.
+        assert_eq!(walk_of("/a**b", "./a.ts"), is("/a**b", "/a\\*\\*b/a.ts", Some(1)));
     }
 }

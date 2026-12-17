@@ -1,4 +1,5 @@
-// The types of `@oxc-node/cli/watch`, kept in step with src/watch/command.ts.
+// The types of `@oxc-node/cli/watch`. The source imports the options and the report from here;
+// `runWatch` is in src/watch/command.ts.
 
 export interface WatchOptions {
   /**
