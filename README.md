@@ -56,7 +56,10 @@ npx oxnode --test
 npx oxnode --inspect ./src/index.ts
 ```
 
-Running `oxnode` without arguments starts the Node REPL. Use
+Running `oxnode` without arguments in a terminal starts the Node REPL, which reads
+TypeScript: it removes the types from each input before it runs it, so
+`const n: number = 1` works. A top-level `await` works only without types in
+the same input. Use
 `oxnode --node-help` to print Node's help; `oxnode --help` prints help for the
 wrapper.
 
