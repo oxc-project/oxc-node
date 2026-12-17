@@ -1566,6 +1566,197 @@ describe("DirWatcher", () => {
       }
     });
 
+    // The transform lists a link to a file, and no broken link.
+    test.skipIf(process.platform === "win32")(
+      "the target of a linked file counts when it goes and when it is back; an edit does not",
+      async () => {
+        const root = temp();
+        const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+        mkdirSync(routes);
+        mkdirSync(shared);
+        const [alias, target] = [join(routes, "alias.ts"), join(shared, "start.ts")];
+        writeFileSync(target, "1");
+        symlinkSync("../shared/start.ts", alias);
+        const { w, changes, emit, ready } = linux();
+        try {
+          w.addGlob(globOf(routes, { files: [alias] }));
+          await ready(shared);
+          writeFileSync(target, "22");
+          emit(shared, "start.ts");
+          expect(changes).toEqual([]);
+          rmSync(target);
+          emit(shared, "start.ts");
+          expect(changes).toEqual([alias]);
+          writeFileSync(target, "1");
+          emit(shared, "start.ts");
+          expect(changes).toEqual([alias, alias]);
+          rmSync(target);
+          emit(shared, "start.ts");
+          expect(changes).toHaveLength(3);
+
+          // The next run lists no broken link, and its target may come back.
+          w.dropRun();
+          w.addGlob(globOf(routes, { files: [] }));
+          await settle();
+          expect(changes).toHaveLength(3);
+          writeFileSync(target, "1");
+          emit(shared, "start.ts");
+          expect(changes.slice(3)).toEqual([alias]);
+
+          // Loaded, its edits count, also after the glob is reported.
+          w.dropRun();
+          w.addGlob(globOf(routes, { files: [alias] }));
+          w.add(target, true);
+          writeFileSync(target, "333");
+          emit(shared, "start.ts");
+          expect(changes.slice(4)).toEqual([target]);
+          // No more in a run that does not load it, between the runs either.
+          w.dropRun();
+          w.addGlob(globOf(routes, { files: [alias] }));
+          writeFileSync(target, "4444");
+          emit(shared, "start.ts");
+          w.dropRun();
+          writeFileSync(target, "55555");
+          w.addGlob(globOf(routes, { files: [alias] }));
+          await settle();
+          expect(changes).toHaveLength(5);
+        } finally {
+          w.close();
+        }
+      },
+    );
+
+    test.skipIf(process.platform === "win32")(
+      "a linked file pointed elsewhere follows its new target, through other links too",
+      async () => {
+        const root = temp();
+        const [routes, shared, other] = ["routes", "shared", "other"].map((n) => join(root, n));
+        for (const dir of [routes, shared, other]) mkdirSync(dir);
+        const [alias, hop] = [join(routes, "alias.ts"), join(shared, "hop.ts")];
+        const [one, two] = [join(shared, "one.ts"), join(other, "two.ts")];
+        writeFileSync(one, "1");
+        writeFileSync(two, "1");
+        symlinkSync("one.ts", hop);
+        symlinkSync("../shared/hop.ts", alias);
+        const { w, changes, emit, ready } = linux();
+        try {
+          w.addGlob(globOf(routes, { files: [alias] }));
+          await ready(shared);
+          // The link in the middle: the file is still there.
+          rmSync(hop);
+          symlinkSync("../other/two.ts", hop);
+          emit(shared, "hop.ts");
+          await ready(other);
+          expect(changes).toEqual([]);
+          rmSync(one);
+          emit(shared, "one.ts");
+          expect(changes).toEqual([]);
+          rmSync(two);
+          emit(other, "two.ts");
+          expect(changes).toEqual([alias]);
+          // Broken, it follows the link too.
+          rmSync(hop);
+          symlinkSync("missing.ts", hop);
+          emit(shared, "hop.ts");
+          expect(changes).toEqual([alias]);
+          writeFileSync(join(shared, "missing.ts"), "1");
+          emit(shared, "missing.ts");
+          expect(changes).toEqual([alias, alias]);
+        } finally {
+          w.close();
+        }
+      },
+    );
+
+    // The run may have read the file before the edit, as for one that no glob matches.
+    test("an edit between the runs to a file that both load counts, also when its glob is reported first", async () => {
+      const root = temp();
+      const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+      mkdirSync(routes);
+      mkdirSync(shared);
+      const [a, b] = [join(routes, "a.ts"), join(shared, "b.ts")];
+      writeFileSync(a, "1");
+      writeFileSync(b, "1");
+      const files = [a];
+      if (process.platform !== "win32") {
+        files.push(join(routes, "alias.ts"));
+        symlinkSync("../shared/b.ts", files[1]);
+      }
+      const { w, changes, ready } = linux();
+      const report = () => {
+        w.addGlob(globOf(routes, { files }));
+        w.add(a, true);
+        w.add(b, true);
+      };
+      try {
+        report();
+        await ready(shared);
+        w.dropRun();
+        report();
+        await settle();
+        expect(changes).toEqual([]);
+        w.dropRun();
+        writeFileSync(a, "22");
+        writeFileSync(b, "22");
+        report();
+        await settle();
+        expect(changes.sort()).toEqual([a, b].sort());
+      } finally {
+        w.close();
+      }
+    });
+
+    test.skipIf(process.platform === "win32")("broken links that lead to each other", async () => {
+      const root = temp();
+      symlinkSync("b/x", join(root, "a"));
+      symlinkSync("a/y", join(root, "b"));
+      symlinkSync("self.ts", join(root, "self.ts"));
+      const { w, changes, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [] }));
+        w.addGlob(globOf(join(root, "a"), { files: [] }));
+        await ready(root);
+        writeFileSync(join(root, "c.ts"), "1");
+        emit(root, "c.ts");
+        expect(changes).toEqual([join(root, "c.ts")]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a linked folder whose target is missing is walked once it is back", async () => {
+      const root = temp();
+      const [routes, dist] = [join(root, "routes"), join(root, "dist")];
+      mkdirSync(routes);
+      mkdirSync(join(dist, "gen"), { recursive: true });
+      // One below the root, and one that is a root itself.
+      linkDir(join(dist, "gen"), join(routes, "linked"));
+      linkDir(join(dist, "base"), join(root, "base"));
+      rmSync(dist, { recursive: true });
+      const { w, changes, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(routes, { files: [] }));
+        w.addGlob(globOf(join(root, "base"), { files: [] }));
+        await ready(root);
+        for (const name of ["gen", "base"]) {
+          mkdirSync(join(dist, name), { recursive: true });
+          writeFileSync(join(dist, name, "a.ts"), "1");
+        }
+        emit(root, "dist");
+        await until(() => changes.length === 2, "the files of both");
+        expect(changes.sort()).toEqual([
+          join(root, "base", "a.ts"),
+          join(routes, "linked", "a.ts"),
+        ]);
+        await ready(join(routes, "linked"));
+        writeFileSync(join(dist, "gen", "b.ts"), "1");
+        emit(join(routes, "linked"), "b.ts");
+        expect(changes.slice(2)).toEqual([join(routes, "linked", "b.ts")]);
+      } finally {
+        w.close();
+      }
+    });
+
     // `--include config/*.json` follows a link to a file; a glob must not turn that off.
     test.skipIf(process.platform === "win32")(
       "the target of an --include link keeps its edits, whether the glob matches it or not",

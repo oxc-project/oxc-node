@@ -23,7 +23,9 @@ export interface WatchOptions {
    * counts for it, and optionally `mayEnter(dir)`, whether the walk enters a folder. Each gets an
    * absolute path with `/` on every platform, its case kept. Default: an `include` pattern
    * matches the file and no `exclude` pattern matches it or a folder it is in, by
-   * `path.matchesGlob`; without `mayEnter`, the walk skips `node_modules`, and folders that start with `.` unless `dot` is set.
+   * `path.matchesGlob`; without `mayEnter`, the walk skips `node_modules`, and folders that
+   * start with `.` unless `dot` is set, but not a folder that an `include` pattern names before
+   * its first glob character.
    */
   globMatcher?: (glob: WatchGlob) => {
     matches(file: string): boolean;

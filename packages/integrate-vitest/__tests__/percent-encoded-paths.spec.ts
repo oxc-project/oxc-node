@@ -54,14 +54,19 @@ const ENV = {
   OXC_TSCONFIG_PATH: undefined,
 };
 
-function run(root: string, entry: string, flags: string[] = []): string {
+function run(
+  root: string,
+  entry: string,
+  flags: string[] = [],
+  env: Record<string, string> = {},
+): string {
   const result = spawnSync(
     process.execPath,
     [...flags, "--import", "@oxc-node/core/register", entry],
     {
       cwd: root,
       encoding: "utf8",
-      env: ENV,
+      env: { ...ENV, ...env },
       timeout: 30_000,
     },
   );
@@ -141,6 +146,31 @@ describe("percent-encoded resolved URLs (issue #837)", () => {
       "",
     ]);
   });
+
+  // The exact imports that `import.meta.glob` generates are no rule for what people write.
+  test.each(["0", "1"])(
+    "an encoded extension finds the TypeScript file, as the plain one does, with OXC_IMPORT_GLOB=%s",
+    (glob) => {
+      const names = ["hello.js", "hello%2Ejs", "hello.%6As", "hello.%6A%73", "hell%6F%2ejs"];
+      const root = fixture({
+        "main.ts": [
+          ...names.map((name, i) => `import v${i} from "./routes/${name}";`),
+          `const both = await import("./routes/both%2Ejs");`,
+          `const url = await import(new URL("./routes/hello%2Ejs", import.meta.url).href);`,
+          `console.log("OK", ${names.map((_, i) => `v${i}`).join(", ")}, both.default, url.default);`,
+          "",
+        ].join("\n"),
+        "routes/hello.ts": 'export default "ts" as string;\n',
+        "routes/both.ts": 'export default "ts" as string;\n',
+        "routes/both.js": 'export default "js";\n',
+      });
+      expect(run(root, "./main.ts", [], { OXC_IMPORT_GLOB: glob })).toBe(
+        `OK ${Array(names.length + 2)
+          .fill("ts")
+          .join(" ")}\n`,
+      );
+    },
+  );
 
   test("encoded separators are left to Node, which rejects them", () => {
     // Decoding `%2F` / `%5C` into a separator would load `a/b.ts`; Node

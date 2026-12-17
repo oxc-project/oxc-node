@@ -319,14 +319,15 @@ What the two sides agree on, for a loader that does not use these entries:
   link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
   it also skips `node_modules`, and folders that start with `.` unless `dot`
-  is set. A file that `matches` accepts is a change when it appears, and a
-  listed or found one is a change when it goes; an edit is not, unless the
-  app loaded the file. A listed file is watched only where the walk would
-  find it: below a root, within its depth, in folders the walk enters, and
-  accepted by `matches`. A listed file already gone, or a matching file the
-  first walk finds that is not listed, is a change at once, but not again in
-  the next run for the same file in the same state. The watcher drops the
-  globs before each rerun.
+  is set, but not a folder that an `include` pattern names before its first
+  glob character. A file that `matches` accepts is a change when it appears,
+  and a listed or found one is a change when it goes; an edit is not, unless
+  the app loaded the file. A link to a file appears and goes with its target.
+  A listed file is watched only where the walk would find it: below a root,
+  within its depth, in folders the walk enters, and accepted by `matches`. A
+  listed file already gone, or a matching file the first walk finds that is not
+  listed, is a change at once, but not again in the next run for the same file
+  in the same state. The watcher drops the globs before each rerun.
 - **Ctrl+C.** On POSIX, `OXNODE_SIGNAL_ACK` names a unix socket. While the app
   has a `SIGINT` listener of its own, it writes the byte `I` to the socket for
   each `SIGINT` it gets, and the watcher then does not send it a second one.
@@ -590,11 +591,14 @@ Vite does:
 The keys start with `./` or `../` and are sorted; the file itself is left out.
 Each entry loads the file its key names. With `hello.ts` beside it,
 `./hello.js` loads `hello.js`, where an import you write yourself loads
-`hello.ts`; the generated import spells that extension with an escape
-(`./hello.%6As`), which is the same URL.
-A negative `**` pattern starts at the folder that the other patterns share, so
-the names of the folders above have no effect, and a negative pattern that
-matches a folder excludes everything in it. Links to folders are followed.
+`hello.ts`. The generated import of a JavaScript file has an encoded `.` folder
+before the file name (`./%2E/hello.js`), which is the same URL for Node.js.
+The search starts at the folder that the patterns share. A folder below it
+matches by its name on disk, also where the file system ignores case, so
+`["./routes/*.ts", "./ROUTES/*.ts"]` lists a file once.
+A negative `**` pattern starts at that folder too, so the names of the folders
+above have no effect, and a negative pattern that matches a folder excludes
+everything in it. Links to folders are followed.
 A pattern uses the syntax of the [`globstar`](https://crates.io/crates/globstar)
 crate, which Rolldown's glob plugin uses too: `*`, `**`, `?`, `[...]`, `{a,b}`
 and `\`. The `picomatch` forms that Vite reads are rewritten to it first:

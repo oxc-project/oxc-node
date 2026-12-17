@@ -755,6 +755,63 @@ ${KEEP}`,
       expect(o.stdout()).toMatch(reason("routes/linked/z.ts"));
     });
   }
+
+  // Windows needs elevated rights for a file symlink.
+  for (const args of [[], ["--poll=20"]]) {
+    test.skipIf(!POSIX)(
+      `the target of a linked file removed or made again restarts${args.length ? ", with --poll" : ""}`,
+      async () => {
+        const root = project({
+          "package.json": ESM,
+          "main.ts": `const routes = Object.keys(import.meta.glob("./routes/**/*.ts")).join(",");
+console.log("RUN", routes, process.pid);
+${KEEP}`,
+          "routes/a.ts": value("a"),
+          "shared/start.ts": value("start"),
+        });
+        const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+        symlinkSync("../shared/start.ts", join(routes, "alias.ts"));
+        const o = startOxnode(["watch", ...args, "main.ts"], root, {
+          env: { OXC_IMPORT_GLOB: "1" },
+        });
+        const both = "./routes/a.ts,./routes/alias.ts";
+        await o.waitFor(runLine(both));
+        if (args.length === 0) await o.waitDebug(new RegExp(`^ready ${escapeRe(shared)}$`, "m"));
+        await globReported(o, routes);
+        let from = o.mark();
+        rmSync(join(shared, "start.ts"));
+        await o.waitFor(runLine("./routes/a.ts"), 20_000, from);
+        expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/alias.ts"));
+        await globReported(o, routes);
+        from = o.mark();
+        write(join(shared, "start.ts"), value("back"));
+        await o.waitFor(runLine(both), 20_000, from);
+        expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/alias.ts"));
+      },
+    );
+  }
+
+  test("a file that two spellings of a folder name is listed and watched once", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `const glob = import.meta.glob(["./routes/*.ts", "./ROUTES/*.ts"], { caseSensitive: false });
+console.log("RUN", Object.keys(glob).join(","), process.pid);
+${KEEP}`,
+      "routes/a.ts": value("a"),
+    });
+    const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+    await o.waitFor(runLine("./routes/a.ts"));
+    await o.waitDebug(new RegExp(`^ready ${escapeRe(join(root, "routes"))}$`, "m"));
+    await globReported(o, root);
+    const create = (file: string, contents: string) => {
+      rmSync(file, { force: true });
+      write(file, contents);
+    };
+    const b = join(root, "routes", "b.ts");
+    await o.editUntil(b, () => value("b"), runLine("./routes/a.ts,./routes/b.ts"), create);
+    expect(o.runs()[0]).toMatch(/^\.\/routes\/a\.ts /);
+    expect(firstReason(o.stdout())).toMatch(reason("routes/b.ts"));
+  });
 });
 
 describe.skipIf(EMULATED)("the terminal", () => {

@@ -696,7 +696,8 @@ pub struct WatchGlobRoot {
 #[napi(object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchGlob {
-    /// One folder for each positive pattern.
+    /// The folder that the positive patterns share, and each link below it that leads back to
+    /// a folder it is in and that a pattern names: a walk enters no such link by itself.
     pub roots: Vec<WatchGlobRoot>,
     /// The positive patterns: absolute, with `/`, and the literal folder escaped.
     pub include: Vec<String>,
@@ -1457,8 +1458,8 @@ enum ExtensionOrder {
     /// Node.js loads it, and `x.ts`, `x.tsx` or `x.jsx` when it does not (issue
     /// #878). Extensionless specifiers still try TypeScript first.
     Named,
-    /// The file the specifier names and no other, for one that
-    /// [`names_exact_file`], whatever imports it.
+    /// The file the specifier names and no other, for an import that the expansion of
+    /// `import.meta.glob` wrote ([`EXACT_FILE`]), whatever imports it.
     Exact,
 }
 
@@ -1771,14 +1772,16 @@ fn has_malformed_escape(pathname: &str) -> bool {
     })
 }
 
-/// Whether the URL pathname `pathname`, decoded to `decoded`, names a JavaScript file and
-/// no TypeScript one in its place: its extension is spelled with an escape (`./x.%6As`).
-/// `import.meta.glob` writes such a specifier for a match that has a TypeScript file of
-/// the same name beside it, as `./x.js` would load that one.
-fn names_exact_file(pathname: &str, decoded: &str) -> bool {
-    [".js", ".jsx", ".mjs", ".cjs"]
-        .iter()
-        .any(|extension| decoded.ends_with(extension) && !pathname.ends_with(extension))
+/// What stands for the last `/` of a specifier that `import.meta.glob` generates for a
+/// JavaScript file: `./routes/%2E/x.js` is `x.js` and no TypeScript file in its place, while
+/// `./routes/x.js` would be `x.ts` where there is one. An encoded `.` segment is nothing
+/// people write, and the URL parser drops it, so for Node.js it is the URL of `routes/x.js`.
+const EXACT_FILE: &str = "/%2E/";
+
+/// Whether the relative URL `pathname` is one that `import.meta.glob` generated, with
+/// [`EXACT_FILE`] before the file name.
+fn names_exact_file(pathname: &str) -> bool {
+    pathname.rfind('/').is_some_and(|at| pathname[..=at].ends_with(EXACT_FILE))
 }
 
 /// The resolver request — the directory to resolve from and the specifier —
@@ -4677,9 +4680,6 @@ pub fn create_resolve<'env>(
                 .ok_or_else(|| Error::new(Status::GenericFailure, "Specifier is not a file URL"))?;
             suffix = &file_specifier[pathname.len()..];
             let decoded = specifier_path.to_string_lossy();
-            if names_exact_file(pathname, &decoded) {
-                order = ExtensionOrder::Exact;
-            }
             resolver_request(Path::new("/"), &decoded)
         }
     } else if is_path_reference
@@ -4693,17 +4693,16 @@ pub fn create_resolve<'env>(
             None
         } else {
             suffix = &specifier[pathname.len()..];
+            if names_exact_file(pathname) {
+                order = ExtensionOrder::Exact;
+            }
             // A raw `\` is a `/` to the URL parser (`./dir\a.ts` names
             // `dir/a.ts`), while the resolver would read it as a POSIX
             // file-name character. Escapes that do not decode to UTF-8
             // (`%FF`) are malformed to Node too.
             let pathname_slashes = pathname.replace('\\', "/");
-            decode_url_path(&pathname_slashes).and_then(|decoded| {
-                if names_exact_file(pathname, &decoded) {
-                    order = ExtensionOrder::Exact;
-                }
-                resolver_request(directory, &decoded)
-            })
+            decode_url_path(&pathname_slashes)
+                .and_then(|decoded| resolver_request(directory, &decoded))
         }
     } else {
         Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))

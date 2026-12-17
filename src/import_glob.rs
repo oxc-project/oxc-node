@@ -273,7 +273,7 @@ impl<'a> Expander<'a, '_> {
             None => self.importer_dir.to_owned(),
         };
         let mut include = Vec::new();
-        let mut roots = Vec::new();
+        let mut folders = Vec::new();
         let mut negatives = Vec::new();
         for (pattern, _) in &patterns {
             if let Some(negative) = pattern.strip_prefix('!') {
@@ -284,12 +284,12 @@ impl<'a> Expander<'a, '_> {
             for pattern in translate(pattern) {
                 let resolved = resolve(&dir, &pattern);
                 include.push(resolved.pattern);
-                roots.push(WatchGlobRoot { base: resolved.dir, depth: resolved.depth });
+                folders.push((resolved.dir, resolved.depth));
             }
         }
         // A `!**` pattern starts at the folder the positive patterns share, as in Vite, so
         // the names of the folders above it have no effect.
-        let shared = common_dir(roots.iter().map(|root| root.base.as_str()));
+        let shared = common_dir(folders.iter().map(|(dir, _)| dir.as_str()));
         let exclude: Vec<String> = negatives
             .iter()
             .map(|pattern| {
@@ -303,15 +303,24 @@ impl<'a> Expander<'a, '_> {
         let nocase = options.case_sensitive == Some(false);
         let set = GlobSet::from_patterns(&include, &exclude, options.exhaustive, nocase);
         let mut files = Vec::new();
-        let mut walked: Vec<&WatchGlobRoot> = Vec::new();
-        for root in &roots {
-            if !walked.contains(&root) {
-                walk(&root.base, root.depth, &set, &mut files);
-                walked.push(root);
-            }
+        let mut roots = Vec::new();
+        if !folders.is_empty() {
+            // One walk, as in Vite: each file is found once, under its name on disk, also
+            // where two patterns spell a folder in two ways.
+            let levels = |dir: &str| dir[shared.len()..].trim_end_matches('/').matches('/').count();
+            let depth = folders
+                .iter()
+                .map(|(dir, depth)| Some(depth.as_ref()? + u32::try_from(levels(dir)).ok()?))
+                .try_fold(0, |deepest, depth| Some(deepest.max(depth?)));
+            // `/` and `C:/` keep their `/`.
+            let base = if shared.is_empty() || shared.ends_with(':') {
+                format!("{shared}/")
+            } else {
+                shared.to_owned()
+            };
+            roots = walk(WatchGlobRoot { base, depth }, &set, &mut files);
         }
         files.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        files.dedup();
         let text = self.generate(index, form, &dir, &options, &files);
         // The watcher gets the importer too: the glob matches it.
         if self.report && !include.is_empty() {
@@ -353,7 +362,7 @@ impl<'a> Expander<'a, '_> {
                 continue;
             }
             // The key is the path; the specifier is a URL, which Node.js decodes.
-            let specifier = json(&import_specifier(file, &path));
+            let specifier = json(&import_specifier(&path));
             let value = if options.eager {
                 let name = format!("{}{index}_{i}", self.prefix);
                 let _ = match import {
@@ -401,27 +410,17 @@ fn url_specifier(path: &str) -> Cow<'_, str> {
     encode_file_url_path(path)
 }
 
-/// The specifier of the generated import of `file`, whose path from the importer is `path`.
-/// The resolver tries `x.ts` for `./x.js`, which is right for an import somebody wrote, but
-/// `file` is the file to load. With such a TypeScript file beside it, the specifier spells
-/// the extension with an escape (`./x.%6As`), which the resolver takes literally
-/// ([`crate::names_exact_file`]); for Node.js it is the URL of the same file.
-fn import_specifier(file: &str, path: &str) -> String {
+/// The specifier of the generated import of the file at `path`, relative to the importer. The
+/// resolver tries `x.ts` for `./x.js`, which is right for an import somebody wrote, but a map
+/// loads the file it lists, also when `x.ts` is made after it. So a specifier that the
+/// resolver would try other extensions for says that it is exact ([`crate::EXACT_FILE`]).
+fn import_specifier(path: &str) -> String {
     let specifier = url_specifier(path);
-    let file = Path::new(file);
-    let sources: &[&str] = match file.extension().and_then(|extension| extension.to_str()) {
-        Some("js" | "jsx") => &["ts", "tsx"],
-        Some("mjs") => &["mts"],
-        Some("cjs") => &["cts"],
-        _ => &[],
-    };
-    if !sources.iter().any(|source| file.with_extension(source).is_file()) {
-        return specifier.into_owned();
+    let aliased = [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| specifier.ends_with(ext));
+    match specifier.rsplit_once('/') {
+        Some((dir, name)) if aliased => format!("{dir}{}{name}", crate::EXACT_FILE),
+        _ => specifier.into_owned(),
     }
-    let dot = specifier.rfind('.').unwrap_or_default();
-    let (name, extension) = specifier.split_at(dot + 1);
-    let (first, rest) = extension.split_at(1);
-    format!("{name}%{:02X}{rest}", first.as_bytes()[0])
 }
 
 /// The name in `import { name as local }`: a string for anything but an identifier name.
@@ -1128,8 +1127,14 @@ pub(crate) struct GlobSet {
 struct Pattern {
     /// `None` for a pattern that `globstar` rejects: it matches nothing.
     glob: Option<Glob>,
-    /// The folder before the first glob character, unescaped; lower-case with `nocase`.
+    /// [`literal_dir`]; lower-case with `nocase`.
     dir: String,
+}
+
+/// The folder before the first glob character of `glob`, unescaped.
+fn literal_dir(glob: &str) -> String {
+    let head = unescape(first_glob_char(glob).map_or(glob, |at| &glob[..at]));
+    head.rfind('/').map_or_else(String::new, |at| head[..at].to_owned())
 }
 
 impl Pattern {
@@ -1139,8 +1144,7 @@ impl Pattern {
     /// covers more than ASCII, as `picomatch`'s `nocase` does.
     fn new(glob: &str, dot: bool, nocase: bool) -> Self {
         let glob = if nocase { glob.to_lowercase() } else { glob.to_owned() };
-        let head = unescape(first_glob_char(&glob).map_or(glob.as_str(), |at| &glob[..at]));
-        let dir = head.rfind('/').map_or_else(String::new, |at| head[..at].to_owned());
+        let dir = literal_dir(&glob);
         let glob = Glob::new_with(&glob, CompileOptions::default().dot(dot)).ok();
         Self { glob, dir }
     }
@@ -1152,8 +1156,13 @@ impl Pattern {
     /// Vite ignores `**/node_modules/**` unless `exhaustive`; here only below the folder of
     /// the pattern, so that a pattern that names a `node_modules` folder still lists it.
     fn outside_node_modules(&self, path: &str) -> bool {
-        let below = path.strip_prefix(self.dir.as_str()).unwrap_or(path);
+        let below = path.strip_prefix(self.dir.as_str()).unwrap_or_default();
         !below.split('/').any(|segment| segment == "node_modules")
+    }
+
+    /// Whether the pattern names the folder `dir`: it starts in it, or below it.
+    fn names(&self, dir: &str) -> bool {
+        self.dir.strip_prefix(dir).is_some_and(|below| below.is_empty() || below.starts_with('/'))
     }
 
     /// Whether something below the folder `dir` may match.
@@ -1173,11 +1182,12 @@ impl GlobSet {
         dot: bool,
         nocase: bool,
     ) -> Self {
-        let include: Vec<Pattern> =
-            include.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect();
+        // Of the folders as written: the walk starts there, whatever the case of its name.
+        let dirs: Vec<String> = include.iter().map(|glob| literal_dir(glob)).collect();
+        let shared = common_dir(dirs.iter().map(String::as_str));
         Self {
-            shared: common_dir(include.iter().map(|pattern| pattern.dir.as_str())).to_owned(),
-            include,
+            shared: if nocase { shared.to_lowercase() } else { shared.to_owned() },
+            include: include.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect(),
             exclude: exclude.iter().map(|glob| Pattern::new(glob, dot, nocase)).collect(),
             dot,
             nocase,
@@ -1200,18 +1210,20 @@ impl GlobSet {
     }
 
     /// Whether the walk enters the absolute folder `dir`, with `/`, here and in the watcher
-    /// ([`crate::GlobMatcher`]): a positive pattern may match something below it, no
-    /// negative pattern excludes it, and the folder is not named `node_modules`, unless
-    /// `exhaustive`. A folder that starts with `.` is entered only when a pattern spells its
-    /// `.`, or with `exhaustive`.
+    /// ([`crate::GlobMatcher`]): a positive pattern may match something below it, and no
+    /// negative pattern excludes it. A folder that starts with `.`, or is named
+    /// `node_modules`, is entered only when a pattern names it, or with `exhaustive`.
     pub(crate) fn enters(&self, dir: &str) -> bool {
-        let name = dir.rsplit('/').next().unwrap_or(dir);
-        (self.dot || name != "node_modules") && self.may_enter(dir)
+        let dir = self.fold(dir);
+        self.include.iter().any(|pattern| {
+            pattern.may_enter(&dir) && (self.dot || pattern.outside_node_modules(&dir))
+        }) && !self.excludes(&dir)
     }
 
-    fn may_enter(&self, dir: &str) -> bool {
+    /// Whether a positive pattern names the folder `dir` before its first glob character.
+    fn names(&self, dir: &str) -> bool {
         let dir = self.fold(dir);
-        self.include.iter().any(|pattern| pattern.may_enter(&dir)) && !self.excludes(&dir)
+        self.include.iter().any(|pattern| pattern.names(&dir))
     }
 
     /// Whether a negative pattern matches `path` or a folder it is in, below the folder the
@@ -1231,60 +1243,81 @@ impl GlobSet {
     }
 }
 
-/// Add to `found` the files below `root` (to `depth` levels) that `set` accepts, in the
-/// folders that [`GlobSet::enters`] allows. A linked folder is walked under the link's
-/// path, unless it leads back into the branch.
-fn walk(root: &str, depth: Option<u32>, set: &GlobSet, found: &mut Vec<String>) {
-    let mut branch = vec![fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root))];
-    walk_dir(root, 1, depth, set, &mut branch, found);
+/// Add to `found` the files below `root` that `set` accepts, in the folders that
+/// [`GlobSet::enters`] allows. A linked folder is walked under the link's path. One that
+/// leads back into its own branch is a loop, walked only where a pattern names it.
+///
+/// Returns the roots for the watcher, which enters no loop by itself: `root`, and the loops.
+fn walk(root: WatchGlobRoot, set: &GlobSet, found: &mut Vec<String>) -> Vec<WatchGlobRoot> {
+    let WatchGlobRoot { base, depth } = &root;
+    let branch = vec![fs::canonicalize(base).unwrap_or_else(|_| PathBuf::from(base))];
+    let mut walk = Walk { set, depth: *depth, branch, found, loops: Vec::new() };
+    walk.dir(base, 1);
+    let mut roots = walk.loops;
+    roots.insert(0, root);
+    roots
 }
 
-/// `branch` holds the canonical path of each folder from the root to `dir`: never empty.
-fn walk_dir(
-    dir: &str,
-    level: u32,
+struct Walk<'w> {
+    set: &'w GlobSet,
     depth: Option<u32>,
-    set: &GlobSet,
-    branch: &mut Vec<PathBuf>,
-    found: &mut Vec<String>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else { continue };
-        let Ok(file_type) = entry.file_type() else { continue };
-        let path =
-            if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") };
-        let link = file_type.is_symlink();
-        let (is_dir, is_file) = if link {
-            match fs::metadata(&path) {
-                Ok(metadata) => (metadata.is_dir(), metadata.is_file()),
-                // A broken link.
-                Err(_) => continue,
+    /// The canonical path of each folder from the root to the current one: never empty.
+    branch: Vec<PathBuf>,
+    found: &'w mut Vec<String>,
+    loops: Vec<WatchGlobRoot>,
+}
+
+impl Walk<'_> {
+    /// `level` is that of the files in `dir`: 1 for the root.
+    fn dir(&mut self, dir: &str, level: u32) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let last = self.depth.is_some_and(|depth| level >= depth);
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let Ok(file_type) = entry.file_type() else { continue };
+            let path =
+                if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") };
+            // The target of a link is looked up only for a name that counts.
+            let counts = !file_type.is_dir() && self.set.is_match(&path);
+            let enters = !file_type.is_file() && !last && self.set.enters(&path);
+            if !counts && !enters {
+                continue;
             }
-        } else {
-            (file_type.is_dir(), file_type.is_file())
-        };
-        if is_file {
-            if set.is_match(&path) {
-                found.push(path);
+            let link = file_type.is_symlink();
+            let (is_dir, is_file) = if link {
+                match fs::metadata(&path) {
+                    Ok(metadata) => (metadata.is_dir(), metadata.is_file()),
+                    // A broken link.
+                    Err(_) => continue,
+                }
+            } else {
+                (file_type.is_dir(), file_type.is_file())
+            };
+            if is_file && counts {
+                self.found.push(path);
+                continue;
             }
-            continue;
+            if !is_dir || !enters {
+                continue;
+            }
+            let canonical = if link {
+                // A target that cannot be named.
+                let Ok(target) = fs::canonicalize(&path) else { continue };
+                if self.branch.contains(&target) {
+                    if !self.set.names(&path) {
+                        continue;
+                    }
+                    let depth = self.depth.map(|depth| depth - level);
+                    self.loops.push(WatchGlobRoot { base: path.clone(), depth });
+                }
+                target
+            } else {
+                self.branch[self.branch.len() - 1].join(&name)
+            };
+            self.branch.push(canonical);
+            self.dir(&path, level + 1);
+            self.branch.pop();
         }
-        if !is_dir || depth.is_some_and(|depth| level >= depth) || !set.enters(&path) {
-            continue;
-        }
-        let canonical = if link {
-            match fs::canonicalize(&path) {
-                Ok(target) if !branch.contains(&target) => target,
-                // A loop, or a target that cannot be named.
-                _ => continue,
-            }
-        } else {
-            branch[branch.len() - 1].join(&name)
-        };
-        branch.push(canonical);
-        walk_dir(&path, level + 1, depth, set, branch, found);
-        branch.pop();
     }
 }
 
@@ -1434,7 +1467,7 @@ mod tests {
         );
         assert_eq!(
             code(&main, "import.meta.glob(['./modules/*.ts', './dir/*.{js,ts}']);\n"),
-            "Object.assign({\n\t\"./dir/b.js\": () => import(\"./dir/b.js\"),\n\t\"./modules/a.ts\": () => import(\"./modules/a.ts\")\n});\nexport {};\n"
+            "Object.assign({\n\t\"./dir/b.js\": () => import(\"./dir/%2E/b.js\"),\n\t\"./modules/a.ts\": () => import(\"./modules/a.ts\")\n});\nexport {};\n"
         );
         let multiline = "import.meta.glob([\n  './modules/*.ts',\n  \"!./dir/*.{js,ts}\"\n], {\n  \
                          eager: true,\n  import: 'named'\n});\n";
@@ -1445,7 +1478,7 @@ mod tests {
         let comments = "const modules = import.meta.glob(\n  './dir/**'\n  // for test: annotation contain \")\"\n  /*\n   * for test: annotation contain \")\"\n   * */\n);\n";
         assert_eq!(
             code(&main, comments),
-            "const modules = Object.assign({ \"./dir/b.js\": () => import(\"./dir/b.js\") });\nexport {};\n"
+            "const modules = Object.assign({ \"./dir/b.js\": () => import(\"./dir/%2E/b.js\") });\nexport {};\n"
         );
         assert_eq!(
             code(&main, "import.meta.glob('./**/dir/*.md', {\n  base: './path/to/base'\n});\n"),
@@ -1455,7 +1488,7 @@ mod tests {
                       list: [import.meta.glob('./dir/*.js')],\n};\n";
         assert_eq!(
             code(&main, nested),
-            "export const pageFiles = {\n\t\".page\": Object.assign({ \"./modules/a.ts\": () => import(\"./modules/a.ts\") }),\n\tlist: [Object.assign({ \"./dir/b.js\": () => import(\"./dir/b.js\") })]\n};\n"
+            "export const pageFiles = {\n\t\".page\": Object.assign({ \"./modules/a.ts\": () => import(\"./modules/a.ts\") }),\n\tlist: [Object.assign({ \"./dir/b.js\": () => import(\"./dir/%2E/b.js\") })]\n};\n"
         );
         // A glob call in a string is text, and so is one in a comment.
         let text = "\"import.meta.glob()\";\n// import.meta.glob(1)\n";
@@ -1697,10 +1730,7 @@ mod tests {
             globs,
             [
                 WatchGlob {
-                    roots: vec![
-                        WatchGlobRoot { base: fixture.path("a"), depth: None },
-                        WatchGlobRoot { base: base.clone(), depth: Some(2) },
-                    ],
+                    roots: vec![WatchGlobRoot { base: base.clone(), depth: None }],
                     include: vec![
                         format!("{}/**/*.ts", escape(&fixture.path("a"))),
                         format!("{}/{{b,c}}/*.ts", escape(&base)),
@@ -1946,7 +1976,8 @@ mod tests {
         assert!(plain.contains("import * as __vite_glob_0_0 from"), "{plain}");
     }
 
-    // The resolver tries `x.ts` for `./x.js`: a generated import names the file it matched.
+    // The resolver tries `x.ts` for `./x.js`: a generated import names the file it matched,
+    // whatever is beside it now or later.
     #[test]
     fn a_javascript_match_names_its_own_file() {
         let fixture = Fixture::new(
@@ -1955,52 +1986,44 @@ mod tests {
                 "r/a.js",
                 "r/a.ts",
                 "r/b.jsx",
-                "r/b.tsx",
                 "r/c.mjs",
-                "r/c.mts",
                 "r/d.cjs",
-                "r/d.cts",
-                "r/e.js",
-                "r/f.js",
-                "r/f.mts",
-                "r/g.h.js",
-                "r/g.h.tsx",
-                "main.js",
+                "r/e f.h.js",
+                "r/g.json",
+                "x.js",
             ],
         );
-        fixture.write("main.ts", "");
-        let main = fixture.path("main.ts");
-        let all = code(&main, "import.meta.glob('./r/*.{js,jsx,mjs,cjs}');\n");
+        let main = fixture.path("r/main.ts");
+        let all = code(&main, "import.meta.glob(['./*', '../*.js']);\n");
         assert_eq!(
             imports(&all),
             [
-                "./r/a.%6As",
-                "./r/b.%6Asx",
-                "./r/c.%6Djs",
-                "./r/d.%63js",
-                // Nothing else the specifier could name.
-                "./r/e.js",
-                "./r/f.js",
-                "./r/g.h.%6As",
+                "./%2E/a.js",
+                // What its specifier names already.
+                "./a.ts",
+                "./%2E/b.jsx",
+                "./%2E/c.mjs",
+                "./%2E/d.cjs",
+                "./%2E/e%20f.h.js",
+                "./g.json",
+                "../%2E/x.js",
             ]
         );
         assert_eq!(
             keys(&all),
             [
-                "./r/a.js",
-                "./r/b.jsx",
-                "./r/c.mjs",
-                "./r/d.cjs",
-                "./r/e.js",
-                "./r/f.js",
-                "./r/g.h.js"
+                "./a.js",
+                "./a.ts",
+                "./b.jsx",
+                "./c.mjs",
+                "./d.cjs",
+                "./e f.h.js",
+                "./g.json",
+                "../x.js"
             ]
         );
-        // A TypeScript file is what its specifier names already.
-        assert_eq!(imports(&code(&main, "import.meta.glob('./r/a.ts');\n")), ["./r/a.ts"]);
-        // `main.js` is not the importer.
-        let eager = code(&main, "import.meta.glob('./*.js', { eager: true });\n");
-        assert!(eager.contains("import * as __vite_glob_0_0 from \"./main.%6As\";"), "{eager}");
+        let eager = code(&main, "import.meta.glob('../r/a.js', { eager: true });\n");
+        assert!(eager.contains("import * as __vite_glob_0_0 from \"./%2E/a.js\";"), "{eager}");
     }
 
     // As `tinyglobby` in Vite: a negative pattern is matched below the folder the positive
@@ -2070,6 +2093,101 @@ mod tests {
         assert!(matcher.may_enter("/p/r/x".into()));
         assert!(!matcher.may_enter("/p/r/__tests__".into()));
         assert!(!matcher.may_enter("/p/r/__tests__/deep".into()));
+    }
+
+    // As `tinyglobby` in Vite, which walks once, from the folder the patterns share: a folder
+    // below it has the name it has on disk, also where the file system ignores case.
+    #[test]
+    fn folders_below_the_shared_one_are_matched_by_their_names_on_disk() {
+        let files = [
+            "routes/health.ts",
+            "routes/deep/a.ts",
+            "other/o.ts",
+            ".hid/h.ts",
+            "node_modules/pkg/i.ts",
+            "node_modules/pkg/node_modules/j.ts",
+            "main.mjs",
+        ];
+        let fixture = Fixture::new("spelling", &files);
+        let main = fixture.path("main.mjs");
+        let keys =
+            |source: &str| keys(&code(&main, &format!("Object.keys(import.meta.glob({source}));")));
+        let nocase = "{ caseSensitive: false }";
+        assert_eq!(keys("['./routes/*.ts', './ROUTES/*.ts']"), ["./routes/health.ts"]);
+        assert_eq!(
+            keys(&format!("['./routes/*.ts', './ROUTES/*.ts'], {nocase}")),
+            ["./routes/health.ts"]
+        );
+        assert_eq!(
+            keys(&format!("['./routes/*.ts', './Routes/**/*.ts'], {nocase}")),
+            ["./routes/deep/a.ts", "./routes/health.ts"]
+        );
+        assert_eq!(keys("['./ROUTES/*.ts', './other/*.ts']"), ["./other/o.ts"]);
+        assert_eq!(
+            keys(&format!("['./ROUTES/*.ts', './other/*.ts'], {nocase}")),
+            ["./other/o.ts", "./routes/health.ts"]
+        );
+        // `!**/routes` names a folder of the shared one.
+        assert_eq!(
+            keys(&format!("['./routes/deep/*.ts', './ROUTES/*.ts', '!**/routes'], {nocase}")),
+            [] as [&str; 0]
+        );
+        // A hidden folder and `node_modules`, named by a pattern, are still entered.
+        assert_eq!(
+            keys("['./.hid/*.ts', './node_modules/pkg/**/*.ts', './other/*.ts']"),
+            ["./.hid/h.ts", "./node_modules/pkg/i.ts", "./other/o.ts"]
+        );
+        // The one folder of a single pattern is the shared one: opened as written.
+        let upper = keys("'./ROUTES/*.ts'");
+        if fixture.root.join("ROUTES").exists() {
+            assert_eq!(upper, ["./ROUTES/health.ts"]);
+        } else {
+            assert_eq!(upper, [] as [&str; 0]);
+        }
+
+        // The watcher walks the same folder, by the same names.
+        let source =
+            "import.meta.glob(['./routes/*.ts', './ROUTES/*/*.ts'], { caseSensitive: false });";
+        let (_, globs) = run(&main, source).unwrap();
+        let [glob] = globs.as_slice() else { panic!("{globs:?}") };
+        assert_eq!(glob.roots, [WatchGlobRoot { base: fixture.path(""), depth: Some(3) }]);
+        assert_eq!(
+            glob.files,
+            Some(vec![fixture.path("routes/deep/a.ts"), fixture.path("routes/health.ts")])
+        );
+        let matcher = GlobMatcher::new(
+            vec!["/p/node_modules/pkg/**/*.ts".into(), "/p/src/**/*.ts".into()],
+            None,
+            None,
+            None,
+        );
+        assert!(matcher.may_enter("/p/node_modules".into()));
+        assert!(matcher.may_enter("/p/node_modules/pkg".into()));
+        assert!(!matcher.may_enter("/p/node_modules/other".into()));
+        assert!(!matcher.may_enter("/p/node_modules/pkg/node_modules".into()));
+        assert!(!matcher.may_enter("/p/src/node_modules".into()));
+    }
+
+    // A link that leads back to a folder above it is a loop, but a pattern can name it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_back_is_entered_where_a_pattern_names_it() {
+        let fixture = Fixture::new("named-link", &["routes/a.ts", "other/o.ts"]);
+        std::os::unix::fs::symlink(".", fixture.root.join("me")).unwrap();
+        let main = fixture.path("main.mjs");
+        let source = "Object.keys(import.meta.glob(['./me/routes/*.ts', './other/*.ts']));";
+        let (listed, globs) = run(&main, source).unwrap();
+        assert_eq!(keys(&listed), ["./me/routes/a.ts", "./other/o.ts"]);
+        // The watcher enters no such link by itself.
+        assert_eq!(
+            globs[0].roots,
+            [
+                WatchGlobRoot { base: fixture.path(""), depth: Some(3) },
+                WatchGlobRoot { base: fixture.path("me"), depth: Some(2) },
+            ]
+        );
+        let source = "Object.keys(import.meta.glob(['./**/*.ts', './other/*.ts']));";
+        assert_eq!(keys(&code(&main, source)), ["./other/o.ts", "./routes/a.ts"]);
     }
 
     // The rules the watcher's `GlobMatcher` applies are the transform's.

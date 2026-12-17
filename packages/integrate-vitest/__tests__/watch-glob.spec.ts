@@ -43,6 +43,37 @@ describe("globs the app reports", () => {
     expect("mayEnter" in test).toBe(false);
   });
 
+  // The walk starts at the folder that all patterns share, above those that a pattern names.
+  test("without it, the walk enters a hidden folder and node_modules where a pattern names them", () => {
+    for (const platform of ["linux", "win32"] as const) {
+      const at = (p: string) => (platform === "win32" ? `C:${p.replaceAll("/", "\\")}` : p);
+      const drive = platform === "win32" ? "C:" : "";
+      const glob = {
+        roots: [{ base: at("/p") }],
+        include: [
+          `${drive}/p/.hid/\\[a\\]/*.ts`,
+          `${drive}/p/node_modules/pkg/**/*.ts`,
+          `${drive}/p/.git/*.ts`,
+          `${drive}/p/src/**/*.ts`,
+        ],
+      };
+      const watch = globWatch(glob, { matches: () => true }, matcher([]), platform);
+      for (const dir of [".hid", ".hid/[a]", "node_modules", "node_modules/pkg", "src", "src/a"]) {
+        expect(watch.prune(at(`/p/${dir}`)), dir).toBe(false);
+      }
+      for (const dir of [
+        ".git",
+        ".hidden",
+        ".hid/.b",
+        "node_modules/pkg/node_modules",
+        "src/node_modules",
+        "src/.hid",
+      ]) {
+        expect(watch.prune(at(`/p/${dir}`)), dir).toBe(true);
+      }
+    }
+  });
+
   test("with the embedder's mayEnter, the walk enters what it says, but not .git or what --exclude covers", () => {
     const glob = { roots: [{ base: "/proj/src" }], include: ["/proj/src/**/*.ts"] };
     const asked: string[] = [];

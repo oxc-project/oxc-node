@@ -253,6 +253,56 @@ describe("a match loads its own file", () => {
     expect(result.stdout).toBe("[ 'ts', 'js', 'js' ]\n");
   });
 
+  // A build in place writes `hello.ts` next to a `hello.js` the map lists already.
+  test("with a TypeScript file made beside it after the map", () => {
+    const root = project({
+      "package.json": ESM,
+      "routes/hello.js": 'export default "js";\n',
+      "routes/view.jsx": 'export default "jsx";\n',
+      "routes/mod.mjs": 'export default "mjs";\n',
+      "routes/common.cjs": 'module.exports = "cjs";\n',
+      "main.ts": [
+        'import { writeFileSync } from "node:fs";',
+        'const lazy = import.meta.glob("./routes/*.{js,jsx,mjs,cjs}", { import: "default" });',
+        'for (const name of ["hello.ts", "view.tsx", "mod.mts"]) {',
+        '  writeFileSync(new URL(`./routes/${name}`, import.meta.url), `export default "${name}";`);',
+        "}",
+        'writeFileSync(new URL("./routes/common.cts", import.meta.url), `export = "common.cts";`);',
+        "const loaded = await Promise.all(Object.values(lazy).map((load) => load()));",
+        "console.log(Object.keys(lazy).join(), loaded.join());",
+        "",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.ts");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(
+      "./routes/common.cjs,./routes/hello.js,./routes/mod.mjs,./routes/view.jsx cjs,js,mjs,jsx\n",
+    );
+  });
+
+  test("in createImporter(), with a TypeScript file made beside it after the map", () => {
+    const root = project({
+      "package.json": ESM,
+      "cfg/hello.js": 'export default "js";\n',
+      "cfg/config.ts": [
+        'import { writeFileSync } from "node:fs";',
+        'const lazy = import.meta.glob("./hello.js", { import: "default" });',
+        'writeFileSync(new URL("./hello.ts", import.meta.url), `export default "ts";`);',
+        'export default await lazy["./hello.js"]();',
+        "",
+      ].join("\n"),
+      "main.mjs": [
+        `import { createImporter } from ${JSON.stringify(pathToFileURL(join(CORE, "importer.mjs")).href)};`,
+        "const importer = createImporter(import.meta.url);",
+        'console.log(await importer.import("./cfg/config.ts", { default: true }));',
+        "",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.mjs");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("js\n");
+  });
+
   test("not the importer, and once for the URL that Node.js gives the file", () => {
     const root = project({
       "package.json": ESM,

@@ -261,26 +261,32 @@ export function makeMatcher(opts: {
   };
 }
 
+// The folder an absolute pattern starts in: what is before its first glob character, unescaped.
+function literalDir(glob: string): string {
+  const head = glob.match(/^(?:\\.|[^\\*?[\]{}])*/)![0];
+  return head.slice(0, head.lastIndexOf("/")).replace(/\\(.)/g, "$1");
+}
+
 /**
  * The folders the walk of a glob that the app reported skips when the embedder's matcher has no
- * `mayEnter`: `node_modules` and `.git`, other folders whose name starts with `.` unless `dot` is
- * set, and what `--exclude` covers.
+ * `mayEnter`: `.git` and what `--exclude` covers, and, unless an `include` pattern starts in or
+ * below them, `node_modules`, and folders whose name starts with `.` if `dot` is not set.
  */
 export function globPruneDir(
   matcher: Pick<Matcher, "excludesDir">,
   dot: boolean,
   platform: NodeJS.Platform,
+  include: string[] = [],
 ): (absDir: string) => boolean {
   const win = platform === "win32";
+  const norm = (p: string) => (win ? p.replaceAll("\\", "/").toLowerCase() : p);
+  const starts = include.map((g) => `${norm(literalDir(g))}/`);
   return (absDir) => {
-    const base = (win ? path.win32 : path.posix).basename(absDir);
-    const name = win ? base.toLowerCase() : base;
-    return (
-      name === "node_modules" ||
-      name === ".git" ||
-      (!dot && name.startsWith(".")) ||
-      matcher.excludesDir(absDir)
-    );
+    const dir = norm(absDir);
+    const name = path.posix.basename(dir);
+    if (name === ".git" || matcher.excludesDir(absDir)) return true;
+    if (name !== "node_modules" && (dot || !name.startsWith("."))) return false;
+    return !starts.some((start) => start.startsWith(`${dir}/`));
   };
 }
 
@@ -339,6 +345,6 @@ export function globWatch(
             return true;
           }
         }
-      : globPruneDir(matcher, glob.dot ?? false, platform),
+      : globPruneDir(matcher, glob.dot ?? false, platform, glob.include),
   };
 }
