@@ -419,8 +419,12 @@ impl TsconfigSource {
     /// `tsconfig.json` the strict walk read past because none of them claims `path`:
     /// a target its `extends` or `references` names that did not load. 11.25 keeps
     /// those in `TsConfig::diagnostics` instead of failing the load, and the walk
-    /// drops the configs it did not select with them.
+    /// drops the configs it did not select with them. `find_tsconfig` walks nothing
+    /// inside `node_modules`, so a dependency's own configs are never reported (issue #957).
     fn warn_unowned_diagnostics(resolver: &Resolver, path: &Path) {
+        if path.components().any(|c| c.as_os_str() == "node_modules") {
+            return;
+        }
         for candidate in path.ancestors().skip(1).map(|dir| dir.join("tsconfig.json")) {
             if !is_tsconfig_file(&candidate) {
                 continue;

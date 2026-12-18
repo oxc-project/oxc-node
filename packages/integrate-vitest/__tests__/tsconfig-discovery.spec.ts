@@ -632,6 +632,30 @@ test("no tsconfig fallback for importers inside node_modules", () => {
   }
 });
 
+// Issue #957: a dependency's own tsconfig is never applied to it, so its
+// problems (an `extends` package the dependency did not publish) are not ours.
+test("a dependency's tsconfig with a missing extends target is not reported", () => {
+  const root = createProject({
+    "package.json": JSON.stringify({ type: "module" }),
+    "entry.mjs": 'import { x } from "some-dep";\nconsole.log("dep:" + x);\n',
+    "node_modules/some-dep/package.json": JSON.stringify({
+      name: "some-dep",
+      type: "module",
+      exports: "./dist/index.mjs",
+    }),
+    "node_modules/some-dep/tsconfig.json": JSON.stringify({ extends: "@some-dep/tsconfig" }),
+    "node_modules/some-dep/dist/index.mjs": 'export const x = "ok";\n',
+  });
+  try {
+    const ran = runWithHooks(root, "./entry.mjs");
+    expect(ran.status, ran.stderr).toBe(0);
+    expect(ran.stderr, "nothing about the dependency's tsconfig").toBe("");
+    expect(ran.stdout.trim()).toBe("dep:ok");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // tsx applies only `paths`/`baseUrl` — never `rootDirs`, which is the one
 // thing a tsconfig context adds to RELATIVE resolution in oxc_resolver. The
 // nearest-ancestor fallback therefore serves bare specifiers only: a missing
