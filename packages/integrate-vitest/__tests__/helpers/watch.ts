@@ -77,6 +77,12 @@ export function atomicWrite(file: string, contents: string): void {
   renameSync(temp, file);
 }
 
+/** Removes the file first: for `editUntil`, where only a file that appears is a change. */
+export function createAnew(file: string, contents: string): void {
+  rmSync(file, { force: true });
+  write(file, contents);
+}
+
 /** The test runner's environment without anything that changes how oxnode or oxc-node behave. */
 export function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -91,6 +97,7 @@ export function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     "WATCH_REPORT_DEPENDENCIES",
     "OXC_TSCONFIG_PATH",
     "TS_NODE_PROJECT",
+    "OXC_IMPORT_GLOB",
     "OXNODE_SIGNAL_ACK",
     "OXNODE_WATCH_DEBUG",
     "FORCE_COLOR",

@@ -1,14 +1,28 @@
 #!/usr/bin/env node
 
+import { createRequire } from "node:module";
 import process from "node:process";
 
 import { Builtins, Cli, Command, Option, Usage } from "clipanion";
 
 import pkgJson from "../package.json" with { type: "json" };
+import type { WatchGlob } from "../watch.d.ts";
 import { runChild, usesNodeWatch } from "./run.js";
 import { runWatch } from "./watch/command.js";
 
 const [node, app, ...stdArgs] = process.argv;
+
+/**
+ * Matches the files of a `watch:glob` report, and the folders its walk enters, as
+ * `import.meta.glob` listed them: the binding's matcher has both `matches` and `mayEnter`. The
+ * binding loads here, so a run without globs never loads it.
+ */
+function globMatcher({ include, exclude, dot, nocase }: WatchGlob) {
+  const { GlobMatcher }: typeof import("@oxc-node/core") = createRequire(import.meta.url)(
+    "@oxc-node/core",
+  );
+  return new GlobMatcher(include, exclude, dot, nocase);
+}
 
 class MainCommand extends Command {
   static paths = [[]];
@@ -67,7 +81,7 @@ class WatchCommand extends Command {
   args = Option.Proxy();
 
   async execute() {
-    return runWatch(this.args);
+    return runWatch(this.args, { globMatcher });
   }
 }
 

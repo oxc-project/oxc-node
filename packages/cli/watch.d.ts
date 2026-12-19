@@ -1,4 +1,5 @@
-// The types of `@oxc-node/cli/watch`, kept in step with src/watch/command.ts.
+// The types of `@oxc-node/cli/watch`. The source imports the options and the report from here;
+// `runWatch` is in src/watch/command.ts.
 
 export interface WatchOptions {
   /**
@@ -18,6 +19,34 @@ export interface WatchOptions {
    * word tags the log lines. Default: `"oxnode watch"`.
    */
   name?: string;
+  /**
+   * Builds the test for one entry of a `watch:glob` report: `matches(file)`, whether a file
+   * counts for it, and optionally `mayEnter(dir)`, whether the walk enters a folder. Each gets an
+   * absolute path with `/` on every platform, its case kept. Default: an `include` pattern
+   * matches the file and no `exclude` pattern matches it or a folder it is in, by
+   * `path.matchesGlob`; without `mayEnter`, the walk skips `node_modules`, and folders that
+   * start with `.` unless `dot` is set, but not a folder that an `include` pattern names before
+   * its first glob character.
+   */
+  globMatcher?: (glob: WatchGlob) => {
+    matches(file: string): boolean;
+    mayEnter?(dir: string): boolean;
+  };
+}
+
+/** One entry of a `watch:glob` report, with its paths resolved. */
+export interface WatchGlob {
+  /** Folders to walk. `depth` counts levels below `base` (1: the files in it); absent, no limit. */
+  roots: { base: string; depth?: number }[];
+  /** Absolute patterns with `/`. */
+  include: string[];
+  /** The same for what does not count: one that matches a folder excludes everything in it. */
+  exclude?: string[];
+  /** Match files whose name starts with `.`, and walk such folders. */
+  dot?: boolean;
+  nocase?: boolean;
+  /** The files that existed when the app listed them. */
+  files?: string[];
 }
 
 /**
