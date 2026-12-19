@@ -5088,7 +5088,7 @@ fn load_commonjs_esm(
         tracing::debug!("loaded {} format: commonjs", url);
         return Ok(Some(LoadFnOutput {
             format: "commonjs".to_owned(),
-            source: Some(Either4::B(Uint8Array::from_string(code_with_inline_map(transformed)))),
+            source: Some(transformed_source(transformed)),
             response_url: Some(url.to_owned()),
         }));
     }
@@ -5111,7 +5111,7 @@ fn load_commonjs_esm(
     tracing::debug!("loaded {} format: module", url);
     Ok(Some(LoadFnOutput {
         format: "module".to_owned(),
-        source: Some(Either4::B(Uint8Array::from_string(code_with_inline_map(transformed)))),
+        source: Some(transformed_source(transformed)),
         response_url: Some(url.to_owned()),
     }))
 }
@@ -5168,6 +5168,14 @@ fn reject_cts_module_syntax(
         None,
     );
     if has_cts_module_declaration(&program) { Err(cts_module_syntax_error(path)) } else { Ok(None) }
+}
+
+/// A load result's source, returned as a JS string. A napi-rs `Uint8Array` built from
+/// Rust data is an external ArrayBuffer: its finalizer runs on a V8 worker thread and
+/// calls `uv_async_send()`, which aborts Node.js on Windows when that runs during
+/// environment teardown (nodejs/node#67417).
+fn transformed_source(output: Output) -> Either4<String, Uint8Array, Buffer, Null> {
+    Either4::A(code_with_inline_map(output))
 }
 
 /// The generated code with its source map appended as a data URL, if one was produced.
@@ -5392,11 +5400,10 @@ fn transform_output(
             } else {
                 format
             };
-            let output_code = code_with_inline_map(transform_output);
             tracing::debug!("loaded {} format: {}", url, format);
             Ok(LoadFnOutput {
                 format,
-                source: Some(Either4::B(Uint8Array::from_string(output_code))),
+                source: Some(transformed_source(transform_output)),
                 response_url: Some(url),
             })
         }
