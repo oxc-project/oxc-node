@@ -2958,11 +2958,8 @@ fn transform_program<'a>(
 
     // After the TypeScript transform, as Vite's plugin runs after Vite's: what is left
     // is JavaScript. The module runner below turns the generated imports into its calls.
-    if let Some(importer) = glob_importer
-        && let Err(errors) =
-            import_glob::expand(allocator, &importer, program, &scoping, source_str)
-    {
-        return Err(diagnostics_error("transform", errors, source_str, src_path));
+    if let Some(importer) = glob_importer {
+        import_glob::expand(allocator, &importer, program, &scoping, source_str);
     }
 
     let esm = matches!(module_target, Some(Module::Esm));

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
@@ -330,25 +330,107 @@ describe("OxcTransformer", () => {
   );
 });
 
-describe("errors", () => {
-  test("a pattern that is not a literal, with a code frame", () => {
+describe("a call that cannot expand", () => {
+  // The pattern needs a project root and `?raw` an import query, which oxc-node lacks.
+  const RAW = "import.meta.glob('/migrations/*.sql', { query: '?raw', eager: true })";
+
+  test("throws where it runs, at its place in the source", () => {
     const root = project({
       "package.json": ESM,
-      "server.ts": 'const pattern = "./routes/*.ts";\nconst routes = import.meta.glob(pattern);\n',
+      "server.ts": [
+        "interface Route {}",
+        'const pattern = "./routes/*.ts";',
+        "function load() {",
+        "  return import.meta.glob<Route>(pattern);",
+        "}",
+        'console.log("before");',
+        "load();",
+        "",
+      ].join("\n"),
     });
     const result = run(root, "./server.ts");
     expect(result.status).toBe(1);
-    // The load hook names the file by its URL, the code frame by its path.
+    expect(result.stdout).toBe("before\n");
     expect(result.stderr).toContain(
-      `Failed to transform ${pathToFileURL(join(root, "server.ts")).href}:`,
+      "TypeError: Invalid glob import syntax: Could only use literals\n",
     );
-    expect(result.stderr).toContain("x Invalid glob import syntax: Could only use literals");
-    // `join_errors` prints the path with `/` on Windows.
-    const framed = join(root, "server.ts").replaceAll(sep, "/");
-    expect(result.stderr).toContain(`${framed}:2:33]`);
-    expect(result.stderr).toContain("2 | const routes = import.meta.glob(pattern);");
+    expect(result.stderr).toContain(
+      "  return import.meta.glob<Route>(pattern);\n                     ^\n",
+    );
+    // The function that throws, and `load`, which calls it.
+    expect(result.stderr).toMatch(/server\.ts:4:22\)\n +at load \(.*server\.ts:4:25\)\n/);
   });
 
+  // It keeps the lines of the source in place instead of a map.
+  test("in createImporter(), at the line of a call over several lines", () => {
+    const root = project({
+      "package.json": ESM,
+      "config.ts": [
+        "interface Route {}",
+        "export default function load(pattern: string) {",
+        "  return import.meta.glob<Route>(",
+        "    pattern,",
+        "    { eager: true },",
+        "  );",
+        "}",
+        "",
+      ].join("\n"),
+      "main.mjs": [
+        `import { createImporter } from ${JSON.stringify(pathToFileURL(join(CORE, "importer.mjs")).href)};`,
+        "const importer = createImporter(import.meta.url);",
+        'const load = await importer.import("./config.ts", { default: true });',
+        "try {",
+        '  load("./routes/*.ts");',
+        "} catch (error) {",
+        "  console.log(error.stack.match(/config\\.ts:\\d+/g).join());",
+        "}",
+        "",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.mjs");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("config.ts:3,config.ts:3\n");
+  });
+
+  // A module that Vite and Node.js both load tests for `import.meta.glob`, or calls it only in
+  // the function that the Vite side uses.
+  test.each([
+    [
+      "that a test for `import.meta.glob` guards",
+      `const files = typeof import.meta.glob === "function" ? Object.keys(${RAW}) : read();`,
+    ],
+    [
+      "in a function that does not run",
+      `export const load = () => Object.keys(${RAW});\nconst files = read();`,
+    ],
+    [
+      "in a `try` block",
+      `let files: string[];\ntry {\n  files = Object.keys(${RAW});\n} catch {\n  files = read();\n}`,
+    ],
+  ])("%s leaves the file working", (_, source) => {
+    const root = project({
+      "package.json": ESM,
+      "main.cjs": 'require("./db.ts");\n',
+      "db.ts": [
+        'import { readdirSync } from "node:fs";',
+        'const read = (): string[] => readdirSync(new URL("./migrations/", import.meta.url));',
+        source,
+        'const routes = import.meta.glob("./routes/*.ts");',
+        "console.log(files, Object.keys(routes));",
+        "",
+      ].join("\n"),
+      "migrations/001.sql": "select 1;\n",
+      "routes/a.ts": HEALTH,
+    });
+    for (const entry of ["./db.ts", "./main.cjs"]) {
+      const result = run(root, entry);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout, entry).toBe("[ '001.sql' ] [ './routes/a.ts' ]\n");
+    }
+  });
+});
+
+describe("errors", () => {
   test("a .cts file keeps its error", () => {
     const root = project({
       "package.json": UNTYPED,

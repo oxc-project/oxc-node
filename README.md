@@ -621,8 +621,10 @@ that starts with `.`, but a part of the pattern that spells the `.` does
 `const glob = import.meta.glob` stays as written. As in Vite, which finds the calls in the
 source text, `import.meta.gl\u006fb()` with an escape is no glob call.
 
-A call that cannot be expanded fails the transform, with the source line, as a
-syntax error does:
+A call that cannot expand throws a `TypeError` with the reason, when it runs. A
+file that tests for `import.meta.glob` first (`typeof` still gives
+`"undefined"`), or that never runs the call, loads as it does without the
+switch. These calls cannot expand:
 
 - An argument that is not a literal, an unknown option or one of the wrong
   type, and 0 or 3+ arguments, with Vite's messages.
