@@ -207,9 +207,8 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
     // later may have found others.
     const runGlobs = new Set<string>();
     const wantGlob = (glob: WatchGlob) => {
-      const { roots, include, exclude = [], dot = false, nocase = false } = glob;
-      const { files, filesDigest } = glob;
-      const key = JSON.stringify([roots, include, exclude, dot, nocase, files, filesDigest]);
+      const { roots, include, exclude = [], dot = false, nocase = false, files } = glob;
+      const key = JSON.stringify([roots, include, exclude, dot, nocase, files]);
       if (runGlobs.has(key)) return;
       runGlobs.add(key);
       let test: GlobTest;

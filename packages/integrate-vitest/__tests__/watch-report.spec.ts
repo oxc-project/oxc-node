@@ -1,12 +1,20 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { MessagePort } from "node:worker_threads";
 import {
   createRelay,
-  digestOf,
   flush,
   watchSink,
   withFlush,
@@ -589,22 +597,9 @@ describe("glob reports", () => {
     ]);
   });
 
-  test("a digest is the same for the same files only, however they are written", () => {
-    const [a, b, c] = ["a b.ts", "b.ts", "c.ts"].map((name) => resolve("/app/routes", name));
-    const digest = digestOf([a, b]);
-    expect(digestOf([b, a, b])).toBe(digest);
-    expect(digestOf([pathToFileURL(a).href, b.replaceAll("\\", "/")])).toBe(digest);
-    // A path the watcher drops too.
-    expect(digestOf(["file:///%2F", a, b])).toBe(digest);
-    for (const other of [[a], [a, b, c], [a, c], [a + b], []]) {
-      expect(digestOf(other)).not.toBe(digest);
-    }
-    expect(digestOf([a.toUpperCase(), b]) === digest).toBe(process.platform === "win32");
-  });
-
   // The pipe takes about 64 KB on macOS before the event loop has to turn, and a script that
   // throws at the start never lets it.
-  test("a long list is sent as a digest, so that a script that throws at the start loses no report", async () => {
+  test("a long list goes through a file, so that a script that throws at the start loses no report", async () => {
     const routes = Array.from({ length: 1500 }, (_, i) => `routes/${"r".repeat(110)}${i}.ts`);
     const root = project({
       "package.json": ESM,
@@ -616,27 +611,38 @@ describe("glob reports", () => {
       "dep.ts": 'throw new Error("boom");\n',
       ...Object.fromEntries(routes.map((name) => [name, "export {};\n"])),
     });
-    const { messages, paths, stderr, code } = await spy(root, [...REGISTER, "./main.ts"], {
-      WATCH_REPORT_DEPENDENCIES: "1",
-      OXC_IMPORT_GLOB: "1",
-    });
-    expect(code, stderr).toBe(1);
-    expect(stderr).toContain("boom");
-    const base = `${root.replaceAll("\\", "/")}/routes`;
+    const run = async (temp: string) => {
+      const env = { TMPDIR: temp, TEMP: temp, TMP: temp };
+      const r = await spy(root, [...REGISTER, "./main.ts"], {
+        WATCH_REPORT_DEPENDENCIES: "1",
+        OXC_IMPORT_GLOB: "1",
+        ...env,
+      });
+      expect(r.code, r.stderr).toBe(1);
+      expect(r.stderr).toContain("boom");
+      return r;
+    };
+    const temp = project({});
+    const { messages, paths } = await run(temp);
+    const [name, ...others] = readdirSync(temp).filter((n) => n.startsWith("oxnode-globs-"));
+    expect(others).toEqual([]);
+    const file = join(temp, name);
     expect(messages.filter((m) => "watch:glob" in (m as object))).toEqual([
-      {
-        "watch:glob": [
-          {
-            roots: [{ base, depth: 1 }],
-            include: [`${base}/*.ts`],
-            filesDigest: digestOf(routes.map((name) => join(root, name))),
-          },
-        ],
-        "oxc-node": true,
-      },
+      { "watch:glob": file, "oxc-node": true },
     ]);
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+    const [glob, ...rest] = JSON.parse(readFileSync(file, "utf8"));
+    expect(rest).toEqual([]);
+    const base = `${root.replaceAll("\\", "/")}/routes`;
+    expect({ ...glob, files: glob.files.sort() }).toEqual({
+      roots: [{ base, depth: 1 }],
+      include: [`${base}/*.ts`],
+      files: routes.map((n) => `${root.replaceAll("\\", "/")}/${n}`).sort(),
+    });
     // Node.js reports it after the glob: without it, the fix of the script restarts nothing.
     expect(paths).toContain("dep.ts");
+    // With nowhere to write the file, the script still runs as it would without a watcher.
+    await run(join(temp, "missing"));
   });
 });
 

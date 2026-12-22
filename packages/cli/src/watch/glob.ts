@@ -1,6 +1,5 @@
-import { readdirSync, realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import path from "node:path";
-import { digestOf } from "@oxc-node/core/watch-report";
 
 import type { GlobWatch } from "./dirs.js";
 import type { WatchGlob, WatchOptions } from "../../watch.d.ts";
@@ -98,37 +97,6 @@ export const isDirOnDisk = (p: string) => {
     return false;
   }
 };
-
-const isFileOnDisk = (p: string) => {
-  try {
-    return statSync(p).isFile();
-  } catch {
-    return false;
-  }
-};
-
-export function realOf(p: string): string | undefined {
-  try {
-    return realpathSync.native(p);
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Whether a link to a folder, in a folder `level` levels below its root, leads back to a folder it
- * is in: a walk that enters it would not end.
- */
-export function leadsBack(link: string, level: number): boolean {
-  const real = realOf(link);
-  if (real === undefined) return true;
-  let dir = link;
-  for (let l = level; l >= 0; l--) {
-    dir = path.dirname(dir);
-    if (realOf(dir) === real) return true;
-  }
-  return false;
-}
 
 export function makeMatcher(opts: {
   cwd: string;
@@ -325,35 +293,6 @@ export function defaultGlobMatcher(glob: { include: string[]; exclude?: string[]
   };
 }
 
-/** The files below `roots` that match, in linked folders too: what an app's glob finds now. */
-function listFiles(
-  roots: GlobWatch["roots"],
-  matches: (file: string) => boolean,
-  mayEnter: (dir: string) => boolean,
-): string[] {
-  const found: string[] = [];
-  const walk = (dir: string, level: number, depth: number) => {
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const full = path.join(dir, e.name);
-      const link = e.isSymbolicLink();
-      if (link ? isDirOnDisk(full) : e.isDirectory()) {
-        if (level + 1 >= depth || !mayEnter(full) || (link && leadsBack(full, level))) continue;
-        walk(full, level + 1, depth);
-      } else if ((link ? isFileOnDisk(full) : e.isFile()) && matches(full)) {
-        found.push(full);
-      }
-    }
-  };
-  for (const { base, depth } of roots) walk(base, 0, depth);
-  return found;
-}
-
 /**
  * The watch of one entry of a `watch:glob` report, by `test`, what the embedder's `globMatcher`
  * returned for it. `--exclude` holds for every file and folder, the files the app listed too,
@@ -379,26 +318,9 @@ export function globWatch(
       return false;
     }
   };
-  const roots = glob.roots.map((r) => ({ base: r.base, depth: r.depth ?? Infinity }));
-  const { files, filesDigest: digest } = glob;
   return {
-    roots,
-    files,
-    digested:
-      files === undefined && digest !== undefined
-        ? {
-            key: JSON.stringify([glob.roots, glob.include, glob.exclude, digest]),
-            find: () => {
-              // As the app found them: `--exclude` and `.git` are the watcher's own rules.
-              const now = listFiles(
-                roots,
-                (file) => ask((p) => test.matches(p), slash(file)),
-                (dir) => ask(mayEnter, slash(dir)),
-              );
-              return digestOf(now) === digest ? now : undefined;
-            },
-          }
-        : undefined,
+    roots: glob.roots.map((r) => ({ base: r.base, depth: r.depth ?? Infinity })),
+    files: glob.files,
     // `--exclude` second: its globs cost more than the embedder's matcher.
     counts: (file) => ask((p) => test.matches(p), slash(file)) && !matcher.excludes(file),
     prune: (absDir) => {

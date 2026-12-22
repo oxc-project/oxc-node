@@ -5,8 +5,11 @@
 
 interface Change {
   path: string;
-  /** Whether a change that can be undone still holds; without it, it does. */
-  still?: () => boolean;
+  /**
+   * Whether the change still holds, for one that can be undone: it does while one of these says so.
+   * Absent, it holds for good.
+   */
+  still?: (() => boolean)[];
 }
 
 interface Debounce {
@@ -27,7 +30,8 @@ export type State =
 
 export type Event =
   | { t: "start" }
-  | ({ t: "change"; now: number } & Change)
+  /** `still`: whether a change that can be undone still holds; without it, it does. */
+  | { t: "change"; now: number; path: string; still?: () => boolean }
   /** `movedAt`: when, if a look just now reported changes that no event had yet. */
   | { t: "debounceFired"; movedAt?: number }
   | { t: "enter" }
@@ -126,7 +130,7 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           };
         case "change": {
           const db = s.debounce;
-          const change: Change = { path: ev.path, still: ev.still };
+          const change: Change = { path: ev.path, still: ev.still && [ev.still] };
           if (!db) {
             return {
               state: { ...s, debounce: { firstAt: ev.now, changes: [change] } },
@@ -136,8 +140,13 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           const changes = [...db.changes];
           const at = changes.findIndex((c) => c.path === ev.path);
           if (at < 0) changes.push(change);
-          // One change for good is enough: a loaded file that was edited stays changed.
-          else if (changes[at].still) changes[at] = change;
+          else {
+            // One change for good is enough: a loaded file that was edited stays changed. Else keep
+            // both checks: a file two links lead to is reported under one of them.
+            const { still } = changes[at];
+            const both = still && change.still && [...still, ...change.still];
+            changes[at] = { path: ev.path, still: both };
+          }
           const left = Math.max(0, DEBOUNCE_CAP_MS - (ev.now - db.firstAt));
           return {
             state: { ...s, debounce: { firstAt: db.firstAt, changes } },
@@ -148,7 +157,7 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           const db = s.debounce;
           if (!db) return same;
           // A script that empties a folder it lists and fills it again changes nothing.
-          const left = db.changes.filter((c) => c.still?.() ?? true);
+          const left = db.changes.filter((c) => c.still?.some((holds) => holds()) ?? true);
           const { movedAt } = ev;
           // It may be at it still: wait on, or it would be stopped with the folder half empty. The
           // changes just reported started the timer again.

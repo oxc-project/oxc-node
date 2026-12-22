@@ -9,9 +9,10 @@
 // binding (issue #871). It loads no binding: `take` is the caller's
 // `takeWatchDependencies`, and `takeGlobs` its `takeWatchGlobs`. The protocol is
 // in the README, "Embedding the watcher".
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
@@ -36,36 +37,29 @@ export function watchSink() {
 }
 
 /**
- * What a list of files comes down to, for `filesDigest`: the same for the same files, whatever
- * their order, as paths or `file:` URLs, and on Windows with either slash and in any case.
- *
- * @param {Iterable<string>} files
- */
-export function digestOf(files) {
-  const names = new Set();
-  for (const file of files) {
-    let name = file;
-    try {
-      if (file.startsWith("file:")) name = fileURLToPath(file);
-    } catch {
-      // The watcher drops a bad URL alone too.
-      continue;
-    }
-    name = resolve(name);
-    names.add(process.platform === "win32" ? name.toLowerCase() : name);
-  }
-  const sorted = [...names].sort((a, b) => (a < b ? -1 : 1));
-  return createHash("sha256").update(JSON.stringify(sorted)).digest("base64url");
-}
-
-/**
- * `globs`, with a digest in place of the files they list when those make the message too long:
- * the watcher then finds the files itself, and knows whether they are the ones listed.
+ * What a `watch:glob` message carries: `globs`, or, when they are too long for the pipe, the path
+ * of a file that holds them as JSON. The watcher removes the file once it has read it.
  */
 function withinPipe(globs) {
-  return Buffer.byteLength(JSON.stringify(globs)) > MAX_GLOB_BYTES
-    ? globs.map(({ files, ...glob }) => (files ? { ...glob, filesDigest: digestOf(files) } : glob))
-    : globs;
+  const json = JSON.stringify(globs);
+  if (Buffer.byteLength(json) <= MAX_GLOB_BYTES) {
+    return globs;
+  }
+  const file = resolve(tmpdir(), `oxnode-globs-${randomUUID()}.json`);
+  try {
+    writeFileSync(file, json, { flag: "wx", mode: 0o600 });
+    return file;
+  } catch {
+    // No room for it, or no permission: sent as it is, it arrives once the script yields.
+    drop(file);
+    return globs;
+  }
+}
+
+function drop(file) {
+  try {
+    rmSync(file, { force: true });
+  } catch {}
 }
 
 function openSink() {
@@ -96,7 +90,9 @@ function openSink() {
           ? { ...message, "watch:glob": withinPipe(globs) }
           : message;
         // The callback keeps a failed send from becoming an 'error' event.
-        process.send(sent, () => {});
+        process.send(sent, (error) => {
+          if (error && typeof sent["watch:glob"] === "string") drop(sent["watch:glob"]);
+        });
       } catch {
         // The parent went away; there is nobody left to tell.
       }

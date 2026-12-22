@@ -3,6 +3,7 @@ import {
   lstatSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   statSync,
   unwatchFile,
   watch,
@@ -12,7 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import { isDirOnDisk as isDir, leadsBack, realOf, type Matcher } from "./glob.js";
+import { isDirOnDisk as isDir, type Matcher } from "./glob.js";
 
 type Sig = { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null;
 
@@ -121,7 +122,7 @@ export interface DirWatcherOptions {
   matcher: Pick<Matcher, "classify" | "pruneDir">;
   /**
    * `still` comes with a change to a file only a glob wants: whether the app's list is still wrong
-   * about the file. Without it, the change holds for good.
+   * about the file, or about a link to it. Without it, the change holds for good.
    */
   onChange(path: string, still?: () => boolean): void;
   debug(line: string): void;
@@ -143,16 +144,8 @@ export interface DirWatcherOptions {
 export interface GlobWatch {
   /** Folders to walk. `depth` counts levels below `base`: 1 is the files in it. */
   roots: { base: string; depth: number }[];
-  /**
-   * The files that existed when the app listed them. Without them and `digested`, what the first
-   * walk finds.
-   */
+  /** The files that existed when the app listed them. Without them, what the first walk finds. */
   files?: string[];
-  /**
-   * In place of `files`, for a list too long to send: `find` looks at the disk and returns the
-   * list if the files there now are the ones listed. `key` names the glob and the list.
-   */
-  digested?: { key: string; find(): string[] | undefined };
   /** Whether a file counts for the glob. */
   counts(file: string): boolean;
   /** Whether the walk skips a folder. */
@@ -162,15 +155,10 @@ export interface GlobWatch {
 /** A glob of the current run, with the list of the module that reported it. */
 interface RunGlob {
   glob: GlobWatch;
-  /**
-   * The keys of the files the app listed. `undefined` while no look at the disk finds the list a
-   * digest stands for.
-   */
-  list?: Set<string>;
-  /** Whether the list is only what the first walk finds. */
+  /** The keys of the files the app listed. */
+  list: Set<string>;
+  /** Whether the list is only what the first walk finds, as the report came without one. */
   guessed: boolean;
-  /** Whether a look just failed: one answers all the changes of a restart. */
-  looked: boolean;
 }
 
 /**
@@ -248,6 +236,14 @@ function idOf(dir: string): string | undefined {
   try {
     const s = statSync(dir, { bigint: true });
     return `${s.ino}:${s.birthtimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function realOf(dir: string): string | undefined {
+  try {
+    return realpathSync.native(dir);
   } catch {
     return undefined;
   }
@@ -437,31 +433,18 @@ export class DirWatcher {
    * Watch a glob the app reported, until `dropRun`. A file that appears in its roots and counts
    * is a change, and so is one of its files that disappears. An edit is not, unless the file is
    * wanted for itself too. `files` is what the app found: a listed file already gone, or a
-   * counting file the first walk finds that is not listed, is a change at once. So is a digest
-   * that the files there now do not have.
+   * counting file the first walk finds that is not listed, is a change at once.
    */
   addGlob(glob: GlobWatch): void {
     if (this.#closed) return;
     this.#o.debug(`glob ${glob.roots.map((r) => r.base).join(" ")}`);
-    const run: RunGlob = { glob, guessed: false, looked: false };
+    const { files = [] } = glob;
+    const list = new Set(files.map((file) => this.#key(file)));
+    const run: RunGlob = { glob, list, guessed: glob.files === undefined };
     this.#globs.push(run);
-    const { digested } = glob;
-    const files = glob.files ?? digested?.find();
-    if (files) run.list = new Set(files.map((file) => this.#key(file)));
-    else if (!digested || this.#again(digested.key)) {
-      // The same list as for the run before, and again no match: the app does not see what the
-      // walk sees, and another restart would not help.
-      if (digested) this.#o.debug(`skip ${glob.roots[0].base} (found for the run before)`);
-      run.list = new Set();
-      run.guessed = true;
-    } else {
-      // It may match later: a script may empty a folder it lists and write it again.
-      const still = () => this.#listOf(run) === undefined;
-      queueMicrotask(() => this.#closed || this.#o.onChange(glob.roots[0].base, still));
-    }
     // Asked once for each folder: a glob may list thousands of files in a few of them.
     const reaching = new Map<string, RunGlob[]>();
-    for (const file of files ?? []) {
+    for (const file of files) {
       const dir = path.dirname(file);
       let globs = reaching.get(dir);
       if (!globs) reaching.set(dir, (globs = this.#reaching(dir)));
@@ -486,7 +469,7 @@ export class DirWatcher {
     for (const { base, depth } of glob.roots) {
       const root: Root = { owner, base, depth, missing: false };
       this.#roots.push(root);
-      this.#walkRoot(root, files !== undefined);
+      this.#walkRoot(root, glob.files !== undefined);
     }
     if (this.#o.poll === false) this.#scheduleSync();
   }
@@ -519,7 +502,7 @@ export class DirWatcher {
     const k = this.#key(file);
     const have = this.#files.get(k);
     if (have) {
-      const unlisted = list !== undefined && !list.has(k) && fire !== true;
+      const unlisted = !list.has(k) && fire !== true;
       if ((have.own === undefined || unlisted) && glob.counts(file)) {
         have.own ??= "glob";
         if (unlisted && sig() !== null) {
@@ -541,7 +524,7 @@ export class DirWatcher {
       if (existsSync(file) && (next = fileSigOf(file)) === null) return;
     }
     const entry = this.#put(file, file, "glob", false, next);
-    if (run.guessed && !fire && next !== null) list?.add(k);
+    if (run.guessed && !fire && next !== null) list.add(k);
     if (link) this.#follow(entry);
     if (next === null) return;
     if (fire === "once") this.#fireOnce(k, entry, true);
@@ -554,47 +537,26 @@ export class DirWatcher {
     const { shown } = entry;
     // The state counts too: a file found new for one run and gone for the next changed twice.
     const key = `${exists ? "+" : "-"}${k}`;
-    if (this.#again(key)) {
+    // Kept for this run either way: else two such changes would restart in turn.
+    this.#fired.add(key);
+    if (this.#firedBefore.has(key)) {
       this.#o.debug(`skip ${shown} (found for the run before)`);
       return;
     }
     queueMicrotask(() => this.#closed || this.#o.onChange(shown, () => this.#differs(entry)));
   }
 
-  // Whether a change found when a glob is reported was found for the run before too.
-  #again(key: string): boolean {
-    // Kept for this run either way: else two such changes would restart in turn.
-    this.#fired.add(key);
-    return this.#firedBefore.has(key);
-  }
-
   // Whether a list of the app is wrong about a file now. One that went and came back, or came and
   // went, is no change for an app that only lists it.
   #differs(entry: Entry): boolean {
     const exists = sigOf(entry.path) !== null;
-    return this.#reaching(path.dirname(entry.path)).some((run) =>
-      // Without the list, nobody can say.
-      this.#listOf(run) ? this.#wrong(run, entry, exists) : run.glob.counts(entry.path),
-    );
+    return this.#reaching(path.dirname(entry.path)).some((run) => this.#wrong(run, entry, exists));
   }
 
-  // Whether the list of one glob, if it is known, is wrong about a file.
+  // Whether the list of one glob is wrong about a file.
   #wrong({ glob, list }: RunGlob, entry: Entry, exists: boolean): boolean {
-    if (list?.has(this.#key(entry.path))) return !exists;
-    return list !== undefined && exists && glob.counts(entry.path);
-  }
-
-  // The files the app listed for a glob, if they are known: for a digest, a look at the disk may
-  // find them only now.
-  #listOf(run: RunGlob): Set<string> | undefined {
-    if (run.list || run.looked) return run.list;
-    const files = run.glob.digested?.find();
-    if (files) run.list = new Set(files.map((file) => this.#key(file)));
-    else {
-      run.looked = true;
-      queueMicrotask(() => (run.looked = false));
-    }
-    return run.list;
+    if (list.has(this.#key(entry.path))) return !exists;
+    return exists && glob.counts(entry.path);
   }
 
   /**
@@ -689,7 +651,14 @@ export class DirWatcher {
       return false;
     }
     if (!isDir(full)) return false;
-    return !leadsBack(full, level);
+    const real = realOf(full);
+    if (real === undefined) return false;
+    let dir = full;
+    for (let l = level; l >= 0; l--) {
+      dir = path.dirname(dir);
+      if (realOf(dir) === real) return false;
+    }
+    return true;
   }
 
   // A file an `--include` walk found.

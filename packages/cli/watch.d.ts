@@ -47,8 +47,6 @@ export interface WatchGlob {
   nocase?: boolean;
   /** The files that existed when the app listed them. Absent, what the first walk finds. */
   files?: string[];
-  /** In place of `files`, for a list too long to send: `digestOf` it, from `@oxc-node/core/watch-report`. */
-  filesDigest?: string;
 }
 
 /**

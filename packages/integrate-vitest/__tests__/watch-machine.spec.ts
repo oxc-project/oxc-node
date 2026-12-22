@@ -154,8 +154,17 @@ describe("step", () => {
     expect(restarts(change("./a.ts", false), change("./b.ts", true), change("./c.ts"))).toEqual([
       "change in ./b.ts (+1 more), restarting",
     ]);
-    // The last word on a path counts.
-    expect(restarts(change("./a.ts", true), change("./a.ts", false))).toEqual([]);
+    // Two changes can share a path, as one name stands for all links to a file: one that holds is
+    // enough, whichever came first.
+    for (const holds of [
+      [true, false],
+      [false, true],
+    ]) {
+      expect(restarts(...holds.map((still) => change("./a.ts", still)))).toEqual([
+        "change in ./a.ts, restarting",
+      ]);
+    }
+    expect(restarts(change("./a.ts", false), change("./a.ts", false))).toEqual([]);
     // An edit of a loaded file is not undone by what happens to the file before or after it.
     for (const events of [
       [change("./a.ts"), change("./a.ts", false)],

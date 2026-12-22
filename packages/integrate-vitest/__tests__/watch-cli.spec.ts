@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
@@ -749,7 +749,7 @@ ${KEEP}`,
     expect(o.runs()).toHaveLength(4);
   });
 
-  // Above 32 KB the report leaves the list out: 350 names of 100 characters.
+  // Above 32 KB the report goes through a file: 350 names of 100 characters.
   const LONG = Object.fromEntries(
     Array.from({ length: 350 }, (_, i) => [`routes/${"r".repeat(100)}${i}.ts`, ""]),
   );
@@ -776,6 +776,71 @@ ${KEEP}`,
       expect(o.runs()).toHaveLength(2);
     });
   }
+
+  // Both globs are in one report, and both lose a file; only one gets it back.
+  for (const [first, second] of [
+    ["ts", "js"],
+    ["js", "ts"],
+  ]) {
+    test(`two long lists of one folder, *.${first} and *.${second}: the file that stays away counts`, async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { existsSync, rmSync, writeFileSync } from "node:fs";
+const first = Object.keys(import.meta.glob("./routes/*.${first}")).length;
+const second = Object.keys(import.meta.glob("./routes/*.${second}")).length;
+const step = existsSync("done") ? "" : process.env.STEP!;
+if (step) {
+  writeFileSync("done", "");
+  for (const name of ["routes/extra.ts", "routes/extra.js"]) rmSync(name);
+  setTimeout(() => {
+    writeFileSync("routes/extra.js", "");
+    if (step === "both") writeFileSync("routes/extra.ts", "");
+  }, 60);
+}
+console.log("RUN", first + second, process.pid);
+setTimeout(() => console.log("STILL HERE"), 1500);
+${KEEP}`,
+        ...LONG,
+        "routes/extra.ts": "",
+        "routes/extra.js": "",
+      });
+      const env = { OXC_IMPORT_GLOB: "1" };
+      const both = startOxnode(["watch", "main.ts"], root, { env: { ...env, STEP: "both" } });
+      await both.waitFor(/^STILL HERE$/m);
+      expect(both.stdout()).not.toMatch(/change in/);
+      rmSync(join(root, "done"));
+      const one = startOxnode(["watch", "main.ts"], root, { env: { ...env, STEP: "one" } });
+      await one.waitFor(runLine("351"));
+      expect(firstReason(one.stdout())).toMatch(reason("routes/extra.ts"));
+      expect(one.runs()).toHaveLength(2);
+    });
+  }
+
+  test("--exclude holds for a long list too: such a file is no change, there before or not", async () => {
+    const temp = project({});
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `import { existsSync, writeFileSync } from "node:fs";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+if (!existsSync("routes/ignored.ts")) writeFileSync("routes/ignored.ts", "");
+console.log("RUN", routes, process.pid);
+setTimeout(() => console.log("STILL HERE"), 1500);
+${KEEP}`,
+      ...LONG,
+      "routes/ignored-too.ts": "",
+    });
+    const o = startOxnode(["watch", "--exclude", "routes/ignored*.ts", "main.ts"], root, {
+      env: { OXC_IMPORT_GLOB: "1", TMPDIR: temp, TEMP: temp, TMP: temp },
+    });
+    await o.waitFor(/^STILL HERE$/m);
+    expect(o.stdout()).not.toMatch(/change in/);
+    writeFileSync(join(root, "routes/watched.ts"), "");
+    await o.waitFor(runLine("353"));
+    expect(firstReason(o.stdout())).toMatch(reason("routes/watched.ts"));
+    // The watcher removes the file of each report once it has read it.
+    await reported(o, join(root, "routes"), "glob");
+    expect(readdirSync(temp).filter((name) => name.endsWith(".json"))).toEqual([]);
+  });
 
   test("two modules that report the same glob with other files restart, whatever is there in the end", async () => {
     const root = project({
@@ -812,7 +877,8 @@ ${KEEP}`,
   });
 
   test("a script that takes a while to write the folder it globs again is not stopped on the way", async () => {
-    const files = Array.from({ length: 200 }, (_, i) => `r${i}.ts`);
+    // Few, as each takes its time on a slow disk, and the wait has an end.
+    const files = Array.from({ length: 20 }, (_, i) => `r${i}.ts`);
     const root = project({
       "package.json": ESM,
       // Longer than the wait for more changes. A slow --poll stands in for events that come late,

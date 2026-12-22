@@ -314,11 +314,11 @@ What the two sides agree on, for a loader that does not use these entries:
   walk, `depth` 1 for the files in `base` only, absent for no limit),
   `include` and `exclude` (absolute patterns with `/`; an `exclude` that
   matches a folder covers everything in it), `dot` and `nocase`,
-  and `files` (what the app found; without it, what the first walk finds). Above
-  32 KB `watchSink()` sends `filesDigest`, the `digestOf` those files, in place of
-  `files`, as a script that throws at once cannot send them; when the watcher
-  finds other files, that is a change. Paths are `file:` URLs or absolute
-  paths. The watcher walks the roots, and enters a linked folder unless the
+  and `files` (what the app found; without it, what the first walk finds).
+  Paths are `file:` URLs or absolute paths. A script that throws at once cannot
+  send a long array, so above 32 KB `watchSink()` writes it to
+  `oxnode-globs-<id>.json` in the temporary folder and sends the path of that
+  file in its place; the watcher reads the file and removes it. The watcher walks the roots, and enters a linked folder unless the
   link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
   it also skips `node_modules`, and folders that start with `.` unless `dot`
