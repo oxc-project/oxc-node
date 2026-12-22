@@ -155,10 +155,8 @@ export interface GlobWatch {
 /** A glob of the current run, with the list of the module that reported it. */
 interface RunGlob {
   glob: GlobWatch;
-  /** The keys of the files the app listed. */
+  /** The keys of the files the app listed; without `glob.files`, of those the first walk finds. */
   list: Set<string>;
-  /** Whether the list is only what the first walk finds, as the report came without one. */
-  guessed: boolean;
 }
 
 /**
@@ -284,6 +282,9 @@ export class DirWatcher {
   // The globs the current run reported. Two may count a file and disagree about it, as each module
   // listed its own at another time: then one of them is wrong whether the file is there or not.
   #globs: RunGlob[] = [];
+  // Which of them come to the files in a folder, asked once for each folder: thousands of files
+  // may change in a few of them.
+  #reached = new Map<string, RunGlob[]>();
   #handles = new Map<string, Handle>();
   // The first missing folder below each placeholder watch: an event for it means "look again".
   #awaited = new Set<string>();
@@ -353,6 +354,7 @@ export class DirWatcher {
     const sigs = new Map<string, Sig>();
     for (const [k, f] of this.#files) if (!this.#presenceOnly(f)) sigs.set(k, f.sig);
     this.#globs = [];
+    this.#reached.clear();
     for (const [k, f] of this.#files) {
       if (f.own !== "run" && f.own !== "glob") continue;
       // The next run may not report a file it did not find (a deleted tsconfig.json is looked for,
@@ -439,15 +441,11 @@ export class DirWatcher {
     if (this.#closed) return;
     this.#o.debug(`glob ${glob.roots.map((r) => r.base).join(" ")}`);
     const { files = [] } = glob;
-    const list = new Set(files.map((file) => this.#key(file)));
-    const run: RunGlob = { glob, list, guessed: glob.files === undefined };
+    const run: RunGlob = { glob, list: new Set(files.map((file) => this.#key(file))) };
     this.#globs.push(run);
-    // Asked once for each folder: a glob may list thousands of files in a few of them.
-    const reaching = new Map<string, RunGlob[]>();
+    this.#reached.clear();
     for (const file of files) {
-      const dir = path.dirname(file);
-      let globs = reaching.get(dir);
-      if (!globs) reaching.set(dir, (globs = this.#reaching(dir)));
+      const globs = this.#reaching(path.dirname(file));
       if (!globs.includes(run) || !glob.counts(file)) continue;
       const k = this.#key(file);
       const have = this.#files.get(k);
@@ -476,7 +474,12 @@ export class DirWatcher {
 
   // The globs of this run whose walk comes to the files in `dir`.
   #reaching(dir: string): RunGlob[] {
-    return this.#globs.filter(({ glob }) => this.#reaches(glob, dir));
+    let globs = this.#reached.get(dir);
+    if (!globs) {
+      globs = this.#globs.filter(({ glob }) => this.#reaches(glob, dir));
+      this.#reached.set(dir, globs);
+    }
+    return globs;
   }
 
   // Whether the glob's walk comes to the files in `dir`: below one of its roots, within that
@@ -506,7 +509,7 @@ export class DirWatcher {
       if ((have.own === undefined || unlisted) && glob.counts(file)) {
         have.own ??= "glob";
         if (unlisted && sig() !== null) {
-          if (run.guessed) list.add(k);
+          if (!glob.files) list.add(k);
           // Another glob has it, so no event will report it.
           else if (fire && have.own === "glob") this.#fireOnce(k, have, true);
         }
@@ -524,7 +527,7 @@ export class DirWatcher {
       if (existsSync(file) && (next = fileSigOf(file)) === null) return;
     }
     const entry = this.#put(file, file, "glob", false, next);
-    if (run.guessed && !fire && next !== null) list.add(k);
+    if (!glob.files && !fire && next !== null) list.add(k);
     if (link) this.#follow(entry);
     if (next === null) return;
     if (fire === "once") this.#fireOnce(k, entry, true);
@@ -565,7 +568,12 @@ export class DirWatcher {
    */
   look(): void {
     if (this.#closed) return;
+    if (this.#o.poll !== false) {
+      this.#rewalk();
+      return;
+    }
     for (const k of this.#files.keys()) this.#check(k, false);
+    // Not the roots again: that would forget a folder that is a file, or cannot be read, just now.
     // A copy, as a new folder is walked at once.
     for (const { dir } of Array.from(this.#walked.values())) this.#rescan(dir);
   }

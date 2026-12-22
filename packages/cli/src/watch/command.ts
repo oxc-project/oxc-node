@@ -337,9 +337,9 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
 
     // The events may lag behind: with thousands of files they come after the timer.
     function endDebounce() {
-      const before = state;
       if (mayBeUndone(state)) watcher.look();
-      const movedAt = state === before ? undefined : Date.now();
+      // A change the look reported started the timer again.
+      const movedAt = timers.has("debounce") ? Date.now() : undefined;
       dispatch({ t: "debounceFired", movedAt });
     }
 

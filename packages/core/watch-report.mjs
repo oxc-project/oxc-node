@@ -37,13 +37,13 @@ export function watchSink() {
 }
 
 /**
- * What a `watch:glob` message carries to a parent that takes files: `globs`, or, when they are too
- * long for the pipe, the path of a file that holds them as JSON. The parent reads and removes it.
+ * Writes `globs` as JSON to a file when they are too long for the pipe, and returns its path. The
+ * parent reads and removes it.
  */
-function withinPipe(globs) {
+function toFile(globs) {
   const json = JSON.stringify(globs);
   if (Buffer.byteLength(json) <= MAX_GLOB_BYTES) {
-    return globs;
+    return undefined;
   }
   const file = resolve(tmpdir(), `oxnode-globs-${randomUUID()}.json`);
   try {
@@ -52,7 +52,7 @@ function withinPipe(globs) {
   } catch {
     // No room for it, or no permission: sent as it is, it arrives once the script yields.
     drop(file);
-    return globs;
+    return undefined;
   }
 }
 
@@ -90,13 +90,10 @@ function openSink() {
         seen.add(url);
       }
       try {
-        const sent =
-          takesFiles && Array.isArray(globs)
-            ? { ...message, "watch:glob": withinPipe(globs) }
-            : message;
+        const file = takesFiles && Array.isArray(globs) ? toFile(globs) : undefined;
         // The callback keeps a failed send from becoming an 'error' event.
-        process.send(sent, (error) => {
-          if (error && typeof sent["watch:glob"] === "string") drop(sent["watch:glob"]);
+        process.send(file ? { ...message, "watch:glob": file } : message, (error) => {
+          if (error && file) drop(file);
         });
       } catch {
         // The parent went away; there is nobody left to tell.

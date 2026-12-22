@@ -24,6 +24,8 @@ import {
 } from "@oxc-node/core/watch-report";
 import { afterAll, describe, expect, test } from "vitest";
 
+import { cleanEnv } from "./helpers/watch.js";
+
 /**
  * Watch mode (`node --watch`, `oxnode watch`) restarts on what the child reports
  * over IPC. Node.js reports the modules it loads; oxc-node adds the tsconfig
@@ -37,17 +39,7 @@ const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.met
 const REGISTER = ["--import", pathToFileURL(join(CORE, "register.mjs")).href];
 const MAJOR = Number(process.versions.node.split(".")[0]);
 
-const ENV = {
-  ...process.env,
-  NODE_OPTIONS: undefined,
-  OXC_LOG: undefined,
-  OXC_TSCONFIG_PATH: undefined,
-  TS_NODE_PROJECT: undefined,
-  OXNODE_SIGNAL_ACK: undefined,
-  OXNODE_REPORT_FILES: undefined,
-  WATCH_REPORT_DEPENDENCIES: undefined,
-  OXC_IMPORT_GLOB: undefined,
-};
+const ENV = cleanEnv();
 
 const roots: string[] = [];
 

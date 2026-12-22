@@ -316,11 +316,8 @@ What the two sides agree on, for a loader that does not use these entries:
   `include` and `exclude` (absolute patterns with `/`; an `exclude` that
   matches a folder covers everything in it), `dot` and `nocase`,
   and `files` (what the app found; without it, what the first walk finds).
-  Paths are `file:` URLs or absolute paths. A script that throws at once cannot
-  send a long array, so above 32 KB `watchSink()` writes it to
-  `oxnode-globs-<id>.json` in the temporary folder and sends the path of that
-  file in its place; the watcher reads the file and removes it. It does so only
-  when `OXNODE_REPORT_FILES` is the PID of its parent process. The watcher walks the roots, and enters a linked folder unless the
+  Paths are `file:` URLs or absolute
+  paths. The watcher walks the roots, and enters a linked folder unless the
   link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
   it also skips `node_modules`, and folders that start with `.` unless `dot`
@@ -338,6 +335,11 @@ What the two sides agree on, for a loader that does not use these entries:
   listed file already gone, or a matching file the first walk finds that is not
   listed, is a change at once, but not again in the next run for the same file
   in the same state. The watcher drops the globs before each rerun.
+- **Long glob reports.** A script that throws at once cannot send a long array,
+  so above 32 KB `watchSink()` writes it to `oxnode-globs-<id>.json` in the
+  temporary folder and sends the path of that file in its place; the watcher
+  reads the file and removes it. `watchSink()` does so only when
+  `OXNODE_REPORT_FILES` is the PID of its parent process.
 - **Ctrl+C.** On POSIX, `OXNODE_SIGNAL_ACK` names a unix socket. While the app
   has a `SIGINT` listener of its own, it writes the byte `I` to the socket for
   each `SIGINT` it gets, and the watcher then does not send it a second one.

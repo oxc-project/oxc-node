@@ -5,11 +5,8 @@
 
 interface Change {
   path: string;
-  /**
-   * Whether the change still holds, for one that can be undone: it does while one of these says so.
-   * Absent, it holds for good.
-   */
-  still?: (() => boolean)[];
+  /** Whether the change still holds, for one that can be undone. Absent, it holds for good. */
+  still?: () => boolean;
 }
 
 interface Debounce {
@@ -31,7 +28,7 @@ export type State =
 export type Event =
   | { t: "start" }
   /** `still`: whether a change that can be undone still holds; without it, it does. */
-  | { t: "change"; now: number; path: string; still?: () => boolean }
+  | { t: "change"; path: string; now: number; still?: () => boolean }
   /** `movedAt`: when, if a look just now reported changes that no event had yet. */
   | { t: "debounceFired"; movedAt?: number }
   | { t: "enter" }
@@ -129,44 +126,33 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
             effects: [{ e: "log", msg: `watching for changes${hint}` }, { e: "spawn" }],
           };
         case "change": {
-          const db = s.debounce;
-          const change: Change = { path: ev.path, still: ev.still && [ev.still] };
-          if (!db) {
-            return {
-              state: { ...s, debounce: { firstAt: ev.now, changes: [change] } },
-              effects: [{ e: "startTimer", id: "debounce", ms: DEBOUNCE_MS }],
-            };
-          }
-          const changes = [...db.changes];
-          const at = changes.findIndex((c) => c.path === ev.path);
-          if (at < 0) changes.push(change);
-          else {
-            // One change for good is enough: a loaded file that was edited stays changed. Else keep
-            // both checks: a file two links lead to is reported under one of them.
-            const { still } = changes[at];
-            const both = still && change.still && [...still, ...change.still];
-            changes[at] = { path: ev.path, still: both };
-          }
-          const left = Math.max(0, DEBOUNCE_CAP_MS - (ev.now - db.firstAt));
+          const { path, still, now } = ev;
+          const { firstAt, changes } = s.debounce ?? { firstAt: now, changes: [] };
+          const left = Math.max(0, DEBOUNCE_CAP_MS - (now - firstAt));
           return {
-            state: { ...s, debounce: { firstAt: db.firstAt, changes } },
+            state: { ...s, debounce: { firstAt, changes: [...changes, { path, still }] } },
             effects: [{ e: "startTimer", id: "debounce", ms: Math.min(DEBOUNCE_MS, left) }],
           };
         }
         case "debounceFired": {
           const db = s.debounce;
           if (!db) return same;
-          // A script that empties a folder it lists and fills it again changes nothing.
-          const left = db.changes.filter((c) => c.still?.some((holds) => holds()) ?? true);
+          // A script that empties a folder it lists and fills it again changes nothing. Of the
+          // changes under one path, one that holds is enough: two links to a file share a path.
+          const holds = new Map<string, boolean>();
+          for (const { path, still } of db.changes) {
+            holds.set(path, holds.get(path) || (still?.() ?? true));
+          }
+          const left = [...holds.keys()].filter((path) => holds.get(path));
           const { movedAt } = ev;
-          // It may be at it still: wait on, or it would be stopped with the folder half empty. The
-          // changes just reported started the timer again.
-          const waits = movedAt !== undefined && movedAt - db.firstAt < DEBOUNCE_CAP_MS;
-          if (waits && left.length > 0 && left.every((c) => c.still)) return same;
           const stop: Effect[] = movedAt === undefined ? [] : [{ e: "clearTimer", id: "debounce" }];
           if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: stop };
+          // It may be at it still: wait on, or it would be stopped with the folder half empty. The
+          // changes just reported started the timer again.
+          const early = movedAt !== undefined && movedAt - db.firstAt < DEBOUNCE_CAP_MS;
+          if (early && mayBeUndone(s)) return same;
           const more = left.length > 1 ? ` (+${left.length - 1} more)` : "";
-          const r = trigger(s, `change in ${left[0].path}${more}`, cfg);
+          const r = trigger(s, `change in ${left[0]}${more}`, cfg);
           return { ...r, effects: [...stop, ...r.effects] };
         }
         case "enter": {

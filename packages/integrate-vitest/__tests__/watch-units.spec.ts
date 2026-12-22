@@ -608,6 +608,28 @@ describe("DirWatcher", () => {
     }
   });
 
+  test("a look while a folder of a root is a file does not lose the folder made there again", async () => {
+    const root = temp();
+    const [dir, file] = [join(root, "a"), join(root, "a", "new.ts")];
+    mkdirSync(dir);
+    const fake = fakeWatch();
+    const { w, changes } = start({ platform: "linux", watch: fake.watch });
+    try {
+      w.addRoot(root, Infinity);
+      await until(() => fake.open(dir).length === 1, "a watch");
+      rmSync(dir, { recursive: true });
+      writeFileSync(dir, "1");
+      w.look();
+      rmSync(dir);
+      mkdirSync(dir);
+      writeFileSync(file, "1");
+      fake.open(root)[0].emit("a");
+      await until(() => changes.includes(file), "the new file");
+    } finally {
+      w.close();
+    }
+  });
+
   test("a linked folder made after the start is not entered, as at the start", async () => {
     const root = temp();
     const [conf, outside] = [join(root, "conf"), join(root, "outside")];
@@ -1722,6 +1744,25 @@ describe("DirWatcher", () => {
         await until(() => changes.includes(b), "the new file");
         await new Promise((r) => setTimeout(r, 300));
         expect(changes).toEqual([b]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("--poll: a look opens no watch", async () => {
+      const root = temp();
+      mkdirSync(join(root, "sub"));
+      const fake = fakeWatch();
+      const { w, changes } = start({ poll: 1000, watch: fake.watch });
+      try {
+        w.addGlob(globOf(root, { files: [] }));
+        const b = join(root, "b.ts");
+        writeFileSync(b, "1");
+        w.look();
+        expect(changes).toEqual([b]);
+        // As long as a sync, which opens the watches, would take.
+        await new Promise((r) => setTimeout(r, 100));
+        expect(fake.opened).toEqual([]);
       } finally {
         w.close();
       }

@@ -734,7 +734,7 @@ for (const file of files) rmSync(file);
 for (const file of files) writeFileSync(file, "export {};\\n");
 console.log("RUN", routes, s, process.pid);
 ${KEEP}`,
-      // Enough for macOS to show some of them gone, in a list short enough to be sent.
+      // Enough for macOS to show some of them gone, in a report that needs no file.
       ...Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`routes/r${i}.ts`, ""])),
       "sentinel.ts": sentinel("s1"),
     });
