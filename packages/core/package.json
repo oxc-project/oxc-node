@@ -18,6 +18,8 @@
   ],
   "files": [
     "browser.js",
+    "cjs-resolve.d.mts",
+    "cjs-resolve.mjs",
     "esm.mjs",
     "importer.d.mts",
     "importer.mjs",
@@ -38,6 +40,11 @@
       "types": "./index.d.ts",
       "import": "./index.js",
       "require": "./index.js"
+    },
+    "./cjs-resolve": {
+      "types": "./cjs-resolve.d.mts",
+      "import": "./cjs-resolve.mjs",
+      "default": "./cjs-resolve.mjs"
     },
     "./esm": {
       "import": "./esm.mjs"

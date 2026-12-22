@@ -161,7 +161,8 @@ describe("the bundle", () => {
         'import { createRequire } from "node:module";\n' +
           'const { watchSink, flush, withFlush, createRelay } = await import("@oxc-node/core/watch-report");\n' +
           'const { installSignalAck } = await import("@oxc-node/core/signal-ack");\n' +
-          "const kinds = [watchSink, flush, withFlush, createRelay, installSignalAck].map((f) => typeof f);\n" +
+          'const { createResolveFilename } = await import("@oxc-node/core/cjs-resolve");\n' +
+          "const kinds = [watchSink, flush, withFlush, createRelay, installSignalAck, createResolveFilename].map((f) => typeof f);\n" +
           "const loaded = Object.keys(createRequire(import.meta.url).cache);\n" +
           'const required = createRequire(import.meta.url)("@oxc-node/core/watch-report");\n' +
           "console.log(kinds.join(), loaded.length, typeof required.withFlush);",
@@ -170,7 +171,9 @@ describe("the bundle", () => {
     );
     expect(r.stderr).toBe("");
     // `require()` works too, for a CommonJS preload.
-    expect(r.stdout.trim()).toBe("function,function,function,function,function 0 function");
+    expect(r.stdout.trim()).toBe(
+      "function,function,function,function,function,function 0 function",
+    );
   });
 
   test("a path into dist still resolves", () => {
@@ -184,7 +187,7 @@ describe("the bundle", () => {
   test("the core exports survive the build's rewrite of package.json", () => {
     const pkg = JSON.parse(readFileSync(join(CORE, "package.json"), "utf8"));
     const rewrite = readFileSync(join(CORE, "reexport-oxc-runtime.mjs"), "utf8");
-    for (const entry of ["./signal-ack", "./watch-report"]) {
+    for (const entry of ["./cjs-resolve", "./signal-ack", "./watch-report"]) {
       expect(pkg.exports[entry]).toBeDefined();
       expect(rewrite).toContain(`"${entry}"`);
     }
