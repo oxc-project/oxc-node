@@ -58,11 +58,15 @@ export function parseWatchGlobs(msg: unknown): WatchGlob[] | null {
 
 function parseGlob(entry: unknown): WatchGlob | undefined {
   if (typeof entry !== "object" || entry === null) return undefined;
-  const { roots, include, exclude, dot, nocase, files } = entry as Record<string, unknown>;
+  const { roots, include, exclude, dot, nocase, files, filesDigest } = entry as Record<
+    string,
+    unknown
+  >;
   if (!Array.isArray(roots) || roots.length === 0) return undefined;
   if (!isStrings(include) || include.length === 0) return undefined;
   if (exclude !== undefined && !isStrings(exclude)) return undefined;
   if (files !== undefined && !isStrings(files)) return undefined;
+  if (filesDigest !== undefined && typeof filesDigest !== "string") return undefined;
   if (dot !== undefined && typeof dot !== "boolean") return undefined;
   if (nocase !== undefined && typeof nocase !== "boolean") return undefined;
   const walked: WatchGlob["roots"] = [];
@@ -72,5 +76,13 @@ function parseGlob(entry: unknown): WatchGlob | undefined {
     if (path === undefined || !isDepth(depth)) return undefined;
     walked.push({ base: path, depth });
   }
-  return { roots: walked, include, exclude, dot, nocase, files: files && toPaths(files) };
+  return {
+    roots: walked,
+    include,
+    exclude,
+    dot,
+    nocase,
+    files: files && toPaths(files),
+    filesDigest,
+  };
 }

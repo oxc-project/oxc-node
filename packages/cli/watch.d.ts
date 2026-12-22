@@ -45,11 +45,10 @@ export interface WatchGlob {
   /** Match files whose name starts with `.`, and walk such folders. */
   dot?: boolean;
   nocase?: boolean;
-  /**
-   * The files that existed when the app listed them. Absent, the watcher takes those of the run
-   * before and what its first walk finds.
-   */
+  /** The files that existed when the app listed them. Absent, what the first walk finds. */
   files?: string[];
+  /** In place of `files`, for a list too long to send: `digestOf` it, from `@oxc-node/core/watch-report`. */
+  filesDigest?: string;
 }
 
 /**

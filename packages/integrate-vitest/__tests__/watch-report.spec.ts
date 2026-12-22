@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { MessagePort } from "node:worker_threads";
 import {
   createRelay,
+  digestOf,
   flush,
   watchSink,
   withFlush,
@@ -588,9 +589,22 @@ describe("glob reports", () => {
     ]);
   });
 
+  test("a digest is the same for the same files only, however they are written", () => {
+    const [a, b, c] = ["a b.ts", "b.ts", "c.ts"].map((name) => resolve("/app/routes", name));
+    const digest = digestOf([a, b]);
+    expect(digestOf([b, a, b])).toBe(digest);
+    expect(digestOf([pathToFileURL(a).href, b.replaceAll("\\", "/")])).toBe(digest);
+    // A path the watcher drops too.
+    expect(digestOf(["file:///%2F", a, b])).toBe(digest);
+    for (const other of [[a], [a, b, c], [a, c], [a + b], []]) {
+      expect(digestOf(other)).not.toBe(digest);
+    }
+    expect(digestOf([a.toUpperCase(), b]) === digest).toBe(process.platform === "win32");
+  });
+
   // The pipe takes about 64 KB on macOS before the event loop has to turn, and a script that
   // throws at the start never lets it.
-  test("a long list is left out, so that a script that throws at the start loses no report", async () => {
+  test("a long list is sent as a digest, so that a script that throws at the start loses no report", async () => {
     const routes = Array.from({ length: 1500 }, (_, i) => `routes/${"r".repeat(110)}${i}.ts`);
     const root = project({
       "package.json": ESM,
@@ -611,7 +625,13 @@ describe("glob reports", () => {
     const base = `${root.replaceAll("\\", "/")}/routes`;
     expect(messages.filter((m) => "watch:glob" in (m as object))).toEqual([
       {
-        "watch:glob": [{ roots: [{ base, depth: 1 }], include: [`${base}/*.ts`] }],
+        "watch:glob": [
+          {
+            roots: [{ base, depth: 1 }],
+            include: [`${base}/*.ts`],
+            filesDigest: digestOf(routes.map((name) => join(root, name))),
+          },
+        ],
         "oxc-node": true,
       },
     ]);

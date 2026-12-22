@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { GlobMatcher } from "@oxc-node/core";
+import { digestOf } from "@oxc-node/core/watch-report";
 import { afterAll, describe, expect, test, vi } from "vitest";
 
 import { DirWatcher, type DirWatcherOptions, type GlobWatch } from "../../cli/src/watch/dirs.js";
@@ -120,6 +121,7 @@ describe("parseWatchGlobs", () => {
             dot: true,
             nocase: false,
             files: [pathToFileURL(file).href, "rel.ts", base],
+            filesDigest: "x",
           },
         ],
       }),
@@ -131,6 +133,7 @@ describe("parseWatchGlobs", () => {
         dot: true,
         nocase: false,
         files: [file, base],
+        filesDigest: "x",
       },
     ]);
   });
@@ -146,6 +149,7 @@ describe("parseWatchGlobs", () => {
       { ...glob, include: "/proj/*.ts" },
       { ...glob, exclude: [1] },
       { ...glob, files: "x" },
+      { ...glob, filesDigest: 1 },
       { ...glob, dot: "yes" },
       { ...glob, nocase: 1 },
     ];
@@ -1482,32 +1486,124 @@ describe("DirWatcher", () => {
       }
     });
 
-    test("without a list, a file of the run before that is gone at the first walk may come back", async () => {
+    // `oxnode watch`'s own watch of a glob whose list was too long to send.
+    const digested = (root: string, listed: string[], extra: Partial<WatchGlob> = {}) => {
+      const slashed = root.replaceAll("\\", "/");
+      const include = [`${slashed}/**/*.ts`];
+      const glob = { roots: [{ base: root }], include, filesDigest: digestOf(listed), ...extra };
+      const exclude = [join(root, "skipped/**")];
+      const matcher = makeMatcher({ cwd: root, include: [], exclude, platform: process.platform });
+      const test = new GlobMatcher(glob.include, glob.exclude, glob.dot, glob.nocase);
+      return globWatch(glob, test, matcher, process.platform);
+    };
+
+    test("a digest: a file made or removed since the app listed them is a change at once", async () => {
+      for (const act of ["made", "removed"]) {
+        const root = temp();
+        const [a, b] = [join(root, "a.ts"), join(root, "b.ts")];
+        writeFileSync(a, "1");
+        if (act === "made") writeFileSync(b, "1");
+        const { w, changes, still } = linux();
+        try {
+          w.addGlob(digested(root, act === "made" ? [a] : [a, b]));
+          await settle();
+          expect(changes, act).toEqual([root]);
+          expect(still(root), act).toBe(true);
+          // As listed again before the restart.
+          if (act === "made") rmSync(b);
+          else writeFileSync(b, "1");
+          await settle();
+          expect(still(root), act).toBe(false);
+        } finally {
+          w.close();
+        }
+      }
+    });
+
+    test("a digest: a folder emptied and written again is no change, and the list is known then", async () => {
       const root = temp();
-      const [a, b] = [join(root, "a.ts"), join(root, "b.ts")];
-      writeFileSync(a, "1");
-      writeFileSync(b, "1");
+      const [a, b, c] = ["a.ts", "b.ts", "c.ts"].map((n) => join(root, n));
       const { w, changes, still, emit, ready } = linux();
       try {
-        w.addGlob(globOf(root));
+        // The first look finds the folder empty.
+        w.addGlob(digested(root, [a, b]));
         await ready(root);
-        rmSync(b);
-        emit(root, "b.ts");
-        expect(changes).toEqual([b]);
-        // The next run lists a.ts, and empties the folder before its report arrives.
-        w.dropRun();
+        for (const file of [a, b]) {
+          writeFileSync(file, "1");
+          emit(root, basename(file));
+        }
+        expect(changes).toEqual([root, a, b]);
+        expect(changes.map(still)).toEqual([false, false, false]);
         rmSync(a);
-        w.addGlob(globOf(root));
-        await settle();
-        expect(changes).toEqual([b, a]);
+        emit(root, "a.ts");
+        writeFileSync(c, "1");
+        emit(root, "c.ts");
+        expect(changes.slice(3)).toEqual([a, c]);
+        expect([a, b, c].map(still)).toEqual([true, false, true]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a digest of the files there: a later change names its file", async () => {
+      const root = temp();
+      const [a, sub, skipped] = ["a.ts", "sub/b.ts", "skipped/x.ts"].map((n) => join(root, n));
+      for (const file of [a, sub, skipped]) {
+        mkdirSync(join(file, ".."), { recursive: true });
+        writeFileSync(file, "1");
+      }
+      // Neither the order nor the spelling counts, nor what only the watcher's --exclude leaves out.
+      const listed = [pathToFileURL(sub).href, skipped.replaceAll("\\", "/"), a];
+      if (process.platform !== "win32") {
+        const linked = temp();
+        writeFileSync(join(linked, "l.ts"), "1");
+        symlinkSync(linked, join(root, "linked"));
+        // A link back to a folder it is in is not entered.
+        symlinkSync(root, join(root, "loop"));
+        symlinkSync(a, join(root, "link.ts"));
+        symlinkSync(join(root, "none"), join(root, "broken.ts"));
+        listed.push(join(root, "linked", "l.ts"), join(root, "link.ts"));
+      }
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(digested(root, listed));
+        await ready(root);
+        expect(changes).toEqual([]);
+        rmSync(sub);
+        await ready(join(root, "sub"));
+        emit(join(root, "sub"), "b.ts");
+        expect(changes).toEqual([sub]);
+        expect(still(sub)).toBe(true);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a digest that never matches restarts once, and then the first walk is the list", async () => {
+      const root = temp();
+      const [a, never] = [join(root, "a.ts"), join(root, "never.ts")];
+      writeFileSync(a, "1");
+      const { w, changes, debug, still, emit, ready } = linux();
+      try {
+        for (let run = 1; run <= 4; run++) {
+          if (run > 1) w.dropRun();
+          w.addGlob(digested(root, [a, never]));
+          await settle();
+          expect(changes, `run ${run}`).toEqual([root]);
+        }
+        expect(debug).toContain(`skip ${root} (found for the run before)`);
+        await ready(root);
+        rmSync(a);
+        emit(root, "a.ts");
+        expect(changes).toEqual([root, a]);
         expect(still(a)).toBe(true);
         writeFileSync(a, "2");
-        emit(root, "a.ts");
         expect(still(a)).toBe(false);
-        // b.ts was gone before that run started: it is new.
-        writeFileSync(b, "2");
-        emit(root, "b.ts");
-        expect(still(b)).toBe(true);
+        // Another glob with the same list was not found before.
+        w.dropRun();
+        w.addGlob(digested(root, [a, never], { exclude: [`${root}/none/**`] }));
+        await settle();
+        expect(changes).toEqual([root, a, root]);
       } finally {
         w.close();
       }
@@ -1525,6 +1621,35 @@ describe("DirWatcher", () => {
         w.addGlob(globOf(root, { files: [b] }));
         expect(changes).toEqual([b]);
         expect(still(b)).toBe(true);
+        // Gone again, it is as the first list says, but the second module still names it.
+        rmSync(b);
+        emit(root, "b.ts");
+        expect(still(b)).toBe(true);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a file two lists disagree about is a change, also when no event showed it between them", async () => {
+      const root = temp();
+      const [a, b] = [join(root, "a.ts"), join(root, "b.ts")];
+      writeFileSync(a, "1");
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [a] }));
+        await ready(root);
+        // Made, and listed by the next module before its event arrives.
+        writeFileSync(b, "1");
+        w.addGlob(globOf(root, { files: [a, b] }));
+        await settle();
+        emit(root, "b.ts");
+        expect(changes).toEqual([b]);
+        expect(still(b)).toBe(true);
+        // Gone and back before an event, with a module that looked in between.
+        w.addGlob(globOf(root, { files: [b] }));
+        await settle();
+        expect(changes).toContain(a);
+        expect(still(a)).toBe(true);
       } finally {
         w.close();
       }

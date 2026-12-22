@@ -203,11 +203,13 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       } catch {}
     };
     const globMatcher = options.globMatcher ?? defaultGlobMatcher;
-    // The globs the current run reported, by everything but their files.
+    // The globs the current run reported. The files count: a module that listed the same glob
+    // later may have found others.
     const runGlobs = new Set<string>();
     const wantGlob = (glob: WatchGlob) => {
       const { roots, include, exclude = [], dot = false, nocase = false } = glob;
-      const key = JSON.stringify([roots, include, exclude, dot, nocase]);
+      const { files, filesDigest } = glob;
+      const key = JSON.stringify([roots, include, exclude, dot, nocase, files, filesDigest]);
       if (runGlobs.has(key)) return;
       runGlobs.add(key);
       let test: GlobTest;

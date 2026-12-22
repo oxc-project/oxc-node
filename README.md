@@ -314,9 +314,10 @@ What the two sides agree on, for a loader that does not use these entries:
   walk, `depth` 1 for the files in `base` only, absent for no limit),
   `include` and `exclude` (absolute patterns with `/`; an `exclude` that
   matches a folder covers everything in it), `dot` and `nocase`,
-  and `files` (what the app found; without it, the files of the run before and
-  what the first walk finds). `watchSink()` leaves `files` out above 32 KB, as a
-  script that throws at once cannot send it. Paths are `file:` URLs or absolute
+  and `files` (what the app found; without it, what the first walk finds). Above
+  32 KB `watchSink()` sends `filesDigest`, the `digestOf` those files, in place of
+  `files`, as a script that throws at once cannot send them; when the watcher
+  finds other files, that is a change. Paths are `file:` URLs or absolute
   paths. The watcher walks the roots, and enters a linked folder unless the
   link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
@@ -327,6 +328,8 @@ What the two sides agree on, for a loader that does not use these entries:
   the app loaded the file. A file that is as listed again when the watcher's
   wait for more changes (100 ms) ends is no change either: a script may empty a
   folder and write it again. A link to a file appears and goes with its target.
+  When two modules list a file differently, as one looked before it was made,
+  that is a change whether it is there in the end or not.
   A listed file is watched only where the walk would find it: below a root,
   within its depth, in folders the walk enters, and accepted by `matches`. A
   listed file already gone, or a matching file the first walk finds that is not

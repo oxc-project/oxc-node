@@ -749,6 +749,68 @@ ${KEEP}`,
     expect(o.runs()).toHaveLength(4);
   });
 
+  // Above 32 KB the report leaves the list out: 350 names of 100 characters.
+  const LONG = Object.fromEntries(
+    Array.from({ length: 350 }, (_, i) => [`routes/${"r".repeat(100)}${i}.ts`, ""]),
+  );
+  for (const [what, act, after] of [
+    ["adds", 'writeFileSync("routes/extra.ts", "");', 351],
+    ["removes", 'rmSync("routes/extra.ts");', 350],
+  ] as const) {
+    test(`a script that ${what} a file right after a long list was reported runs again`, async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { existsSync, rmSync, writeFileSync } from "node:fs";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+if (!existsSync("done")) {
+  writeFileSync("done", "");
+  ${act}
+}
+console.log("RUN", routes, process.pid);
+${KEEP}`,
+        ...LONG,
+        ...(what === "removes" ? { "routes/extra.ts": "" } : {}),
+      });
+      const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+      await o.waitFor(runLine(String(after)));
+      expect(o.runs()).toHaveLength(2);
+    });
+  }
+
+  test("two modules that report the same glob with other files restart, whatever is there in the end", async () => {
+    const root = project({
+      "package.json": ESM,
+      // Sends its own reports, for the time between them.
+      "main.ts": `import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const base = join(import.meta.dirname, "routes");
+const file = join(base, "b.ts");
+const report = (files: string[]) =>
+  process.send!({
+    "watch:glob": [
+      { roots: [{ base, depth: 1 }], include: [base.replaceAll("\\\\", "/") + "/*.ts"], files },
+    ],
+  });
+console.log("RUN", "up", process.pid);
+report([]);
+if (!existsSync("done")) {
+  writeFileSync("done", "");
+  setTimeout(() => {
+    writeFileSync(file, "");
+    setTimeout(() => {
+      report([file]);
+      rmSync(file);
+    }, 60);
+  }, 1000);
+}
+${KEEP}`,
+      "routes/notes.md": "",
+    });
+    const o = startOxnode(["watch", "main.ts"], root);
+    await o.waitFor(/^RUN up \d+\n[\s\S]*^RUN up \d+\n/m);
+    expect(o.stdout()).toMatch(reason("routes/b.ts"));
+  });
+
   for (const args of [[], ["--poll=20"]]) {
     test(`a file added to a linked folder restarts${args.length ? ", with --poll" : ""}`, async () => {
       const root = project({

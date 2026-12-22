@@ -9,6 +9,9 @@
 // binding (issue #871). It loads no binding: `take` is the caller's
 // `takeWatchDependencies`, and `takeGlobs` its `takeWatchGlobs`. The protocol is
 // in the README, "Embedding the watcher".
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
@@ -33,12 +36,35 @@ export function watchSink() {
 }
 
 /**
- * `globs`, without the files they list when those make the message too long: the
- * watcher then finds them itself.
+ * What a list of files comes down to, for `filesDigest`: the same for the same files, whatever
+ * their order, as paths or `file:` URLs, and on Windows with either slash and in any case.
+ *
+ * @param {Iterable<string>} files
+ */
+export function digestOf(files) {
+  const names = new Set();
+  for (const file of files) {
+    let name = file;
+    try {
+      if (file.startsWith("file:")) name = fileURLToPath(file);
+    } catch {
+      // The watcher drops a bad URL alone too.
+      continue;
+    }
+    name = resolve(name);
+    names.add(process.platform === "win32" ? name.toLowerCase() : name);
+  }
+  const sorted = [...names].sort((a, b) => (a < b ? -1 : 1));
+  return createHash("sha256").update(JSON.stringify(sorted)).digest("base64url");
+}
+
+/**
+ * `globs`, with a digest in place of the files they list when those make the message too long:
+ * the watcher then finds the files itself, and knows whether they are the ones listed.
  */
 function withinPipe(globs) {
   return Buffer.byteLength(JSON.stringify(globs)) > MAX_GLOB_BYTES
-    ? globs.map((glob) => ({ ...glob, files: undefined }))
+    ? globs.map(({ files, ...glob }) => (files ? { ...glob, filesDigest: digestOf(files) } : glob))
     : globs;
 }
 

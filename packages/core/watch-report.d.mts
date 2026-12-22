@@ -23,10 +23,14 @@ export interface WatchGlob {
   nocase?: boolean;
   /**
    * The files that existed when the app listed them, as absolute paths or `file:` URLs. Absent,
-   * the watcher takes those of the run before and what its first walk finds. `watchSink` leaves
-   * them out of a message above 32 KB: a script that throws at the start could not send it all.
+   * the watcher takes what its first walk finds.
    */
   files?: string[];
+  /**
+   * In place of `files`, their `digestOf`: the watcher restarts when it finds other files. `watchSink`
+   * sends it in a message above 32 KB: a script that throws at the start could not send it all.
+   */
+  filesDigest?: string;
 }
 
 /** A report of the globs the app expanded. */
@@ -46,6 +50,12 @@ export type TakeWatchDependencies = () => string[];
 
 /** The binding's `takeWatchGlobs`: the `import.meta.glob` calls expanded since the last call. */
 export type TakeWatchGlobs = () => WatchGlob[];
+
+/**
+ * What a list of files comes down to, for `filesDigest`: the same for the same files, whatever
+ * their order, as absolute paths or `file:` URLs, and on Windows with either slash and in any case.
+ */
+export declare function digestOf(files: Iterable<string>): string;
 
 /**
  * Where this thread sends its reports, or `null` when nobody is watching
