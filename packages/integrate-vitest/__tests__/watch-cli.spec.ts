@@ -876,39 +876,54 @@ ${KEEP}`,
     expect(o.stdout()).toMatch(reason("routes/b.ts"));
   });
 
-  test("a script that takes a while to write the folder it globs again is not stopped on the way", async () => {
-    // Few, as each takes its time on a slow disk, and the wait has an end.
-    const files = Array.from({ length: 20 }, (_, i) => `r${i}.ts`);
-    const root = project({
-      "package.json": ESM,
-      // Longer than the wait for more changes. A slow --poll stands in for events that come late,
-      // as they do for thousands of files on macOS.
-      "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
+  // The watcher waits while files come and go, with no pause of 100 ms, for 500 ms at most. A slow
+  // --poll stands in for events that come late, as they do for thousands of files on macOS.
+  test("a globbed folder that takes a while to be written again restarts nothing on the way", async ({
+    skip,
+  }) => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { s } from "./sentinel.js";
 const base = join(import.meta.dirname, "routes");
 const files = readdirSync(base).map((name) => join(base, name));
-console.log("RUN", files.length, process.pid);
-const start = Date.now();
-const pace = (i: number, from: number) => {
-  while (Date.now() - start < from + (90 * i) / files.length);
-};
-rmSync(files[0]);
+console.log("RUN", files.length, s, process.pid);
+const again = existsSync("again");
+writeFileSync("again", "");
+const at = Date.now();
+if (!again) rmSync(join(base, "a.ts"));
 process.send!({
   "watch:glob": [
     { roots: [{ base, depth: 1 }], include: [base.replaceAll("\\\\", "/") + "/*.ts"], files },
   ],
 });
-files.forEach((file, i) => (rmSync(file, { force: true }), pace(i, 0)));
-// The first one, which the watcher knows is gone, comes back last.
-files.reverse().forEach((file, i) => (writeFileSync(file, ""), pace(i, 90)));
-setTimeout(() => console.log("STILL HERE"), 1000);
+console.log("GONE", at);
 ${KEEP}`,
-      ...Object.fromEntries(files.map((name) => [`routes/${name}`, ""])),
-    });
-    const o = startOxnode(["watch", "--poll=1000", "main.ts"], root);
-    await o.waitFor(/^STILL HERE$/m);
-    expect(o.stdout()).not.toMatch(/change in/);
-    expect(o.runs()).toHaveLength(1);
+        ...Object.fromEntries(["a", "b", "c", "d"].map((name) => [`routes/${name}.ts`, ""])),
+        "sentinel.ts": sentinel("s1"),
+      });
+      const o = startOxnode(["watch", "--poll=500", "main.ts"], root);
+      const times = [Number((await o.waitFor(/^GONE (\d+)$/m))[1])];
+      const next = (act: (file: string) => void, name: string) => {
+        while (Date.now() < times[0] + 25 * times.length);
+        act(join(root, "routes", `${name}.ts`));
+        times.push(Date.now());
+      };
+      // Back in the order they went: no two looks at the folder find the same files gone.
+      for (const name of ["b", "c", "d"]) next((file) => rmSync(file), name);
+      for (const name of ["b", "c", "d", "a"]) next((file) => writeFileSync(file, ""), name);
+      const pause = Math.max(...times.slice(1).map((time, i) => time - times[i]));
+      // This machine was too slow just now for what the watcher promises.
+      if (pause > 80 || times[times.length - 1] - times[0] > 400) continue;
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("4 s2"));
+      const line = times.map((time) => time - times[0]).join(", ");
+      expect(firstReason(o.stdout()), `at ${line} ms`).toMatch(reason("sentinel.ts"));
+      expect(o.runs()).toHaveLength(2);
+      return;
+    }
+    skip("too slow a machine");
   });
 
   for (const args of [[], ["--poll=20"]]) {
