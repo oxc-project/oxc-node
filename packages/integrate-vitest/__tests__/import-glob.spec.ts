@@ -49,7 +49,8 @@ function run(root: string, entry: string, env: Record<string, string | undefined
     timeout: 30_000,
   });
   expect(result.error, result.error?.message).toBeFalsy();
-  return result;
+  // Node.js ends the lines of an uncaught error with CRLF on Windows.
+  return { ...result, stderr: result.stderr.replaceAll("\r\n", "\n") };
 }
 
 const ESM = JSON.stringify({ private: true, type: "module" });
