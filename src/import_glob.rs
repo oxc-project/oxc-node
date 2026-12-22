@@ -17,9 +17,12 @@ use std::{
 
 use oxc::{
     allocator::{Allocator, TakeIn},
-    ast::ast::{
-        Argument, ArrayExpressionElement, CallExpression, Expression, ImportMeta,
-        ObjectPropertyKind, Program,
+    ast::{
+        ast::{
+            Argument, ArrayExpressionElement, CallExpression, Expression, ImportMeta,
+            ObjectPropertyKind, Program,
+        },
+        builder::AstBuilder,
     },
     ast_visit::{VisitMut, walk_mut},
     diagnostics::OxcDiagnostic,
@@ -65,7 +68,7 @@ fn expand_calls<'a>(
         return Ok(Vec::new());
     }
     let mut expander = Expander {
-        allocator,
+        ast: AstBuilder::from_program(allocator, program),
         source,
         importer_dir: parent(importer),
         importer,
@@ -77,14 +80,14 @@ fn expand_calls<'a>(
         globs: Vec::new(),
     };
     expander.visit_program(program);
-    let Expander { calls, other_import_metas, imports, errors, globs, .. } = expander;
+    let Expander { ast, calls, other_import_metas, imports, errors, globs, .. } = expander;
     if !errors.is_empty() {
         return Err(errors);
     }
     // As in Vite, the eager imports come first, so the matched modules run before the
     // importer's own imports. A `#!` line and the directives stay ahead of them.
     if !imports.is_empty() {
-        let imports = parse_generated_module(allocator, &imports);
+        let imports = parse_generated_module(&ast, &imports);
         let mut body =
             oxc::allocator::Vec::with_capacity_in(imports.len() + program.body.len(), &allocator);
         body.extend(imports);
@@ -96,7 +99,7 @@ fn expand_calls<'a>(
     // CommonJS there, and as an ES module through `import`. A call that failed returned
     // the errors above, so here every call expanded.
     if calls > 0 && other_import_metas == 0 && !has_module_declaration(program) {
-        program.body.extend(parse_generated_module(allocator, "export {};"));
+        program.body.extend(parse_generated_module(&ast, "export {};"));
     }
     Ok(globs)
 }
@@ -127,7 +130,7 @@ enum Form {
 }
 
 struct Expander<'a, 'i> {
-    allocator: &'a Allocator,
+    ast: AstBuilder<'a>,
     /// The importer's source, which the spans point into.
     source: &'i str,
     /// The importer, absolute and with `/`.
@@ -267,7 +270,7 @@ impl<'a> Expander<'a, '_> {
                 files: Some(files),
             });
         }
-        let expression = generated_expression(self.allocator, &text);
+        let expression = generated_expression(&self.ast, &text);
         Some(match expression {
             // `({ ... })`: an object at the start of a statement needs them.
             Expression::ParenthesizedExpression(parenthesized) => parenthesized.unbox().expression,
@@ -2230,7 +2233,7 @@ mod tests {
             code(&main, "import.meta.glob('./a.ts');\nexport const x = 1;"),
             format!("{glob};\nexport const x = 1;\n")
         );
-        assert_eq!(code(&main, "import.meta.url; // glob\n"), "import.meta.url;\n");
+        assert_eq!(code(&main, "import.meta.url; // glob\n"), "import.meta.url;\n// glob\n");
     }
 
     // The whole transform: TypeScript first, then the pass; tokens after a glob call keep
