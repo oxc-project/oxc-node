@@ -597,6 +597,17 @@ export class DirWatcher {
     return run.list;
   }
 
+  /**
+   * Look at every file again, and for new ones in the walked folders: a change that no event has
+   * reported yet is reported now.
+   */
+  look(): void {
+    if (this.#closed) return;
+    for (const k of this.#files.keys()) this.#check(k, false);
+    // A copy, as a new folder is walked at once.
+    for (const { dir } of Array.from(this.#walked.values())) this.#rescan(dir);
+  }
+
   close(): void {
     this.#closed = true;
     clearTimeout(this.#syncTimer);
@@ -920,9 +931,7 @@ export class DirWatcher {
     clearTimeout(this.#settleTimer);
     this.#settleTimer = setTimeout(() => {
       this.#settleTimer = undefined;
-      for (const k of this.#files.keys()) this.#check(k, false);
-      // A copy, as a new folder is walked at once.
-      for (const { dir } of Array.from(this.#walked.values())) this.#rescan(dir);
+      this.look();
       this.#scheduleSync();
     }, 250);
   }

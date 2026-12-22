@@ -1655,6 +1655,29 @@ describe("DirWatcher", () => {
       }
     });
 
+    test("a look reports what came or went with no event yet, once", async () => {
+      const root = temp();
+      const [a, b, c] = ["a.ts", "b.ts", "c.ts"].map((n) => join(root, n));
+      for (const file of [a, b]) writeFileSync(file, "1");
+      const { w, changes, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [a, b] }));
+        await ready(root);
+        w.look();
+        expect(changes).toEqual([]);
+        rmSync(a);
+        writeFileSync(b, "22");
+        writeFileSync(c, "1");
+        w.look();
+        expect(changes.sort()).toEqual([a, c]);
+        for (const name of ["a.ts", "b.ts", "c.ts"]) emit(root, name);
+        w.look();
+        expect(changes).toHaveLength(2);
+      } finally {
+        w.close();
+      }
+    });
+
     test("a change to a file the app loaded holds for good, with a glob for it too", async () => {
       const root = temp();
       const a = join(root, "a.ts");

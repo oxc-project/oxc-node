@@ -326,8 +326,9 @@ What the two sides agree on, for a loader that does not use these entries:
   glob character. A file that `matches` accepts is a change when it appears,
   and a listed or found one is a change when it goes; an edit is not, unless
   the app loaded the file. A file that is as listed again when the watcher's
-  wait for more changes (100 ms) ends is no change either: a script may empty a
-  folder and write it again. A link to a file appears and goes with its target.
+  wait for more changes ends is no change either: a script may empty a folder and
+  write it again. That wait ends 100 ms after the last file came or went, and
+  after 500 ms at most. A link to a file appears and goes with its target.
   When two modules list a file differently, as one looked before it was made,
   that is a change whether it is there in the end or not.
   A listed file is watched only where the walk would find it: below a root,

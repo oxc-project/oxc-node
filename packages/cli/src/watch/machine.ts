@@ -28,7 +28,8 @@ export type State =
 export type Event =
   | { t: "start" }
   | ({ t: "change"; now: number } & Change)
-  | { t: "debounceFired" }
+  /** `movedAt`: when, if a look just now reported changes that no event had yet. */
+  | { t: "debounceFired"; movedAt?: number }
   | { t: "enter" }
   /** The app exited. After a rerun stopped it, what it had started is gone too: command.ts waits for that. */
   | { t: "childExit"; code: number | null; signal: string | null }
@@ -92,6 +93,11 @@ function trigger(
   return { state: { k: "stopping", after: "restart" }, effects };
 }
 
+/** Whether the debounce waits only for changes that can be undone, so that a look before it ends helps. */
+export function mayBeUndone(s: State): boolean {
+  return "debounce" in s && s.debounce !== undefined && s.debounce.changes.every((c) => c.still);
+}
+
 export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; effects: Effect[] } {
   const same = { state: s, effects: [] as Effect[] };
   const hint = cfg.enter ? " (Enter to rerun)" : "";
@@ -143,9 +149,16 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           if (!db) return same;
           // A script that empties a folder it lists and fills it again changes nothing.
           const left = db.changes.filter((c) => c.still?.() ?? true);
-          if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: [] };
+          const { movedAt } = ev;
+          // It may be at it still: wait on, or it would be stopped with the folder half empty. The
+          // changes just reported started the timer again.
+          const waits = movedAt !== undefined && movedAt - db.firstAt < DEBOUNCE_CAP_MS;
+          if (waits && left.length > 0 && left.every((c) => c.still)) return same;
+          const stop: Effect[] = movedAt === undefined ? [] : [{ e: "clearTimer", id: "debounce" }];
+          if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: stop };
           const more = left.length > 1 ? ` (+${left.length - 1} more)` : "";
-          return trigger(s, `change in ${left[0].path}${more}`, cfg);
+          const r = trigger(s, `change in ${left[0].path}${more}`, cfg);
+          return { ...r, effects: [...stop, ...r.effects] };
         }
         case "enter": {
           const r = trigger(s, "Enter", cfg);

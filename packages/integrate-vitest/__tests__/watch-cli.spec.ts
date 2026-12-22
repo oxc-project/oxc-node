@@ -811,6 +811,40 @@ ${KEEP}`,
     expect(o.stdout()).toMatch(reason("routes/b.ts"));
   });
 
+  test("a script that takes a while to write the folder it globs again is not stopped on the way", async () => {
+    const files = Array.from({ length: 200 }, (_, i) => `r${i}.ts`);
+    const root = project({
+      "package.json": ESM,
+      // Longer than the wait for more changes. A slow --poll stands in for events that come late,
+      // as they do for thousands of files on macOS.
+      "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const base = join(import.meta.dirname, "routes");
+const files = readdirSync(base).map((name) => join(base, name));
+console.log("RUN", files.length, process.pid);
+const start = Date.now();
+const pace = (i: number, from: number) => {
+  while (Date.now() - start < from + (90 * i) / files.length);
+};
+rmSync(files[0]);
+process.send!({
+  "watch:glob": [
+    { roots: [{ base, depth: 1 }], include: [base.replaceAll("\\\\", "/") + "/*.ts"], files },
+  ],
+});
+files.forEach((file, i) => (rmSync(file, { force: true }), pace(i, 0)));
+// The first one, which the watcher knows is gone, comes back last.
+files.reverse().forEach((file, i) => (writeFileSync(file, ""), pace(i, 90)));
+setTimeout(() => console.log("STILL HERE"), 1000);
+${KEEP}`,
+      ...Object.fromEntries(files.map((name) => [`routes/${name}`, ""])),
+    });
+    const o = startOxnode(["watch", "--poll=1000", "main.ts"], root);
+    await o.waitFor(/^STILL HERE$/m);
+    expect(o.stdout()).not.toMatch(/change in/);
+    expect(o.runs()).toHaveLength(1);
+  });
+
   for (const args of [[], ["--poll=20"]]) {
     test(`a file added to a linked folder restarts${args.length ? ", with --poll" : ""}`, async () => {
       const root = project({

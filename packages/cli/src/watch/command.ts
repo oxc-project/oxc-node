@@ -26,7 +26,7 @@ import {
   type ProcRow,
 } from "./kill-tree.js";
 import { createLog, debug } from "./log.js";
-import { step, type Effect, type Event, type State } from "./machine.js";
+import { mayBeUndone, step, type Effect, type Event, type State } from "./machine.js";
 import { fromOxcNode, parseWatchGlobs, parseWatchMessage } from "./messages.js";
 
 const isBareReturn = (chunk: string) => /[\r\n]/.test(chunk) && chunk.replace(/[\r\n]/g, "") === "";
@@ -305,12 +305,12 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
           break;
         case "startTimer": {
           clearTimeout(timers.get(e.id));
-          const ev: Event = e.id === "debounce" ? { t: "debounceFired" } : { t: "killTimeout" };
+          const fired = e.id === "debounce" ? endDebounce : () => dispatch({ t: "killTimeout" });
           timers.set(
             e.id,
             setTimeout(() => {
               timers.delete(e.id);
-              dispatch(ev);
+              fired();
             }, e.ms),
           );
           break;
@@ -332,6 +332,14 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       const r = step(state, ev, cfg);
       state = r.state;
       for (const e of r.effects) run(e);
+    }
+
+    // The events may lag behind: with thousands of files they come after the timer.
+    function endDebounce() {
+      const before = state;
+      if (mayBeUndone(state)) watcher.look();
+      const movedAt = state === before ? undefined : Date.now();
+      dispatch({ t: "debounceFired", movedAt });
     }
 
     const onSignal = (sig: NodeJS.Signals) => dispatch({ t: "signal", sig, now: Date.now() });
