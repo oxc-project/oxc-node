@@ -13,6 +13,11 @@ import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
 
+// The pipe to the watch parent takes about 64 KB on macOS before the event loop
+// has to turn. A script that throws or exits before that loses the rest of a
+// longer message, and every report behind it.
+const MAX_GLOB_BYTES = 32 * 1024;
+
 let threadSink = null;
 
 /**
@@ -25,6 +30,16 @@ let threadSink = null;
  */
 export function watchSink() {
   return (threadSink ??= openSink());
+}
+
+/**
+ * `globs`, without the files they list when those make the message too long: the
+ * watcher then finds them itself.
+ */
+function withinPipe(globs) {
+  return Buffer.byteLength(JSON.stringify(globs)) > MAX_GLOB_BYTES
+    ? globs.map((glob) => ({ ...glob, files: undefined }))
+    : globs;
 }
 
 function openSink() {
@@ -41,8 +56,9 @@ function openSink() {
       if (!process.connected) {
         return;
       }
-      // A glob report goes as it is: the files it lists are those of this run.
-      if (!Array.isArray(message?.["watch:glob"])) {
+      const globs = message?.["watch:glob"];
+      // A glob report is never a repeat: the files it lists are those of this run.
+      if (!Array.isArray(globs)) {
         const url = message?.["watch:import"]?.[0];
         if (typeof url !== "string" || seen.has(url)) {
           return;
@@ -50,8 +66,11 @@ function openSink() {
         seen.add(url);
       }
       try {
+        const sent = Array.isArray(globs)
+          ? { ...message, "watch:glob": withinPipe(globs) }
+          : message;
         // The callback keeps a failed send from becoming an 'error' event.
-        process.send(message, () => {});
+        process.send(sent, () => {});
       } catch {
         // The parent went away; there is nobody left to tell.
       }

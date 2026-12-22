@@ -266,16 +266,22 @@ describe("DirWatcher", () => {
   const start = (extra: Partial<DirWatcherOptions> = {}) => {
     const changes: string[] = [];
     const debug: string[] = [];
+    const stills = new Map<string, (() => boolean) | undefined>();
+    // Whether the last change to a file still holds; `undefined` for one that holds for good.
+    const still = (p: string) => stills.get(p)?.();
     const w = new DirWatcher({
       poll: false,
       platform: process.platform,
       matcher: { classify: () => "watch", pruneDir: () => false },
-      onChange: (p) => changes.push(p),
+      onChange: (p, holds) => {
+        changes.push(p);
+        stills.set(p, holds);
+      },
       debug: (l) => debug.push(l),
       warn: () => {},
       ...extra,
     });
-    return { w, changes, debug };
+    return { w, changes, debug, still };
   };
 
   /** Stands in for `fs.watch`: events come only from the test, as from inotify. */
@@ -1377,6 +1383,25 @@ describe("DirWatcher", () => {
       }
     });
 
+    test("two files that never agree with the list restart once each, not in turn", async () => {
+      const root = temp();
+      const [x, y] = [join(root, "x.ts"), join(root, "y.ts")];
+      writeFileSync(x, "1");
+      const { w, changes } = linux();
+      try {
+        for (let run = 1; run <= 6; run++) {
+          // y.ts is found one run later than x.ts, and the app never lists either.
+          if (run === 2) writeFileSync(y, "1");
+          w.addGlob(globOf(root, { files: [] }));
+          await settle();
+          w.dropRun();
+        }
+        expect(changes).toEqual([x, y]);
+      } finally {
+        w.close();
+      }
+    });
+
     test("a file found new at once, then gone at the next report, is a change both times", async () => {
       const root = temp();
       const fresh = join(root, "fresh.ts");
@@ -1392,6 +1417,173 @@ describe("DirWatcher", () => {
         w.addGlob(globOf(root, { files: [fresh] }));
         await settle();
         expect(changes).toEqual([fresh, fresh]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a change holds while the file's presence differs from the app's list", async () => {
+      const root = temp();
+      const [a, b, gone] = ["a.ts", "b.ts", "gone.ts"].map((n) => join(root, n));
+      writeFileSync(a, "1");
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [a, gone] }));
+        await ready(root);
+        // Found gone at the report.
+        expect(changes).toEqual([gone]);
+        expect(still(gone)).toBe(true);
+        writeFileSync(gone, "1");
+        expect(still(gone)).toBe(false);
+
+        // Listed: removed, then written again. The disk counts, not the last event.
+        rmSync(a);
+        emit(root, "a.ts");
+        expect(changes).toEqual([gone, a]);
+        expect(still(a)).toBe(true);
+        writeFileSync(a, "2");
+        expect(still(a)).toBe(false);
+        emit(root, "a.ts");
+        expect(still(a)).toBe(false);
+
+        // Not listed: made, then removed.
+        writeFileSync(b, "1");
+        emit(root, "b.ts");
+        expect(changes).toEqual([gone, a, a, b]);
+        expect(still(b)).toBe(true);
+        rmSync(b);
+        expect(still(b)).toBe(false);
+        emit(root, "b.ts");
+        expect(still(b)).toBe(false);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("without a list, the first walk is the list", async () => {
+      const root = temp();
+      const [a, b] = [join(root, "a.ts"), join(root, "b.ts")];
+      writeFileSync(a, "1");
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root));
+        await ready(root);
+        rmSync(a);
+        emit(root, "a.ts");
+        expect(still(a)).toBe(true);
+        writeFileSync(a, "2");
+        expect(still(a)).toBe(false);
+        writeFileSync(b, "1");
+        emit(root, "b.ts");
+        expect(still(b)).toBe(true);
+        expect(changes).toEqual([a, b]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("without a list, a file of the run before that is gone at the first walk may come back", async () => {
+      const root = temp();
+      const [a, b] = [join(root, "a.ts"), join(root, "b.ts")];
+      writeFileSync(a, "1");
+      writeFileSync(b, "1");
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root));
+        await ready(root);
+        rmSync(b);
+        emit(root, "b.ts");
+        expect(changes).toEqual([b]);
+        // The next run lists a.ts, and empties the folder before its report arrives.
+        w.dropRun();
+        rmSync(a);
+        w.addGlob(globOf(root));
+        await settle();
+        expect(changes).toEqual([b, a]);
+        expect(still(a)).toBe(true);
+        writeFileSync(a, "2");
+        emit(root, "a.ts");
+        expect(still(a)).toBe(false);
+        // b.ts was gone before that run started: it is new.
+        writeFileSync(b, "2");
+        emit(root, "b.ts");
+        expect(still(b)).toBe(true);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a file made after one glob's list and before the next one's still counts for the first", async () => {
+      const root = temp();
+      const b = join(root, "b.ts");
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [] }));
+        await ready(root);
+        writeFileSync(b, "1");
+        emit(root, "b.ts");
+        w.addGlob(globOf(root, { files: [b] }));
+        expect(changes).toEqual([b]);
+        expect(still(b)).toBe(true);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a change to a file the app loaded holds for good, with a glob for it too", async () => {
+      const root = temp();
+      const a = join(root, "a.ts");
+      writeFileSync(a, "1");
+      const { w, changes, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [a] }));
+        w.add(a, true);
+        await ready(root);
+        rmSync(a);
+        emit(root, "a.ts");
+        writeFileSync(a, "22");
+        expect(changes).toEqual([a]);
+        expect(still(a)).toBe(undefined);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a file written again and only then loaded is no change", async () => {
+      const root = temp();
+      const a = join(root, "a.ts");
+      writeFileSync(a, "1");
+      const { w, still, emit, ready } = linux();
+      try {
+        w.addGlob(globOf(root, { files: [a] }));
+        await ready(root);
+        rmSync(a);
+        emit(root, "a.ts");
+        writeFileSync(a, "1");
+        w.add(a, true);
+        expect(still(a)).toBe(false);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("macOS: a file that appears while FSEvents restarts is found by a later look", async () => {
+      const root = temp();
+      const { w, changes, fake, emit, ready } = linux({ platform: "darwin" });
+      try {
+        w.addGlob(globOf(root, { files: [] }));
+        await ready(root);
+        // Let the look after the first watch pass.
+        await new Promise((r) => setTimeout(r, 400));
+        const sub = join(root, "sub");
+        mkdirSync(sub);
+        emit(root, "sub");
+        // The new folder's watch restarts libuv's one FSEvents stream: no event for this file.
+        await until(() => fake.open(sub).length === 1, "the new folder's watch");
+        const b = join(root, "b.ts");
+        writeFileSync(b, "1");
+        await until(() => changes.length > 0, "the new file", 3000);
+        expect(changes).toEqual([b]);
       } finally {
         w.close();
       }
@@ -1544,6 +1736,32 @@ describe("DirWatcher", () => {
         w.close();
       }
     });
+
+    test.skipIf(process.platform === "win32")(
+      "a linked file's change holds while its target is not as the app listed it",
+      async () => {
+        const root = temp();
+        const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+        mkdirSync(routes);
+        mkdirSync(shared);
+        const [target, alias] = [join(shared, "start.ts"), join(routes, "alias.ts")];
+        writeFileSync(target, "1");
+        symlinkSync("../shared/start.ts", alias);
+        const { w, changes, still, emit, ready } = linux();
+        try {
+          w.addGlob(globOf(routes, { files: [alias] }));
+          await ready(shared);
+          rmSync(target);
+          emit(shared, "start.ts");
+          expect(changes).toEqual([alias]);
+          expect(still(alias)).toBe(true);
+          writeFileSync(target, "2");
+          expect(still(alias)).toBe(false);
+        } finally {
+          w.close();
+        }
+      },
+    );
 
     test("--poll: a file in a linked folder is found by the next walk", async () => {
       const root = temp();
@@ -2274,6 +2492,12 @@ describe("names for a tool that embeds the watcher (issue #871)", () => {
     expect(
       help().endsWith("\n\n`oxnode --watch <entry>` still runs Node.js' own watch mode.\n"),
     ).toBe(true);
+  });
+
+  test("the help says what a glob call watches", () => {
+    const text = help().replace(/\s+/g, " ");
+    expect(text).toContain("node_modules is not watched unless --include or a glob call names it.");
+    expect(text).toMatch(/Watched: [^.]*files an import\.meta\.glob call matches/);
   });
 
   test("another tool's", () => {

@@ -163,8 +163,13 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       poll: args.poll,
       platform: process.platform,
       matcher,
-      onChange: (p) =>
-        dispatch({ t: "change", path: display(reported.get(fold(p)) ?? p), now: Date.now() }),
+      onChange: (p, still) =>
+        dispatch({
+          t: "change",
+          path: display(reported.get(fold(p)) ?? p),
+          now: Date.now(),
+          still,
+        }),
       debug,
       warn: log,
     });

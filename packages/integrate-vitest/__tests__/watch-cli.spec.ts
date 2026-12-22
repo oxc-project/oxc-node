@@ -722,6 +722,33 @@ ${KEEP}`,
     expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/c.ts"));
   });
 
+  test("a script that empties the folder it globs and writes the same files again runs once", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { s } from "./sentinel.js";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+const files = readdirSync("routes").map((name) => "routes/" + name);
+for (const file of files) rmSync(file);
+for (const file of files) writeFileSync(file, "export {};\\n");
+console.log("RUN", routes, s, process.pid);
+${KEEP}`,
+      // Enough for macOS to show some of them gone, in a list short enough to be sent.
+      ...Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`routes/r${i}.ts`, ""])),
+      "sentinel.ts": sentinel("s1"),
+    });
+    const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+    await o.waitFor(runLine("200 s1"));
+    for (const next of ["s2", "s3", "s4"]) {
+      await reported(o, join(root, "routes"), "glob");
+      await reported(o, join(root, "sentinel.ts"));
+      const from = o.mark();
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel(next), runLine(`200 ${next}`));
+      expect(firstReason(o.stdout().slice(from))).toMatch(reason("sentinel.ts"));
+    }
+    expect(o.runs()).toHaveLength(4);
+  });
+
   for (const args of [[], ["--poll=20"]]) {
     test(`a file added to a linked folder restarts${args.length ? ", with --poll" : ""}`, async () => {
       const root = project({

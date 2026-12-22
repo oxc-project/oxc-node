@@ -122,6 +122,50 @@ describe("step", () => {
     expect(timers.at(-1)).toBe(20); // now = 480
   });
 
+  test("a change undone before the debounce ends does not restart", () => {
+    let there = false;
+    const still = () => !there;
+    const gone: Event = { t: "change", path: "./a.ts", now: 0, still };
+    for (const from of [running(), { k: "idle" }] as State[]) {
+      there = false;
+      const waiting = run([gone, { ...gone, now: 30 }], from);
+      there = true;
+      const r = run([{ t: "debounceFired" }], waiting.state);
+      expect(r).toEqual({ state: from, effects: [] });
+      // The next change starts a wait of its own.
+      there = false;
+      expect(run([{ ...gone, now: 9000 }], r.state).effects).toEqual([
+        { e: "startTimer", id: "debounce", ms: 100 },
+      ]);
+    }
+  });
+
+  test("the debounce drops only what was undone, and names what is left", () => {
+    const change = (path: string, still?: boolean): Event => ({
+      t: "change",
+      path,
+      now: 0,
+      ...(still === undefined ? {} : { still: () => still }),
+    });
+    const restarts = (...events: Event[]) =>
+      run([...events, { t: "debounceFired" }], running()).effects.flatMap((e) =>
+        e.e === "log" ? [e.msg] : [],
+      );
+    expect(restarts(change("./a.ts", false), change("./b.ts", true), change("./c.ts"))).toEqual([
+      "change in ./b.ts (+1 more), restarting",
+    ]);
+    // The last word on a path counts.
+    expect(restarts(change("./a.ts", true), change("./a.ts", false))).toEqual([]);
+    // An edit of a loaded file is not undone by what happens to the file before or after it.
+    for (const events of [
+      [change("./a.ts"), change("./a.ts", false)],
+      [change("./a.ts", false), change("./a.ts")],
+      [change("./a.ts", false), change("./a.ts"), change("./a.ts", false)],
+    ]) {
+      expect(restarts(...events)).toEqual(["change in ./a.ts, restarting"]);
+    }
+  });
+
   test("a stale debounceFired does nothing", () => {
     expect(run([{ t: "debounceFired" }], running())).toEqual({ state: running(), effects: [] });
   });

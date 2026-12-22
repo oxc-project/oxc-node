@@ -3,9 +3,15 @@
  * (spawn, kill, timers, output) and feeds back what happens as events.
  */
 
+interface Change {
+  path: string;
+  /** Whether a change that can be undone still holds; without it, it does. */
+  still?: () => boolean;
+}
+
 interface Debounce {
   firstAt: number;
-  paths: string[];
+  changes: Change[];
 }
 
 export type State =
@@ -21,7 +27,7 @@ export type State =
 
 export type Event =
   | { t: "start" }
-  | { t: "change"; path: string; now: number }
+  | ({ t: "change"; now: number } & Change)
   | { t: "debounceFired" }
   | { t: "enter" }
   /** The app exited. After a rerun stopped it, what it had started is gone too: command.ts waits for that. */
@@ -114,24 +120,32 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           };
         case "change": {
           const db = s.debounce;
+          const change: Change = { path: ev.path, still: ev.still };
           if (!db) {
             return {
-              state: { ...s, debounce: { firstAt: ev.now, paths: [ev.path] } },
+              state: { ...s, debounce: { firstAt: ev.now, changes: [change] } },
               effects: [{ e: "startTimer", id: "debounce", ms: DEBOUNCE_MS }],
             };
           }
-          const paths = db.paths.includes(ev.path) ? db.paths : [...db.paths, ev.path];
+          const changes = [...db.changes];
+          const at = changes.findIndex((c) => c.path === ev.path);
+          if (at < 0) changes.push(change);
+          // One change for good is enough: a loaded file that was edited stays changed.
+          else if (changes[at].still) changes[at] = change;
           const left = Math.max(0, DEBOUNCE_CAP_MS - (ev.now - db.firstAt));
           return {
-            state: { ...s, debounce: { firstAt: db.firstAt, paths } },
+            state: { ...s, debounce: { firstAt: db.firstAt, changes } },
             effects: [{ e: "startTimer", id: "debounce", ms: Math.min(DEBOUNCE_MS, left) }],
           };
         }
         case "debounceFired": {
           const db = s.debounce;
           if (!db) return same;
-          const more = db.paths.length > 1 ? ` (+${db.paths.length - 1} more)` : "";
-          return trigger(s, `change in ${db.paths[0]}${more}`, cfg);
+          // A script that empties a folder it lists and fills it again changes nothing.
+          const left = db.changes.filter((c) => c.still?.() ?? true);
+          if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: [] };
+          const more = left.length > 1 ? ` (+${left.length - 1} more)` : "";
+          return trigger(s, `change in ${left[0].path}${more}`, cfg);
         }
         case "enter": {
           const r = trigger(s, "Enter", cfg);

@@ -587,6 +587,37 @@ describe("glob reports", () => {
       },
     ]);
   });
+
+  // The pipe takes about 64 KB on macOS before the event loop has to turn, and a script that
+  // throws at the start never lets it.
+  test("a long list is left out, so that a script that throws at the start loses no report", async () => {
+    const routes = Array.from({ length: 1500 }, (_, i) => `routes/${"r".repeat(110)}${i}.ts`);
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'import "./dep.ts";',
+        'console.log(Object.keys(import.meta.glob("./routes/*.ts")).length);',
+        "",
+      ].join("\n"),
+      "dep.ts": 'throw new Error("boom");\n',
+      ...Object.fromEntries(routes.map((name) => [name, "export {};\n"])),
+    });
+    const { messages, paths, stderr, code } = await spy(root, [...REGISTER, "./main.ts"], {
+      WATCH_REPORT_DEPENDENCIES: "1",
+      OXC_IMPORT_GLOB: "1",
+    });
+    expect(code, stderr).toBe(1);
+    expect(stderr).toContain("boom");
+    const base = `${root.replaceAll("\\", "/")}/routes`;
+    expect(messages.filter((m) => "watch:glob" in (m as object))).toEqual([
+      {
+        "watch:glob": [{ roots: [{ base, depth: 1 }], include: [`${base}/*.ts`] }],
+        "oxc-node": true,
+      },
+    ]);
+    // Node.js reports it after the glob: without it, the fix of the script restarts nothing.
+    expect(paths).toContain("dep.ts");
+  });
 });
 
 describe("the binding's watch exports", () => {

@@ -21,7 +21,11 @@ export interface WatchGlob {
   /** Match files whose name starts with `.`, and walk such folders. */
   dot?: boolean;
   nocase?: boolean;
-  /** The files that existed when the app listed them, as absolute paths or `file:` URLs. */
+  /**
+   * The files that existed when the app listed them, as absolute paths or `file:` URLs. Absent,
+   * the watcher takes those of the run before and what its first walk finds. `watchSink` leaves
+   * them out of a message above 32 KB: a script that throws at the start could not send it all.
+   */
   files?: string[];
 }
 
