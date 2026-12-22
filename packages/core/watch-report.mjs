@@ -37,8 +37,8 @@ export function watchSink() {
 }
 
 /**
- * What a `watch:glob` message carries: `globs`, or, when they are too long for the pipe, the path
- * of a file that holds them as JSON. The watcher removes the file once it has read it.
+ * What a `watch:glob` message carries to a parent that takes files: `globs`, or, when they are too
+ * long for the pipe, the path of a file that holds them as JSON. The parent reads and removes it.
  */
 function withinPipe(globs) {
   const json = JSON.stringify(globs);
@@ -71,6 +71,10 @@ function openSink() {
     if (typeof process.send !== "function") {
       return null;
     }
+    // The watcher that takes files says so with its PID. Any other parent gets the list itself:
+    // an older `oxnode watch`, Node.js' own watcher, or an app that runs under a watcher and
+    // forks this process, which has its environment.
+    const takesFiles = Number(process.env.OXNODE_REPORT_FILES) === process.ppid;
     const seen = new Set();
     const send = (message) => {
       if (!process.connected) {
@@ -86,9 +90,10 @@ function openSink() {
         seen.add(url);
       }
       try {
-        const sent = Array.isArray(globs)
-          ? { ...message, "watch:glob": withinPipe(globs) }
-          : message;
+        const sent =
+          takesFiles && Array.isArray(globs)
+            ? { ...message, "watch:glob": withinPipe(globs) }
+            : message;
         // The callback keeps a failed send from becoming an 'error' event.
         process.send(sent, (error) => {
           if (error && typeof sent["watch:glob"] === "string") drop(sent["watch:glob"]);

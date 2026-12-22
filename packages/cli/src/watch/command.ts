@@ -112,6 +112,8 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
     const env = {
       ...process.env,
       WATCH_REPORT_DEPENDENCIES: "1",
+      // `parseWatchGlobs` reads a report that comes as a file, and removes it.
+      OXNODE_REPORT_FILES: String(process.pid),
       ...ack.env,
       ...tsconfigEnv(args.tsconfig, cwd),
     };

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 
 import {
@@ -839,6 +840,45 @@ ${KEEP}`,
     expect(firstReason(o.stdout())).toMatch(reason("routes/watched.ts"));
     // The watcher removes the file of each report once it has read it.
     await reported(o, join(root, "routes"), "glob");
+    expect(readdirSync(temp).filter((name) => name.endsWith(".json"))).toEqual([]);
+  });
+
+  test("a long list restarts too when it does not go through a file, as with an older @oxc-node/core", async () => {
+    const root = project({
+      "package.json": ESM,
+      "older.mjs": "delete process.env.OXNODE_REPORT_FILES;\n",
+      "main.ts": `const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+console.log("RUN", routes, process.pid);
+${KEEP}`,
+      ...LONG,
+    });
+    const NODE_OPTIONS = `--import=${pathToFileURL(join(root, "older.mjs")).href}`;
+    const o = startOxnode(["watch", "main.ts"], root, {
+      env: { OXC_IMPORT_GLOB: "1", NODE_OPTIONS },
+    });
+    await o.waitFor(runLine("350"));
+    await reported(o, join(root, "routes"), "glob");
+    writeFileSync(join(root, "routes/new.ts"), "");
+    await o.waitFor(runLine("351"));
+    expect(firstReason(o.stdout())).toMatch(reason("routes/new.ts"));
+  });
+
+  test("oxnode --watch leaves no report of a long list behind: Node.js' watcher does not read them", async () => {
+    const temp = project({});
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `import { s } from "./sentinel.js";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+console.log("RUN", routes, s, process.pid);
+${KEEP}`,
+      "sentinel.ts": sentinel("s1"),
+      ...LONG,
+    });
+    const o = startOxnode(["--watch", "main.ts"], root, {
+      env: { OXC_IMPORT_GLOB: "1", TMPDIR: temp, TEMP: temp, TMP: temp },
+    });
+    await o.waitFor(runLine("350 s1"));
+    await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("350 s2"));
     expect(readdirSync(temp).filter((name) => name.endsWith(".json"))).toEqual([]);
   });
 

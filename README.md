@@ -301,7 +301,8 @@ What the two sides agree on, for a loader that does not use these entries:
 
 - **Start.** The app runs as `node <loaderArgs> <node options> <entry> <script args>`
   with stdio `["inherit", "inherit", "inherit", "ipc"]`, and
-  `WATCH_REPORT_DEPENDENCIES=1` in its environment.
+  `WATCH_REPORT_DEPENDENCIES=1` in its environment. `OXNODE_REPORT_FILES` holds
+  the PID of a watcher that takes a glob report as a file.
 - **Reports.** The app sends `{ "watch:import": [url] }` (or `"watch:require"`)
   over IPC. Each entry is a `file:` URL or an absolute path; a bad one is
   skipped alone. A report the loader makes itself (a tsconfig it read, a path a
@@ -318,7 +319,8 @@ What the two sides agree on, for a loader that does not use these entries:
   Paths are `file:` URLs or absolute paths. A script that throws at once cannot
   send a long array, so above 32 KB `watchSink()` writes it to
   `oxnode-globs-<id>.json` in the temporary folder and sends the path of that
-  file in its place; the watcher reads the file and removes it. The watcher walks the roots, and enters a linked folder unless the
+  file in its place; the watcher reads the file and removes it. It does so only
+  when `OXNODE_REPORT_FILES` is the PID of its parent process. The watcher walks the roots, and enters a linked folder unless the
   link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
   it also skips `node_modules`, and folders that start with `.` unless `dot`

@@ -99,6 +99,7 @@ export function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     "TS_NODE_PROJECT",
     "OXC_IMPORT_GLOB",
     "OXNODE_SIGNAL_ACK",
+    "OXNODE_REPORT_FILES",
     "OXNODE_WATCH_DEBUG",
     "FORCE_COLOR",
     "CHOKIDAR_USEPOLLING",

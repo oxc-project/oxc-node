@@ -44,6 +44,7 @@ const ENV = {
   OXC_TSCONFIG_PATH: undefined,
   TS_NODE_PROJECT: undefined,
   OXNODE_SIGNAL_ACK: undefined,
+  OXNODE_REPORT_FILES: undefined,
   WATCH_REPORT_DEPENDENCIES: undefined,
   OXC_IMPORT_GLOB: undefined,
 };
@@ -615,6 +616,8 @@ describe("glob reports", () => {
       const env = { TMPDIR: temp, TEMP: temp, TMP: temp };
       const r = await spy(root, [...REGISTER, "./main.ts"], {
         WATCH_REPORT_DEPENDENCIES: "1",
+        // This process takes report files.
+        OXNODE_REPORT_FILES: String(process.pid),
         OXC_IMPORT_GLOB: "1",
         ...env,
       });
@@ -643,6 +646,38 @@ describe("glob reports", () => {
     expect(paths).toContain("dep.ts");
     // With nowhere to write the file, the script still runs as it would without a watcher.
     await run(join(temp, "missing"));
+  });
+
+  // An older `oxnode watch`, `node --watch`, or an app that forks another: none of them would read
+  // the file, or remove it.
+  test("a long list is sent as it is to a parent that does not say it takes files", async () => {
+    const routes = Array.from({ length: 350 }, (_, i) => `routes/${"r".repeat(100)}${i}.ts`);
+    const temp = project({});
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'console.log(Object.keys(import.meta.glob("./routes/*.ts")).length);',
+        // Time for the pipe to take it all.
+        "await new Promise((resolve) => setTimeout(resolve, 300));",
+        "",
+      ].join("\n"),
+      ...Object.fromEntries(routes.map((name) => [name, ""])),
+    });
+    // The variable of the watcher the app runs under reaches what the app starts, too.
+    for (const pid of [undefined, "", "1", String(process.ppid)]) {
+      const { messages, stdout, stderr } = await spy(root, [...REGISTER, "./main.ts"], {
+        WATCH_REPORT_DEPENDENCIES: "1",
+        OXNODE_REPORT_FILES: pid,
+        OXC_IMPORT_GLOB: "1",
+        TMPDIR: temp,
+        TEMP: temp,
+        TMP: temp,
+      });
+      expect(stdout, stderr).toBe("350\n");
+      const globs = messages.flatMap((m) => (m as Partial<WatchGlobMessage>)["watch:glob"] ?? []);
+      expect(globs.map((glob) => glob.files?.length)).toEqual([350]);
+      expect(readdirSync(temp).filter((n) => n.startsWith("oxnode-globs-"))).toEqual([]);
+    }
   });
 });
 
