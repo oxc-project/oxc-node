@@ -307,7 +307,7 @@ export {};
   // The callback a method decorator passes to `addInitializer` runs ahead of every field.
   // `tsc` assigns a parameter property between the two under assignment semantics, and
   // after the fields under define semantics, where the own field hides the accessor.
-  const OBSERVED = `const updates: string[] = [];
+  const observed = (service: string) => `const updates: string[] = [];
 function observe(_method: unknown, context: ClassMethodDecoratorContext | ClassGetterDecoratorContext) {
   context.addInitializer(function (this: any) {
     let value: unknown;
@@ -320,7 +320,7 @@ function observe(_method: unknown, context: ClassMethodDecoratorContext | ClassG
 }
 class Service {
   snapshot = this.id;
-  constructor(public id: number) {}
+  ${service}
   @observe refresh() {}
 }
 class Base { constructor(protected base = "base") {} }
@@ -341,33 +341,45 @@ for (const create of [() => new Service(42), () => new Derived("a")]) {
 }
 `;
 
-  test.each([
+  describe.each([
+    ["an empty constructor", "constructor(public id: number) {}"],
+    // oxc declares a temporary variable at the start of the constructor.
+    ["a private field update", "#count = 0; constructor(public id: number) { this.#count++; }"],
+    // Where Node.js has no `using`, oxc wraps the constructor's body in a `try` block.
     [
-      "assignment semantics by target",
-      { target: "ES2020" },
-      ["updated 42,42,42", "updated a,before,base,other,!,a,a?"],
+      "a using declaration",
+      "constructor(public id: number) { using scope = { [Symbol.dispose]() {} }; }",
     ],
-    [
-      "assignment semantics by option",
-      { target: "ES2022", useDefineForClassFields: false },
-      ["updated 42,42,42", "updated a,before,base,other,!,a,a?"],
-    ],
-    ["define semantics", { target: "ES2022" }, ["42,", "before,base,other,!,a,undefined?"]],
-  ])(
-    "a method decorator's initializer runs before parameter properties are assigned: %s",
-    (_, compilerOptions, expected) => {
+  ])("a method decorator's initializer, with %s", (_, service) => {
+    test.each([
+      [
+        "before parameter properties are assigned, by target",
+        { target: "ES2020" },
+        ["updated 42,42,42", "updated a,before,base,other,!,a,a?"],
+      ],
+      [
+        "before parameter properties are assigned, by option",
+        { target: "ES2022", useDefineForClassFields: false },
+        ["updated 42,42,42", "updated a,before,base,other,!,a,a?"],
+      ],
+      [
+        "before the fields that hide its accessor",
+        { target: "ES2022" },
+        ["42,", "before,base,other,!,a,undefined?"],
+      ],
+    ])("runs %s", (_, compilerOptions, expected) => {
       const result = run(
         {
           "package.json": JSON.stringify({ type: "module" }),
           "tsconfig.json": JSON.stringify({ compilerOptions }),
-          "main.ts": OBSERVED,
+          "main.ts": observed(service),
         },
         "./main.ts",
       );
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout.trim().split("\n")).toEqual(expected);
-    },
-  );
+    });
+  });
 
   test("a parameter decorator fails and names experimentalDecorators", () => {
     // Standard decorators have no parameter form: `tsc` reports TS1206.

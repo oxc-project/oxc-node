@@ -24,8 +24,8 @@ use oxc::{
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
             BindingRestElement, CallExpression, Class, ClassElement, Declaration, Directive,
             ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType, IdentifierName,
-            IdentifierReference, ImportDeclarationSpecifier, MemberExpression, MethodDefinition,
-            ObjectProperty, ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
+            IdentifierReference, ImportDeclarationSpecifier, MemberExpression, ObjectProperty,
+            ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
             SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
             TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
@@ -2877,35 +2877,33 @@ impl<'a> ParameterProperties<'a> {
 /// property assignments, as `tsc` does under `[[Set]]` field semantics. oxc assigns first, so
 /// a callback that defines an accessor for the property on the instance misses the value.
 ///
-/// The statements it reorders all come from oxc, at the start of the constructor or right
-/// after `super()`: the assignments, the call that installs `#private` methods if the class
-/// has any, and `_runInitializers(_init, 5, this)`. The other fields follow them.
+/// In the statement list that holds `_runInitializers(_init, 5, this)`, oxc puts the
+/// assignments right before that call, or before the call that installs the `#private`
+/// methods if the class has any. The list is the constructor's body, or the `try` block oxc
+/// wraps that body in to lower `using`. Other statements can precede the assignments:
+/// variables oxc declares, and in a derived class everything up to `super()`.
 struct MethodInitializersFirst;
 
 impl<'a> VisitMut<'a> for MethodInitializersFirst {
-    fn visit_method_definition(&mut self, method: &mut MethodDefinition<'a>) {
-        walk_mut::walk_method_definition(self, method);
-        if !method.kind.is_constructor() {
-            return;
-        }
-        let Some(body) = method.value.body.as_mut() else { return };
-        let Some(run) = body.statements.iter().position(runs_method_initializers) else { return };
-        let generated = &mut body.statements[..=run];
-        let start = generated
+    fn visit_statements(&mut self, statements: &mut oxc::allocator::Vec<'a, Statement<'a>>) {
+        walk_mut::walk_statements(self, statements);
+        let Some(run) = statements.iter().position(runs_method_initializers) else { return };
+        // A statement from the source has a span, so the scan back from the call stops there.
+        let start = statements[..run]
             .iter()
             .rposition(|statement| {
-                matches!(statement, Statement::ExpressionStatement(statement)
-                    if statement.expression.is_super_call_expression())
+                !matches!(statement, Statement::ExpressionStatement(statement)
+                    if statement.span.is_unspanned())
             })
             .map_or(0, |position| position + 1);
-        let assignments = generated[start..]
+        let assignments = statements[start..run]
             .iter()
             .take_while(|statement| {
                 matches!(statement, Statement::ExpressionStatement(statement)
                     if matches!(statement.expression, Expression::AssignmentExpression(_)))
             })
             .count();
-        generated[start..].rotate_left(assignments);
+        statements[start..=run].rotate_left(assignments);
     }
 }
 
