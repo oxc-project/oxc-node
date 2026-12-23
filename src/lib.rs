@@ -22,10 +22,11 @@ use oxc::{
             Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
             AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
-            BindingRestElement, CallExpression, Declaration, Directive,
-            ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType,
-            IdentifierReference, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind,
-            Program, SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
+            BindingRestElement, CallExpression, Class, ClassElement, Declaration, Directive,
+            ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType, IdentifierName,
+            IdentifierReference, ImportDeclarationSpecifier, MemberExpression, ObjectProperty,
+            ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
+            SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
             TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
@@ -2767,6 +2768,111 @@ fn glob_importer(
     import_glob::importer_path(src_path, cwd)
 }
 
+/// Writes out the parameter properties of decorated classes, as `tsc` does under
+/// `useDefineForClassFields`: `class A { constructor(public x: T) {} }` becomes
+/// `class A { x; constructor(x: T) { this.x = x; } }`.
+///
+/// oxc does this itself for a class whose fields stay native. Where it lowers the fields,
+/// as it does to every class with standard decorators, it emits only the assignment, and
+/// before the field initializers. An inherited setter or getter-only accessor then sees
+/// the assignment, and the initializers see a value that `tsc` assigns after them. As
+/// written out here, the fields are lowered with the others, ahead of the assignments.
+struct ParameterProperties<'a> {
+    ast: AstBuilder<'a>,
+}
+
+impl<'a> VisitMut<'a> for ParameterProperties<'a> {
+    fn visit_class(&mut self, class: &mut Class<'a>) {
+        walk_mut::walk_class(self, class);
+        let decorated = !class.decorators.is_empty()
+            || class.body.body.iter().any(|element| element.has_decorator());
+        if !decorated || class.declare {
+            return;
+        }
+        let derived = class.heritage.is_some();
+        let Some(fields) = class.body.body.iter_mut().find_map(|element| match element {
+            ClassElement::MethodDefinition(method) if method.kind.is_constructor() => {
+                self.write_out(&mut method.value, derived)
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        class.body.body.splice(0..0, fields);
+    }
+}
+
+impl<'a> ParameterProperties<'a> {
+    /// Turns the parameter properties of `constructor` into plain parameters and assignments,
+    /// and returns the fields to declare. `None` leaves the constructor to oxc: an overload,
+    /// or a derived class with no `super()` statement at the top level of its body, which
+    /// leaves no place the assignments could go.
+    fn write_out(
+        &self,
+        constructor: &mut oxc::ast::ast::Function<'a>,
+        derived: bool,
+    ) -> Option<Vec<ClassElement<'a>>> {
+        let ast = &self.ast;
+        let statements = &mut constructor.body.as_mut()?.statements;
+        let position = if derived {
+            statements.iter().position(|statement| {
+                matches!(statement, Statement::ExpressionStatement(statement)
+                    if statement.expression.is_super_call_expression())
+            })? + 1
+        } else {
+            0
+        };
+        let mut fields = Vec::new();
+        let mut assignments = Vec::new();
+        for param in &mut constructor.params.items {
+            if !param.has_modifier() {
+                continue;
+            }
+            let Some(ident) = param.pattern.get_binding_identifier() else { continue };
+            let (span, name) = (ident.span, ident.name);
+            param.accessibility = None;
+            param.readonly = false;
+            param.r#override = false;
+            fields.push(ClassElement::new_property_definition(
+                span,
+                PropertyDefinitionType::PropertyDefinition,
+                [],
+                PropertyKey::new_static_identifier(span, name, ast),
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                ast,
+            ));
+            let target = AssignmentTarget::from(MemberExpression::new_static_member_expression(
+                span,
+                Expression::new_this_expression(span, ast),
+                IdentifierName::new(SPAN, name, ast),
+                false,
+                ast,
+            ));
+            assignments.push(Statement::new_expression_statement(
+                SPAN,
+                Expression::new_assignment_expression(
+                    SPAN,
+                    AssignmentOperator::Assign,
+                    target,
+                    Expression::new_identifier(span, name, ast),
+                    ast,
+                ),
+                ast,
+            ));
+        }
+        statements.splice(position..position, assignments);
+        Some(fields)
+    }
+}
+
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
 /// parsing so the CommonJS sniff path can decide from the parse result and transform
 /// straight away, without a second parse. `glob_importer` is [`glob_importer`]'s answer.
@@ -2783,6 +2889,19 @@ fn transform_program<'a>(
     mut module_runner: Option<&mut ModuleRunner>,
     glob_importer: Option<String>,
 ) -> Result<Output> {
+    let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
+    let legacy_decorators =
+        compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
+    // A decorator cannot be written without an `@`, so most files skip the walk.
+    if use_define_for_class_fields
+        && !legacy_decorators
+        && program.source_type.is_typescript()
+        && memchr::memchr(b'@', source_str.as_bytes()).is_some()
+    {
+        let ast = AstBuilder::from_program(allocator, program);
+        ParameterProperties { ast }.visit_program(program);
+    }
+
     // `with_enum_eval` pre-computes each enum member's value for the transformer.
     // Without it, a member that initializes another member (e.g. `Default = Theme.Light`)
     // emits a reverse mapping `Theme[Theme["Default"] = Theme.Light] = "Default"` that
@@ -2794,12 +2913,9 @@ fn transform_program<'a>(
     // JavaScript on its way out.
     let cts = is_cts(program.source_type);
 
-    let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     // `useDefineForClassFields` selects `[[Define]]` semantics; oxc's `setPublicClassFields`
     // assumption selects the opposite, `[[Set]]`, so it is the negation of it.
     let set_public_class_fields = !use_define_for_class_fields;
-    let legacy_decorators =
-        compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
     // Every Node.js release with `module.register()` runs class fields, `#private` members
     // and static blocks natively, so they are only lowered where the emitted class has to
     // differ from the source: `[[Set]]` field semantics, and legacy decorators, which are

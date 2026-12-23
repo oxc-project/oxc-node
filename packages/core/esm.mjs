@@ -36,8 +36,11 @@ if (!isMainThread) {
 // transformer and registers a resolver for that tag: a tagged specifier only ever
 // resolves against the copy that emitted it.
 //
-// `register.mjs` computes this module's tag too: a file compiled to CommonJS here
-// `require()`s its helpers on the main thread, which has to resolve them.
+// Each side also resolves the other's tag, as a file can be transformed on one thread
+// and have its helpers resolved on the other. `register.mjs` computes this module's tag:
+// a file compiled to CommonJS here `require()`s its helpers on the main thread. It sends
+// its own tag to `initialize`: an ES module the main thread transforms for `require()`
+// has its helper imports resolved by the hooks here.
 const HELPER_SPECIFIER_PREFIX = "@oxc-node/core/helpers/";
 const HELPER_TAGGED_PREFIX = "@oxc-node/core@";
 const HELPER_TAG =
@@ -56,7 +59,8 @@ const requireHelper = createRequire(import.meta.url);
 // newest registration first.
 const HELPER_RESOLVERS = Symbol.for("@oxc-node/core:helperResolvers");
 const helperResolvers = (globalThis[HELPER_RESOLVERS] ??= {});
-helperResolvers[HELPER_TAG] = (subpath) => requireHelper.resolve(`@oxc-node/core/${subpath}`);
+const resolveHelper = (subpath) => requireHelper.resolve(`@oxc-node/core/${subpath}`);
+helperResolvers[HELPER_TAG] = resolveHelper;
 
 function resolveHelperPath(specifier) {
   if (specifier.startsWith(HELPER_TAGGED_PREFIX)) {
@@ -160,7 +164,7 @@ function loadHook(url, context, nextLoad) {
  * The watch port is taken first, on every binding: a native one shares its queue
  * with the main thread but still needs someone to drain it after these hooks run.
  *
- * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
+ * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, helperTag?: string, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
  */
 function initialize(data) {
   const port = data?.watchPort;
@@ -174,6 +178,9 @@ function initialize(data) {
     };
     // A WASI copy has a recorder of its own; on native this repeats the main thread.
     enableWatchReport();
+  }
+  if (data?.helperTag) {
+    helperResolvers[data.helperTag] = resolveHelper;
   }
   if (data?.tsconfig) {
     initializeLoader(data.tsconfig.path, data.tsconfig.source);

@@ -396,7 +396,8 @@ if (canRegisterSyncHooks()) {
   const watchPort = watch ? createRelay(watch, takeWatchDependencies, takeWatchGlobs) : undefined;
   // The hook thread tags the helpers it emits with its own module's URL. A file it
   // compiles to CommonJS `require()`s them on this thread, so that tag resolves here
-  // too, against this same copy.
+  // too, against this same copy. `helperTag` below is the reverse: an ES module this
+  // thread transforms for `require()` has its helper imports resolved by the hooks.
   const esmHooks = import.meta.resolve("@oxc-node/core/esm");
   helperResolvers[helperTag(esmHooks)] = resolveHelper;
   register(esmHooks, {
@@ -406,6 +407,7 @@ if (canRegisterSyncHooks()) {
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
       importGlob: getImportGlob(),
+      helperTag: HELPER_TAG,
       watchPort,
     },
     transferList: watchPort ? [watchPort] : [],

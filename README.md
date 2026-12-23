@@ -426,8 +426,9 @@ As in `tsc`, the tsconfig picks the decorator semantics:
   ones. They and `accessor` fields are compiled away, as no Node.js release runs
   them.
 - With `"experimentalDecorators": true`, decorators are legacy ones, and
-  `"emitDecoratorMetadata": true` records their types. A JavaScript file also
-  needs `"allowJs": true`; without it, the tsconfig does not cover the file.
+  `"emitDecoratorMetadata": true` records their types. `include`, and its default
+  of every file, only covers a JavaScript file with `"allowJs": true`. One listed
+  in `files`, or run with an explicit tsconfig, does not need it.
 
 Standard decorators cannot decorate parameters. A file with a parameter
 decorator, as dependency injection frameworks use, needs

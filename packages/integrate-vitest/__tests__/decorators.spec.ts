@@ -35,7 +35,7 @@ afterAll(() => {
   }
 });
 
-function run(files: Record<string, string>, entry: string) {
+function run(files: Record<string, string>, entry: string, env: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "oxc-node-decorators-"));
   roots.push(root);
   for (const [name, contents] of Object.entries(files)) {
@@ -53,7 +53,7 @@ function run(files: Record<string, string>, entry: string) {
   return spawnSync(process.execPath, ["--import", "@oxc-node/core/register", entry], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, NODE_OPTIONS: undefined, OXC_LOG: undefined, DEBUG: undefined },
+    env: { ...process.env, NODE_OPTIONS: undefined, OXC_LOG: undefined, DEBUG: undefined, ...env },
     timeout: 30_000,
   });
 }
@@ -230,7 +230,15 @@ export {};
 
   test.each([
     ["an ES module", { type: "module" }, 'import * as m from "./lib.ts";'],
-    ["a file compiled to CommonJS", {}, 'const m = require("./lib.ts");'],
+    // Without a `"type"`, `lib.ts` runs as an ES module, whatever the tsconfig's `module`.
+    // Below Node.js 26.2 the main thread transforms it and the hook thread resolves the
+    // helpers it imports.
+    ["an ES module loaded by require()", {}, 'const m = require("./lib.ts");'],
+    [
+      "a file compiled to CommonJS",
+      { type: "commonjs" },
+      'import m = require("./lib.ts");\nif (typeof require !== "function") throw new Error("ES module");',
+    ],
     [
       "the importer",
       { type: "module" },
@@ -249,6 +257,51 @@ export {};
     );
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim()).toBe(REPLACED_EXPORTS);
+  });
+
+  // `tsc` declares a field for a parameter property ahead of the other fields, and assigns
+  // it after their initializers. A decorator on the class must not change that.
+  test.each([
+    [
+      "is an own field that hides an inherited getter",
+      `class UserEvent extends Event {
+        constructor(public type: string) {
+          super(type);
+        }
+      }
+      console.log(new UserEvent("login").type);`,
+      "login",
+    ],
+    [
+      "is assigned after the field initializers",
+      `class User {
+        greeting = this.greet();
+        constructor(public name: string, protected readonly age = 7, plain = 1) {
+          this.name += plain;
+        }
+        greet() { return "hi " + this.name; }
+      }
+      const user = new User("bob");
+      console.log(user.greeting, JSON.stringify(user));`,
+      'hi undefined {"name":"bob1","age":7,"greeting":"hi undefined"}',
+    ],
+  ])("a parameter property of a decorated class %s", (_, source, expected) => {
+    for (const decorated of [
+      source,
+      `@trace ${source}`,
+      source.replace("constructor(", "@trace traced() {}\n        constructor("),
+    ]) {
+      const result = run(
+        {
+          "package.json": JSON.stringify({ type: "module" }),
+          "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ES2022" } }),
+          "main.ts": `function trace(_value: unknown, _context: DecoratorContext) {}\n${decorated}`,
+        },
+        "./main.ts",
+      );
+      expect(result.status, `${decorated}\n${result.stderr}`).toBe(0);
+      expect(result.stdout.trim(), decorated).toBe(expected);
+    }
   });
 
   test("a parameter decorator fails and names experimentalDecorators", () => {
@@ -310,21 +363,35 @@ test("a decorator on an ambient declaration is erased with it", () => {
   expect(result.stdout.trim()).toBe("ran:ambient");
 });
 
-test("experimentalDecorators reaches a JavaScript file only with allowJs", () => {
-  const files = (compilerOptions: Record<string, unknown>) => ({
-    "package.json": JSON.stringify({ type: "module" }),
-    "tsconfig.json": JSON.stringify({ compilerOptions }),
-    "main.js": DECORATED,
-  });
-
-  const unclaimed = run(files({ experimentalDecorators: true }), "./main.js");
-  expect(unclaimed.status, unclaimed.stderr).toBe(0);
-  expect(unclaimed.stdout.trim()).toBe(STANDARD);
-
-  const claimed = run(files({ experimentalDecorators: true, allowJs: true }), "./main.js");
-  expect(claimed.status, claimed.stderr).toBe(0);
-  expect(claimed.stdout.trim()).toBe(LEGACY);
-});
+test.each([
+  ["matched by include", { include: ["*.js"] }, {}, STANDARD],
+  [
+    "matched by include with allowJs",
+    { include: ["*.js"], compilerOptions: { allowJs: true } },
+    {},
+    LEGACY,
+  ],
+  ["listed in files", { files: ["main.js"] }, {}, LEGACY],
+  ["run with an explicit tsconfig", {}, { OXC_TSCONFIG_PATH: "tsconfig.json" }, LEGACY],
+])(
+  "experimentalDecorators and a JavaScript file %s",
+  (_, { compilerOptions, ...rest }: any, env, expected) => {
+    const result = run(
+      {
+        "package.json": JSON.stringify({ type: "module" }),
+        "tsconfig.json": JSON.stringify({
+          ...rest,
+          compilerOptions: { experimentalDecorators: true, ...compilerOptions },
+        }),
+        "main.js": DECORATED,
+      },
+      "./main.js",
+      env,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe(expected);
+  },
+);
 
 test("a declaration file is erased whole, decorators included", () => {
   const result = run(
