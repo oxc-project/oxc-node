@@ -60,23 +60,22 @@ const DEFAULT_EXTENSIONS = new Set([
 // `oxnode` adds another), so each copy tags the module name it passes to the
 // transformer and registers a resolver for that tag: a tagged specifier only ever
 // resolves against the copy that emitted it.
+//
+// The tag is a hash of the copy's folder, so `esm.mjs` on the hook thread computes the
+// same one. A file can be transformed on one thread and have its helpers resolved on the
+// other: one the hooks compile to CommonJS `require()`s them on this thread, and an ES
+// module this thread transforms for `require()` has its imports resolved by the hooks.
 const HELPER_SPECIFIER_PREFIX = "@oxc-node/core/helpers/";
 const HELPER_TAGGED_PREFIX = "@oxc-node/core@";
-/**
- * The tag of the module at `url`, as `esm.mjs` computes its own.
- *
- * @param {string} url
- * @returns {string}
- */
-function helperTag(url) {
-  return "c" + createHash("sha256").update(url).digest("hex").slice(0, 12);
-}
-
-const HELPER_TAG = helperTag(import.meta.url);
+const HELPER_TAG =
+  "c" +
+  createHash("sha256")
+    .update(new URL(".", import.meta.url).href)
+    .digest("hex")
+    .slice(0, 12);
 const HELPER_MODULE_NAME = `${HELPER_TAGGED_PREFIX}${HELPER_TAG}`;
 
 const requireHelper = createRequire(import.meta.url);
-const resolveHelper = (subpath) => requireHelper.resolve(`@oxc-node/core/${subpath}`);
 
 // Each copy's resolver lives in a realm-wide registry keyed by its tag. Tagged
 // specifiers take exactly their owner's resolver; untagged ones — emitted by older
@@ -84,7 +83,7 @@ const resolveHelper = (subpath) => requireHelper.resolve(`@oxc-node/core/${subpa
 // newest registration first.
 const HELPER_RESOLVERS = Symbol.for("@oxc-node/core:helperResolvers");
 const helperResolvers = (globalThis[HELPER_RESOLVERS] ??= {});
-helperResolvers[HELPER_TAG] = resolveHelper;
+helperResolvers[HELPER_TAG] = (subpath) => requireHelper.resolve(`@oxc-node/core/${subpath}`);
 
 function isHelperSpecifier(specifier) {
   return (
@@ -394,20 +393,13 @@ if (canRegisterSyncHooks()) {
   // environment can be an older snapshot than the registering worker's.
   // That thread has no `process.send`, so its watch reports use `watchPort`.
   const watchPort = watch ? createRelay(watch, takeWatchDependencies, takeWatchGlobs) : undefined;
-  // The hook thread tags the helpers it emits with its own module's URL. A file it
-  // compiles to CommonJS `require()`s them on this thread, so that tag resolves here
-  // too, against this same copy. `helperTag` below is the reverse: an ES module this
-  // thread transforms for `require()` has its helper imports resolved by the hooks.
-  const esmHooks = import.meta.resolve("@oxc-node/core/esm");
-  helperResolvers[helperTag(esmHooks)] = resolveHelper;
-  register(esmHooks, {
+  register("@oxc-node/core/esm", {
     parentURL: import.meta.url,
     data: {
       tsconfig: freezeTsconfig(process.cwd()),
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
       importGlob: getImportGlob(),
-      helperTag: HELPER_TAG,
       watchPort,
     },
     transferList: watchPort ? [watchPort] : [],

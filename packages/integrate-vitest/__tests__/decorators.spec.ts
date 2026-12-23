@@ -1,17 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
+import { cleanEnv, project, removeProjects } from "./helpers/watch.js";
 
 /**
  * As in `tsc`, a file's tsconfig picks the decorator semantics: legacy ones with
  * `experimentalDecorators`, standard (TC39) ones without it or without a tsconfig. No
  * Node.js release parses decorators or `accessor` fields, so both are always lowered.
  */
-
-const CORE = fileURLToPath(new URL("../../core", import.meta.url));
 
 // A standard class decorator gets a context as its second argument, a legacy one only the
 // class. Plain JavaScript, so that the same source runs as `.ts` and `.js`.
@@ -27,35 +22,29 @@ const DECORATED = [
 const STANDARD = "standard class Service:Service";
 const LEGACY = "legacy:Service";
 
-const roots: string[] = [];
-
-afterAll(() => {
-  for (const root of roots) {
-    rmSync(root, { force: true, recursive: true });
-  }
-});
+afterAll(removeProjects);
 
 function run(files: Record<string, string>, entry: string, env: Record<string, string> = {}) {
-  const root = mkdtempSync(join(tmpdir(), "oxc-node-decorators-"));
-  roots.push(root);
-  for (const [name, contents] of Object.entries(files)) {
-    const path = join(root, name);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, contents);
-  }
-  mkdirSync(join(root, "node_modules", "@oxc-node"), { recursive: true });
-  symlinkSync(
-    CORE,
-    join(root, "node_modules", "@oxc-node", "core"),
-    // `junction` is the only link type Windows allows without elevated privileges.
-    process.platform === "win32" ? "junction" : "dir",
-  );
   return spawnSync(process.execPath, ["--import", "@oxc-node/core/register", entry], {
-    cwd: root,
+    cwd: project(files),
     encoding: "utf8",
-    env: { ...process.env, NODE_OPTIONS: undefined, OXC_LOG: undefined, DEBUG: undefined, ...env },
+    env: cleanEnv(env),
     timeout: 30_000,
   });
+}
+
+/** Runs `source` as the `main.ts` of an ES module package and returns the lines it prints. */
+function runMain(source: string, compilerOptions?: object): string[] {
+  const result = run(
+    {
+      "package.json": JSON.stringify({ type: "module" }),
+      ...(compilerOptions && { "tsconfig.json": JSON.stringify({ compilerOptions }) }),
+      "main.ts": source,
+    },
+    "./main.ts",
+  );
+  expect(result.status, `${source}\n${result.stderr}`).toBe(0);
+  return result.stdout.trim().split("\n");
 }
 
 describe("standard decorators", () => {
@@ -164,52 +153,27 @@ export {};
   test.each([true, false])(
     "every kind runs as tsc compiles it with useDefineForClassFields: %s",
     (useDefineForClassFields) => {
-      const result = run(
-        {
-          "package.json": JSON.stringify({ type: "module" }),
-          "tsconfig.json": JSON.stringify({
-            compilerOptions: { target: "ES2022", useDefineForClassFields },
-          }),
-          "main.ts": EVERY_KIND,
-        },
-        "./main.ts",
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim().split("\n")).toEqual(EXPECTED);
+      expect(runMain(EVERY_KIND, { target: "ES2022", useDefineForClassFields })).toEqual(EXPECTED);
     },
   );
 
   test("an accessor field runs in a file without decorators", () => {
-    const result = run(
-      {
-        "package.json": JSON.stringify({ type: "module" }),
-        "main.ts": [
-          "class Box { accessor size = 1; static accessor count = 2; }",
-          "const box = new Box();",
-          "box.size += 1;",
-          'console.log(`size=${box.size} count=${Box.count} own=${Object.hasOwn(box, "size")}`);',
-        ].join("\n"),
-      },
-      "./main.ts",
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe("size=2 count=2 own=false");
+    const source = [
+      "class Box { accessor size = 1; static accessor count = 2; }",
+      "const box = new Box();",
+      "box.size += 1;",
+      'console.log(`size=${box.size} count=${Box.count} own=${Object.hasOwn(box, "size")}`);',
+    ].join("\n");
+    expect(runMain(source)).toEqual(["size=2 count=2 own=false"]);
   });
 
   test("an undecorated class beside a decorated one stays native", () => {
-    const result = run(
-      {
-        "package.json": JSON.stringify({ type: "module" }),
-        "main.ts": [
-          DECORATED,
-          "class Plain { #step = 1; get step() { return this.#step; } }",
-          'console.log("native:" + Plain.toString().includes("#step = 1"));',
-        ].join("\n"),
-      },
-      "./main.ts",
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim().split("\n")).toEqual([STANDARD, "native:true"]);
+    const source = [
+      DECORATED,
+      "class Plain { #step = 1; get step() { return this.#step; } }",
+      'console.log("native:" + Plain.toString().includes("#step = 1"));',
+    ].join("\n");
+    expect(runMain(source)).toEqual([STANDARD, "native:true"]);
   });
 
   // The lowering turns `class A {}` into a binding that is assigned again, so the exports
@@ -291,23 +255,15 @@ export {};
       `@trace ${source}`,
       source.replace("constructor(", "@trace traced() {}\n        constructor("),
     ]) {
-      const result = run(
-        {
-          "package.json": JSON.stringify({ type: "module" }),
-          "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ES2022" } }),
-          "main.ts": `function trace(_value: unknown, _context: DecoratorContext) {}\n${decorated}`,
-        },
-        "./main.ts",
-      );
-      expect(result.status, `${decorated}\n${result.stderr}`).toBe(0);
-      expect(result.stdout.trim(), decorated).toBe(expected);
+      const main = `function trace(_value: unknown, _context: DecoratorContext) {}\n${decorated}`;
+      expect(runMain(main, { target: "ES2022" }), decorated).toEqual([expected]);
     }
   });
 
   // The callback a method decorator passes to `addInitializer` runs ahead of every field.
   // `tsc` assigns a parameter property between the two under assignment semantics, and
   // after the fields under define semantics, where the own field hides the accessor.
-  const observed = (service: string) => `const updates: string[] = [];
+  const OBSERVED = `const updates: string[] = [];
 function observe(_method: unknown, context: ClassMethodDecoratorContext | ClassGetterDecoratorContext) {
   context.addInitializer(function (this: any) {
     let value: unknown;
@@ -318,16 +274,29 @@ function observe(_method: unknown, context: ClassMethodDecoratorContext | ClassG
     });
   });
 }
-class Service {
+class Empty {
   snapshot = this.id;
-  ${service}
+  constructor(public id: number) {}
+  @observe refresh() {}
+}
+// oxc declares a temporary variable at the start of the constructor.
+class PrivateUpdate {
+  snapshot = this.id;
+  #count = 0;
+  constructor(public id: number) { this.#count++; }
+  @observe refresh() {}
+}
+// Where Node.js has no \`using\`, oxc wraps the constructor's body in a \`try\` block.
+class Using {
+  snapshot = this.id;
+  constructor(public id: number) { using scope = { [Symbol.dispose]() {} }; }
   @observe refresh() {}
 }
 class Base { constructor(protected base = "base") {} }
 class Derived extends Base {
   snapshot = this.id + this.#suffix();
   #mark = "!";
-  constructor(readonly id: string, private other = "other") {
+  constructor(readonly id: number, private other = "other") {
     const before = "before";
     super();
     updates.push(before, this.base, this.other, this.#mark);
@@ -335,50 +304,37 @@ class Derived extends Base {
   #suffix() { return "?"; }
   @observe get refresh() { return 1; }
 }
-for (const create of [() => new Service(42), () => new Derived("a")]) {
-  const service = create();
-  console.log([...updates.splice(0), service.id, service.snapshot].join());
+for (const Service of [Empty, PrivateUpdate, Using, Derived]) {
+  const service = new Service(42);
+  console.log(Service.name + ":", [...updates.splice(0), service.id, service.snapshot].join());
 }
 `;
+  const ASSIGNED_AFTER = [
+    "Empty: updated 42,42,42",
+    "PrivateUpdate: updated 42,42,42",
+    "Using: updated 42,42,42",
+    "Derived: updated 42,before,base,other,!,42,42?",
+  ];
 
-  describe.each([
-    ["an empty constructor", "constructor(public id: number) {}"],
-    // oxc declares a temporary variable at the start of the constructor.
-    ["a private field update", "#count = 0; constructor(public id: number) { this.#count++; }"],
-    // Where Node.js has no `using`, oxc wraps the constructor's body in a `try` block.
+  test.each([
+    ["before parameter properties are assigned, by target", { target: "ES2020" }, ASSIGNED_AFTER],
     [
-      "a using declaration",
-      "constructor(public id: number) { using scope = { [Symbol.dispose]() {} }; }",
+      "before parameter properties are assigned, by option",
+      { target: "ES2022", useDefineForClassFields: false },
+      ASSIGNED_AFTER,
     ],
-  ])("a method decorator's initializer, with %s", (_, service) => {
-    test.each([
+    [
+      "before the fields that hide its accessor",
+      { target: "ES2022" },
       [
-        "before parameter properties are assigned, by target",
-        { target: "ES2020" },
-        ["updated 42,42,42", "updated a,before,base,other,!,a,a?"],
+        "Empty: 42,",
+        "PrivateUpdate: 42,",
+        "Using: 42,",
+        "Derived: before,base,other,!,42,undefined?",
       ],
-      [
-        "before parameter properties are assigned, by option",
-        { target: "ES2022", useDefineForClassFields: false },
-        ["updated 42,42,42", "updated a,before,base,other,!,a,a?"],
-      ],
-      [
-        "before the fields that hide its accessor",
-        { target: "ES2022" },
-        ["42,", "before,base,other,!,a,undefined?"],
-      ],
-    ])("runs %s", (_, compilerOptions, expected) => {
-      const result = run(
-        {
-          "package.json": JSON.stringify({ type: "module" }),
-          "tsconfig.json": JSON.stringify({ compilerOptions }),
-          "main.ts": observed(service),
-        },
-        "./main.ts",
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim().split("\n")).toEqual(expected);
-    });
+    ],
+  ])("a method decorator's initializer runs %s", (_, compilerOptions, expected) => {
+    expect(runMain(OBSERVED, compilerOptions)).toEqual(expected);
   });
 
   test("a parameter decorator fails and names experimentalDecorators", () => {
@@ -401,43 +357,20 @@ for (const create of [() => new Service(42), () => new Derived("a")]) {
 });
 
 test("a decorator with experimentalDecorators is a legacy one", () => {
-  const result = run(
-    {
-      "package.json": JSON.stringify({ type: "module" }),
-      "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
-      "main.ts": DECORATED,
-    },
-    "./main.ts",
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe(LEGACY);
+  expect(runMain(DECORATED, { experimentalDecorators: true })).toEqual([LEGACY]);
 });
 
 test("an @ outside a decorator is left alone", () => {
-  const result = run(
-    {
-      "package.json": JSON.stringify({ type: "module" }),
-      "main.ts": '/** @deprecated */\nclass A {}\nconsole.log("ran:" + "a@b".length, A.name);\n',
-    },
-    "./main.ts",
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe("ran:3 A");
+  const source = '/** @deprecated */\nclass A {}\nconsole.log("ran:" + "a@b".length, A.name);\n';
+  expect(runMain(source)).toEqual(["ran:3 A"]);
 });
 
 test("a decorator on an ambient declaration is erased with it", () => {
-  const result = run(
-    {
-      "package.json": JSON.stringify({ type: "module" }),
-      "main.ts":
-        "declare function dec(...args: unknown[]): any;\n" +
-        "@dec declare class A { @dec x: string }\n" +
-        'console.log("ran:ambient");\n',
-    },
-    "./main.ts",
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe("ran:ambient");
+  const source =
+    "declare function dec(...args: unknown[]): any;\n" +
+    "@dec declare class A { @dec x: string }\n" +
+    'console.log("ran:ambient");\n';
+  expect(runMain(source)).toEqual(["ran:ambient"]);
 });
 
 test.each([

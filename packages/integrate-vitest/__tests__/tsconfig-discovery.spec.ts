@@ -29,7 +29,7 @@ console.log("DECORATOR:" + seen);
 `;
 
 // Prints what the transformer emits for one file, so a spec can assert on the
-// output rather than on a decorator that may not even be valid JavaScript.
+// helper it uses.
 const DUMP = `import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { OxcTransformer } from "@oxc-node/core";
@@ -546,8 +546,8 @@ test("tsconfig paths apply to an importer outside the root config's include", ()
 
 // The split the fallback must keep: the same config whose `paths` now reach
 // `scripts/` for resolution must not compile it. Ownership still decides
-// compiler options (`for_path` is unchanged), so a decorator in `scripts/`
-// fails exactly as it did before the fallback existed.
+// compiler options (`for_path` is unchanged), so a decorator in `scripts/` is a
+// standard one, whatever this config's `experimentalDecorators` says.
 test("compiler options still do not reach a directory the config does not include", () => {
   const root = createProject({
     "package.json": JSON.stringify({ type: "module" }),

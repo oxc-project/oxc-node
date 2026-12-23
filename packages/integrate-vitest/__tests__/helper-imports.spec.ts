@@ -301,13 +301,13 @@ describe("global install (no @oxc-node/core in the project)", () => {
 // from the workspace store, which a bare copy of this directory does not have.
 const hasNativeBinding = readdirSync(CORE).some((name) => name.endsWith(".node"));
 
-// The tag a copy stamps into its helper specifiers is the hash of its own module URL,
+// The tag a copy stamps into its helper specifiers is the hash of its folder's URL,
 // which Node.js realpaths — `/tmp` is `/private/tmp` on macOS — so the same function
 // derives it here to write tagged specifiers into test files.
-const moduleTag = (file: string) =>
+const copyTag = (copy: string) =>
   "c" +
   createHash("sha256")
-    .update(pathToFileURL(realpathSync(file)).href)
+    .update(`${pathToFileURL(realpathSync(copy)).href}/`)
     .digest("hex")
     .slice(0, 12);
 
@@ -344,15 +344,8 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
       pathToFileURL(join(copyB, "register.mjs")).href,
     ];
 
-    // CommonJS specifiers carry the `register.mjs` tag. ESM ones carry the `esm.mjs`
-    // tag under `module.register`, but on Node.js ≥26.2 `register.mjs` serves both
-    // realms through `registerHooks`, so its tag is used there too.
-    const tagA = moduleTag(join(copyA, "register.mjs"));
-    const tagB = moduleTag(join(copyB, "register.mjs"));
-    const [nodeMajor, nodeMinor] = process.versions.node.split(".", 2).map(Number);
-    const syncHooks = nodeMajor > 26 || (nodeMajor === 26 && nodeMinor >= 2);
-    const tagAEsm = moduleTag(join(copyA, syncHooks ? "register.mjs" : "esm.mjs"));
-    const tagBEsm = moduleTag(join(copyB, syncHooks ? "register.mjs" : "esm.mjs"));
+    const tagA = copyTag(copyA);
+    const tagB = copyTag(copyB);
 
     writeFileSync(
       join(root, "entry.cts"),
@@ -373,9 +366,9 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
       join(root, "entry.mts"),
       [
         'import "./emitted.mts";',
-        `import "@oxc-node/core@${tagAEsm}/helpers/defineProperty";`,
+        `import "@oxc-node/core@${tagA}/helpers/defineProperty";`,
         'import "./report-a.mts";',
-        `import "@oxc-node/core@${tagBEsm}/helpers/defineProperty";`,
+        `import "@oxc-node/core@${tagB}/helpers/defineProperty";`,
         'import "./report-b.mts";',
         'import "@oxc-node/core/helpers/defineProperty";',
         'import "./report-u.mts";',

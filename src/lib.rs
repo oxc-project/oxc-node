@@ -23,9 +23,9 @@ use oxc::{
             AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
             BindingRestElement, CallExpression, Class, ClassElement, Declaration, Directive,
-            ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType, IdentifierName,
-            IdentifierReference, ImportDeclarationSpecifier, MemberExpression, ObjectProperty,
-            ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
+            ExportDefaultDeclarationKind, Expression, ForOfStatement, FormalParameter,
+            FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
+            ObjectProperty, ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
             SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
             TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
@@ -39,6 +39,7 @@ use oxc::{
     parser::{ParseOptions, Parser, ParserReturn},
     semantic::{Scoping, SemanticBuilder, SymbolId},
     span::{SPAN, SourceType, Span},
+    str::Ident,
     syntax::{module_record::ModuleRecord, node::NodeId, scope::ScopeFlags},
     transformer::{
         ClassPropertiesOptions, CompilerAssumptions, DecoratorOptions, ES2022Options,
@@ -2768,47 +2769,57 @@ fn glob_importer(
     import_glob::importer_path(src_path, cwd)
 }
 
-/// Writes out the parameter properties of decorated classes, as `tsc` does under
-/// `useDefineForClassFields`: `class A { constructor(public x: T) {} }` becomes
-/// `class A { x; constructor(x: T) { this.x = x; } }`.
+/// Stands for a constructor parameter in the field written for its parameter property. It is
+/// not a valid name, so oxc never takes it for one of the constructor's bindings, which it
+/// renames where a field initializer uses the same name.
+const PARAMETER: &str = "\0";
+
+/// Writes out the parameter properties of decorated classes, in the order `tsc` gives them.
+/// `class A { constructor(public x: T) {} }` becomes
+/// - `class A { x; constructor(x: T) { this.x = x; } }` under `useDefineForClassFields`,
+/// - `class A { x = x; constructor(x: T) {} }` without it, where the initializer is the
+///   parameter: a [`PARAMETER`] that [`NameParameters`] names once oxc has lowered the class.
 ///
-/// oxc does this itself for a class whose fields stay native. Where it lowers the fields,
-/// as it does to every class with standard decorators, it emits only the assignment, and
-/// before the field initializers. An inherited setter or getter-only accessor then sees
-/// the assignment, and the initializers see a value that `tsc` assigns after them. As
-/// written out here, the fields are lowered with the others, ahead of the assignments.
+/// oxc lowers the fields of every class with standard decorators, and then assigns a
+/// parameter property ahead of everything else it moves into the constructor. Under define
+/// semantics `tsc` declares the field first, which hides an inherited accessor, and assigns
+/// it after the field initializers. Under assignment semantics it assigns it after the
+/// callbacks that method decorators pass to `addInitializer`. oxc places a field that way.
 struct ParameterProperties<'a> {
     ast: AstBuilder<'a>,
+    use_define_for_class_fields: bool,
+    /// Whether a [`PARAMETER`] was written.
+    unnamed: bool,
 }
 
 impl<'a> VisitMut<'a> for ParameterProperties<'a> {
     fn visit_class(&mut self, class: &mut Class<'a>) {
         walk_mut::walk_class(self, class);
-        let decorated = !class.decorators.is_empty()
-            || class.body.body.iter().any(|element| element.has_decorator());
-        if !decorated || class.declare {
+        if class.decorators.is_empty()
+            && !class.body.body.iter().any(|element| element.has_decorator())
+        {
             return;
         }
         let derived = class.heritage.is_some();
-        let Some(fields) = class.body.body.iter_mut().find_map(|element| match element {
+        let fields = class.body.body.iter_mut().find_map(|element| match element {
             ClassElement::MethodDefinition(method) if method.kind.is_constructor() => {
                 self.write_out(&mut method.value, derived)
             }
             _ => None,
-        }) else {
-            return;
-        };
-        class.body.body.splice(0..0, fields);
+        });
+        if let Some(fields) = fields {
+            class.body.body.splice(0..0, fields);
+        }
     }
 }
 
 impl<'a> ParameterProperties<'a> {
-    /// Turns the parameter properties of `constructor` into plain parameters and assignments,
-    /// and returns the fields to declare. `None` leaves the constructor to oxc: an overload,
-    /// or a derived class with no `super()` statement at the top level of its body, which
-    /// leaves no place the assignments could go.
+    /// Turns the parameter properties of `constructor` into plain parameters and returns the
+    /// fields to declare. `None` leaves the constructor to oxc: one without a body (an overload
+    /// or an ambient class), or a derived class with no `super()` statement at the top level of
+    /// its body, which leaves no place the assignments could go.
     fn write_out(
-        &self,
+        &mut self,
         constructor: &mut oxc::ast::ast::Function<'a>,
         derived: bool,
     ) -> Option<Vec<ClassElement<'a>>> {
@@ -2833,13 +2844,36 @@ impl<'a> ParameterProperties<'a> {
             param.accessibility = None;
             param.readonly = false;
             param.r#override = false;
+            let value = if self.use_define_for_class_fields {
+                assignments.push(Statement::new_expression_statement(
+                    SPAN,
+                    Expression::new_assignment_expression(
+                        SPAN,
+                        AssignmentOperator::Assign,
+                        AssignmentTarget::new_static_member_expression(
+                            span,
+                            Expression::new_this_expression(span, ast),
+                            IdentifierName::new(SPAN, name, ast),
+                            false,
+                            ast,
+                        ),
+                        Expression::new_identifier(span, name, ast),
+                        ast,
+                    ),
+                    ast,
+                ));
+                None
+            } else {
+                self.unnamed = true;
+                Some(Expression::new_identifier(span, PARAMETER, ast))
+            };
             fields.push(ClassElement::new_property_definition(
                 span,
                 PropertyDefinitionType::PropertyDefinition,
                 [],
                 PropertyKey::new_static_identifier(span, name, ast),
                 None,
-                None,
+                value,
                 false,
                 false,
                 false,
@@ -2847,24 +2881,6 @@ impl<'a> ParameterProperties<'a> {
                 false,
                 false,
                 None,
-                ast,
-            ));
-            let target = AssignmentTarget::from(MemberExpression::new_static_member_expression(
-                span,
-                Expression::new_this_expression(span, ast),
-                IdentifierName::new(SPAN, name, ast),
-                false,
-                ast,
-            ));
-            assignments.push(Statement::new_expression_statement(
-                SPAN,
-                Expression::new_assignment_expression(
-                    SPAN,
-                    AssignmentOperator::Assign,
-                    target,
-                    Expression::new_identifier(span, name, ast),
-                    ast,
-                ),
                 ast,
             ));
         }
@@ -2873,51 +2889,26 @@ impl<'a> ParameterProperties<'a> {
     }
 }
 
-/// Runs the callbacks that method decorators pass to `addInitializer` before the parameter
-/// property assignments, as `tsc` does under `[[Set]]` field semantics. oxc assigns first, so
-/// a callback that defines an accessor for the property on the instance misses the value.
-///
-/// In the statement list that holds `_runInitializers(_init, 5, this)`, oxc puts the
-/// assignments right before that call, or before the call that installs the `#private`
-/// methods if the class has any. The list is the constructor's body, or the `try` block oxc
-/// wraps that body in to lower `using`. Other statements can precede the assignments:
-/// variables oxc declares, and in a derived class everything up to `super()`.
-struct MethodInitializersFirst;
+/// Gives every [`PARAMETER`] the name of the parameter it shares its span with, as oxc left
+/// it. By now the reference is in the constructor's body, which is visited after the parameters.
+#[derive(Default)]
+struct NameParameters<'a>(HashMap<u32, Ident<'a>>);
 
-impl<'a> VisitMut<'a> for MethodInitializersFirst {
-    fn visit_statements(&mut self, statements: &mut oxc::allocator::Vec<'a, Statement<'a>>) {
-        walk_mut::walk_statements(self, statements);
-        let Some(run) = statements.iter().position(runs_method_initializers) else { return };
-        // A statement from the source has a span, so the scan back from the call stops there.
-        let start = statements[..run]
-            .iter()
-            .rposition(|statement| {
-                !matches!(statement, Statement::ExpressionStatement(statement)
-                    if statement.span.is_unspanned())
-            })
-            .map_or(0, |position| position + 1);
-        let assignments = statements[start..run]
-            .iter()
-            .take_while(|statement| {
-                matches!(statement, Statement::ExpressionStatement(statement)
-                    if matches!(statement.expression, Expression::AssignmentExpression(_)))
-            })
-            .count();
-        statements[start..=run].rotate_left(assignments);
+impl<'a> VisitMut<'a> for NameParameters<'a> {
+    fn visit_formal_parameter(&mut self, param: &mut FormalParameter<'a>) {
+        if let Some(ident) = param.pattern.get_binding_identifier() {
+            self.0.insert(ident.span.start, ident.name);
+        }
+        walk_mut::walk_formal_parameter(self, param);
     }
-}
 
-/// Whether `statement` is oxc's `_runInitializers(_init, 5, this)`, where 5 stands for the
-/// extra initializers of instance methods, getters and setters. Only a generated call has
-/// no span.
-fn runs_method_initializers(statement: &Statement<'_>) -> bool {
-    let Statement::ExpressionStatement(statement) = statement else { return false };
-    let Expression::CallExpression(call) = &statement.expression else { return false };
-    call.span.is_unspanned()
-        && matches!(
-            call.arguments.as_slice(),
-            [_, Argument::NumericLiteral(flags), Argument::ThisExpression(_)] if flags.value == 5.0
-        )
+    fn visit_identifier_reference(&mut self, ident: &mut IdentifierReference<'a>) {
+        if ident.name == PARAMETER
+            && let Some(name) = self.0.get(&ident.span.start)
+        {
+            ident.name = *name;
+        }
+    }
 }
 
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
@@ -2939,14 +2930,17 @@ fn transform_program<'a>(
     let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     let legacy_decorators =
         compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
-    // Whether a class can have both standard decorators and parameter properties. A decorator
-    // cannot be written without an `@`, so most files skip the walks.
-    let decorated_parameter_properties = !legacy_decorators
+    let mut unnamed_parameters = false;
+    // A decorator cannot be written without an `@`, so most files skip the walk.
+    if !legacy_decorators
         && program.source_type.is_typescript()
-        && memchr::memchr(b'@', source_str.as_bytes()).is_some();
-    if decorated_parameter_properties && use_define_for_class_fields {
+        && memchr::memchr(b'@', source_str.as_bytes()).is_some()
+    {
         let ast = AstBuilder::from_program(allocator, program);
-        ParameterProperties { ast }.visit_program(program);
+        let mut properties =
+            ParameterProperties { ast, use_define_for_class_fields, unnamed: false };
+        properties.visit_program(program);
+        unnamed_parameters = properties.unnamed;
     }
 
     // `with_enum_eval` pre-computes each enum member's value for the transformer.
@@ -3088,8 +3082,8 @@ fn transform_program<'a>(
         return Err(diagnostics_error("transform", diagnostics.into_vec(), source_str, src_path));
     }
 
-    if decorated_parameter_properties && set_public_class_fields {
-        MethodInitializersFirst.visit_program(program);
+    if unnamed_parameters {
+        NameParameters::default().visit_program(program);
     }
 
     if cts {
@@ -3675,7 +3669,7 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
                 scoping.get_root_binding(name.as_str().into()).is_none()
                     && !scoping
                         .root_unresolved_references()
-                        .contains_key(&oxc::str::Ident::from(name.as_str()))
+                        .contains_key(&Ident::from(name.as_str()))
             })
             .expect("an unused name")
     });
