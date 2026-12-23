@@ -297,6 +297,8 @@ describe("DirWatcher", () => {
       },
       debug: (l) => debug.push(l),
       warn: () => {},
+      // With a fake watch, what a test sees comes from the events it sends.
+      lookEvery: extra.watch ? 0 : undefined,
       ...extra,
     });
     return { w, changes, debug, still };
@@ -434,6 +436,68 @@ describe("DirWatcher", () => {
       // Removed meanwhile: the old stream is gone and the new one starts after it.
       rmSync(join(b, ".."), { recursive: true });
       await until(() => changes.includes(b), "a change for the second folder");
+    } finally {
+      w.close();
+    }
+  });
+
+  test("macOS: changes that no event reports are found by a later look", async () => {
+    const root = temp();
+    const [file, src] = [join(root, "main.ts"), join(root, "src")];
+    writeFileSync(file, "1");
+    mkdirSync(src);
+    const fake = fakeWatch();
+    // The default interval, which `start` turns off for a fake watch.
+    const { w, changes } = start({
+      platform: "darwin",
+      watch: fake.watch,
+      lookEvery: undefined,
+    });
+    try {
+      w.add(file);
+      w.addRoot(src, Infinity);
+      await until(() => fake.open(root).length + fake.open(src).length === 2, "the watches");
+      // Past the look that follows each open. From here on macOS drops every event, as it may when
+      // it is busy: libuv ignores its notice that it did.
+      await new Promise((r) => setTimeout(r, 400));
+      const added = join(src, "new", "a.ts");
+      writeFileSync(file, "22");
+      mkdirSync(join(added, ".."));
+      writeFileSync(added, "1");
+      await until(() => changes.length === 2, "both changes");
+      expect(changes).toEqual([file, added]);
+      // And the next ones, also in the folder made since.
+      rmSync(added);
+      await until(() => changes.length === 3, "the removal");
+      expect(changes[2]).toBe(added);
+    } finally {
+      w.close();
+    }
+  });
+
+  test("macOS: looks that find no change open no watch and report nothing", async () => {
+    const root = temp();
+    const [file, src] = [join(root, "main.ts"), join(root, "src")];
+    writeFileSync(file, "1");
+    mkdirSync(src);
+    writeFileSync(join(src, "a.ts"), "1");
+    const fake = fakeWatch();
+    const { w, changes, debug } = start({ platform: "darwin", watch: fake.watch, lookEvery: 10 });
+    const look = vi.spyOn(w, "look");
+    try {
+      w.add(file);
+      w.add(join(root, "missing", "b.ts"));
+      w.addRoot(src, Infinity);
+      await until(() => fake.opened.length === 2, "the watches");
+      const before = debug.length;
+      await until(() => look.mock.calls.length >= 10, "ten looks");
+      expect(changes).toEqual([]);
+      expect(fake.opened.map((h) => h.closed)).toEqual([false, false]);
+      expect(debug.slice(before)).toEqual([]);
+      w.close();
+      const looks = look.mock.calls.length;
+      await new Promise((r) => setTimeout(r, 100));
+      expect(look.mock.calls).toHaveLength(looks);
     } finally {
       w.close();
     }
@@ -1276,7 +1340,9 @@ describe("DirWatcher", () => {
       "folders replaced again and again open no new watch, and every change is seen",
       async () => {
         const root = temp();
-        const files = Array.from({ length: 40 }, (_, i) => join(root, `m${i}`, "index.ts"));
+        // Not more: `close` closes the watches one by one, and each waits for macOS to start a new
+        // stream for the rest. That takes 0.3 s and more when macOS is busy.
+        const files = Array.from({ length: 10 }, (_, i) => join(root, `m${i}`, "index.ts"));
         for (const f of files) {
           mkdirSync(join(f, ".."));
           writeFileSync(f, "0");
@@ -1833,7 +1899,10 @@ describe("DirWatcher", () => {
         emit(routes, "again");
         await new Promise((r) => setTimeout(r, 100));
         expect(changes).toEqual([]);
-        expect(debug.filter((l) => /^watch .*(?:up|self|again)/.test(l))).toEqual([]);
+        // By their full paths: the random name of the temp folder may hold `up` too.
+        expect(debug.filter((l) => l.startsWith("watch "))).toEqual([
+          `watch ${join(deep, "a.ts")}`,
+        ]);
       } finally {
         w.close();
       }
