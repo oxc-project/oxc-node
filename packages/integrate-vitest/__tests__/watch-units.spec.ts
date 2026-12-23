@@ -488,11 +488,13 @@ describe("DirWatcher", () => {
       w.add(file);
       w.add(join(root, "missing", "b.ts"));
       w.addRoot(src, Infinity);
-      await until(() => fake.opened.length === 2, "the watches");
-      const before = debug.length;
+      // On Windows more than these two: a folder with an 8.3 name is watched under its long one too.
+      await until(() => fake.open(root).length + fake.open(src).length === 2, "the watches");
+      const [opened, before] = [fake.opened.length, debug.length];
       await until(() => look.mock.calls.length >= 10, "ten looks");
       expect(changes).toEqual([]);
-      expect(fake.opened.map((h) => h.closed)).toEqual([false, false]);
+      expect(fake.opened).toHaveLength(opened);
+      expect(fake.opened.filter((h) => h.closed)).toEqual([]);
       expect(debug.slice(before)).toEqual([]);
       w.close();
       const looks = look.mock.calls.length;
@@ -1899,10 +1901,11 @@ describe("DirWatcher", () => {
         emit(routes, "again");
         await new Promise((r) => setTimeout(r, 100));
         expect(changes).toEqual([]);
-        // By their full paths: the random name of the temp folder may hold `up` too.
-        expect(debug.filter((l) => l.startsWith("watch "))).toEqual([
-          `watch ${join(deep, "a.ts")}`,
-        ]);
+        // Only `a.ts`, by the end of its path: the random name of the temp folder may hold `up` too,
+        // and Windows watches the file under its 8.3 name and its long one.
+        const watched = debug.filter((l) => l.startsWith("watch "));
+        expect(watched).not.toEqual([]);
+        expect(watched.filter((l) => !l.endsWith(join("routes", "deep", "a.ts")))).toEqual([]);
       } finally {
         w.close();
       }
