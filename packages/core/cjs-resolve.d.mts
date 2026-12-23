@@ -1,0 +1,45 @@
+import type { TakeWatchDependencies, WatchSink } from "./watch-report.mjs";
+
+/** The caller's binding, such as `import * as binding from "@oxc-node/core"`. */
+export interface CjsResolveBinding {
+  createResolve: (
+    options: { getCurrentDirectory: () => string },
+    specifier: string,
+    context: {
+      conditions: string[];
+      importAttributes: Record<string, string>;
+      parentURL: string;
+    },
+    nextResolve: (url: string) => { url: string },
+  ) => unknown;
+  /** Resolves a runtime helper the compiled code requires, and returns `undefined` for others. */
+  resolveHelper?: (...args: Parameters<ResolveFilename>) => string | undefined;
+  takeWatchDependencies: TakeWatchDependencies;
+  transformsDep: (path: string) => boolean;
+  tsconfigPathCandidates: (cwd: string, parent: string, specifier: string) => string[];
+  /**
+   * Where to report what a resolve read or looked for, such as this thread's `watchSink()`.
+   * The binding records it only after `enableWatchReport()`.
+   */
+  watch?: WatchSink | null;
+}
+
+/** Node.js' `Module._resolveFilename`. */
+export type ResolveFilename = (
+  this: unknown,
+  request: string,
+  parent: unknown,
+  isMain: boolean,
+  options?: unknown,
+) => string;
+
+/**
+ * A `Module._resolveFilename` that finds what an ES module compiled to CommonJS imported:
+ * tsconfig `paths` and `baseUrl`, `./lib.js` that names `lib.ts`, and a TypeScript source
+ * before the compiled output beside it. `resolveFilename` is the one it replaces, and
+ * resolves everything else. The caller installs it, and compiles the files it finds.
+ */
+export declare function createResolveFilename(
+  resolveFilename: ResolveFilename,
+  binding: CjsResolveBinding,
+): ResolveFilename;

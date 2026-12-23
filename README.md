@@ -662,6 +662,41 @@ or `import.meta`): oxc-node does not compile a `.cts` file's module syntax to
 CommonJS the way `tsc` and `tsx` do, and the loader reports an error instead. Rename such a file to `.mts`, or write it
 with `import x = require()` and `export =`. Type-only imports and exports are fine.
 
+## Resolving `require()` in your own loader
+
+A tool that compiles TypeScript to CommonJS in its own loader can resolve `require()` calls as `@oxc-node/core/register` does, with `@oxc-node/core/cjs-resolve`:
+
+```js
+import { readFileSync } from "node:fs";
+import { Module } from "node:module";
+import * as binding from "@oxc-node/core";
+import { createResolveFilename } from "@oxc-node/core/cjs-resolve";
+
+const transformer = new binding.OxcTransformer(process.cwd());
+Module._extensions[".ts"] = (module, filename) =>
+  module._compile(transformer.transform(filename, readFileSync(filename)).source(), filename);
+Module._resolveFilename = createResolveFilename(Module._resolveFilename, binding);
+```
+
+In an ES module [compiled to CommonJS](#es-module-syntax-in-a-commonjs-package), `require("./lib.js")` then finds `lib.ts`, even when an old `lib.js` is next to it, and `paths` and `baseUrl` in `tsconfig.json` work.
+
+- `createResolveFilename` only finds files. Your loader compiles them, as `Module._extensions[".ts"]` does above; they can also be `.tsx`, `.jsx`, `.mts` or `.cts` files.
+- Compiled code can load helpers from `@oxc-node/core/helpers/`. For projects that can't resolve them, pass `resolveHelper`, which returns a helper's path, or `undefined` for any other request. Call the function you replaced in it: `require.resolve()` would call `resolveHelper` again.
+
+  ```js
+  const resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = createResolveFilename(resolveFilename, {
+    ...binding,
+    resolveHelper: (request, parent, isMain) =>
+      request.startsWith("@oxc-node/core/helpers/")
+        ? resolveFilename(request, parent, isMain, { paths: [import.meta.dirname] })
+        : undefined,
+  });
+  ```
+
+- For a watcher (see [Embedding the watcher](#embedding-the-watcher)), call `enableWatchReport()` of your binding first, and pass `watch: watchSink()` too.
+- From CommonJS, `require("@oxc-node/core/cjs-resolve")` works on Node.js 22.12 and later.
+
 ## Importing TypeScript from a tool
 
 A tool that loads a user's config file, such as `eslint.config.ts`, can import
