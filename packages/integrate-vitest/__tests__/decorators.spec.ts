@@ -6,26 +6,26 @@ import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 /**
- * oxc lowers only legacy (`experimentalDecorators`) decorators. No Node.js release parses
- * decorator syntax, so without the option a decorated file used to reach Node.js
- * untouched and fail at the `@` with a bare `SyntaxError: Invalid or unexpected token`
- * (issue #809). The transform now fails with a message that says what to change.
+ * As in `tsc`, a file's tsconfig picks the decorator semantics: legacy ones with
+ * `experimentalDecorators`, standard (TC39) ones without it or without a tsconfig. No
+ * Node.js release parses decorators or `accessor` fields, so both are always lowered.
  */
 
 const CORE = fileURLToPath(new URL("../../core", import.meta.url));
 
-const EXPECTED_ERROR =
-  'decorators require `"experimentalDecorators": true` in a tsconfig.json that includes this file; ' +
-  "standard (TC39) decorators are not supported yet";
-
+// A standard class decorator gets a context as its second argument, a legacy one only the
+// class. Plain JavaScript, so that the same source runs as `.ts` and `.js`.
 const DECORATED = [
-  "function logged(value: unknown, _context: unknown) {",
-  "  return value;",
+  "const seen = [];",
+  "function logged(...args) {",
+  '  seen.push(args[1] === undefined ? "legacy" : `standard ${args[1].kind} ${args[1].name}`);',
   "}",
   "@logged",
   "class Service {}",
-  'console.log("ran:" + new Service().constructor.name);',
+  "console.log(`${seen.join()}:${new Service().constructor.name}`);",
 ].join("\n");
+const STANDARD = "standard class Service:Service";
+const LEGACY = "legacy:Service";
 
 const roots: string[] = [];
 
@@ -58,29 +58,219 @@ function run(files: Record<string, string>, entry: string) {
   });
 }
 
-test.each([
-  ["no tsconfig", {}],
-  ["a tsconfig without experimentalDecorators", { "tsconfig.json": "{}" }],
-])("a decorator with %s fails with an actionable error", (_, extra) => {
-  for (const [entry, pkg] of [
-    ["./main.ts", { type: "module" }],
-    ["./main.ts", {}],
-    ["./main.mts", {}],
-    ["./main.cts", {}],
-  ] as const) {
+describe("standard decorators", () => {
+  test.each([
+    ["no tsconfig", {}],
+    ["a tsconfig without experimentalDecorators", { "tsconfig.json": "{}" }],
+    [
+      "experimentalDecorators: false",
+      { "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: false } }) },
+    ],
+  ])("run with %s", (_, extra) => {
+    for (const [entry, pkg] of [
+      ["./main.ts", { type: "module" }],
+      ["./main.ts", {}],
+      ["./main.mts", {}],
+      ["./main.cts", {}],
+      ["./main.js", { type: "module" }],
+    ] as const) {
+      const result = run(
+        { ...extra, "package.json": JSON.stringify(pkg), [entry.slice(2)]: DECORATED },
+        entry,
+      );
+      const label = `${entry} ${JSON.stringify(pkg)}`;
+      expect(result.status, `${label}\n${result.stderr}`).toBe(0);
+      expect(result.stdout.trim(), label).toBe(STANDARD);
+    }
+  });
+
+  // Covers every kind of decorated element, `addInitializer`, `context.metadata`, class
+  // replacement and undecorated `accessor` fields. EXPECTED is what `tsc` 7.0.2 with
+  // `target: ES2022` emits code for, under both values of `useDefineForClassFields`.
+  const EVERY_KIND = `(Symbol as any).metadata ??= Symbol.for("Symbol.metadata");
+const log: string[] = [];
+const say = (line: string) => log.push(line);
+function trace(_value: unknown, context: any): any {
+  say(\`\${context.kind} \${String(context.name)} static=\${context.static} private=\${context.private}\`);
+}
+function plusOne(_value: undefined, _context: ClassFieldDecoratorContext) {
+  return (initial: number) => initial + 1;
+}
+function shout(method: (this: any, name: string) => string, _context: ClassMethodDecoratorContext) {
+  return function (this: any, name: string) {
+    return method.call(this, name).toUpperCase();
+  };
+}
+function clamp(target: any, _context: ClassAccessorDecoratorContext): any {
+  return {
+    get: target.get,
+    set(this: any, value: number) { target.set.call(this, Math.min(value, 10)); },
+    init: (value: number) => Math.min(value, 10),
+  };
+}
+function bound(_value: unknown, context: ClassMethodDecoratorContext) {
+  context.addInitializer(function (this: any) { this[context.name] = this[context.name].bind(this); });
+}
+function meta(_value: unknown, context: any) {
+  (context.metadata.keys ??= []).push(String(context.name));
+}
+function tag<T extends new (...args: any[]) => object>(target: T, context: ClassDecoratorContext<T>) {
+  context.addInitializer(function (this: any) { say(\`init replaced=\${this !== target}\`); });
+  return class extends target { tagged = true; };
+}
+@tag
+class Service {
+  @trace static count = 1;
+  @trace #secret = 41;
+  @plusOne value: number = 1;
+  @trace untouched?: string;
+  @clamp accessor level = 99;
+  accessor plain = "p";
+  static self = Service;
+  label = "svc";
+  @shout greet(name: string) { return \`hi \${name}\`; }
+  @bound @meta who() { return this.label; }
+  @trace get secret() { return this.#secret; }
+  @trace set secret(value: number) { this.#secret = value; }
+}
+const service = new Service() as any;
+say(\`value=\${service.value} level=\${service.level} plain=\${service.plain} tagged=\${service.tagged}\`);
+service.level = 50;
+service.secret = 7;
+say(\`level=\${service.level} secret=\${service.secret} greet=\${service.greet("bob")}\`);
+const { who } = service;
+say(\`who=\${who()} self=\${Service.self === Service} metadata=\${(Service as any)[(Symbol as any).metadata].keys}\`);
+say(\`own untouched=\${Object.hasOwn(service, "untouched")}\`);
+const Anonymous = @trace class {};
+say(\`anonymous=\${Anonymous.name}\`);
+console.log(log.join("\\n"));
+export {};
+`;
+  const EXPECTED = [
+    "getter secret static=false private=false",
+    "setter secret static=false private=false",
+    "field count static=true private=false",
+    "field #secret static=false private=true",
+    "field untouched static=false private=false",
+    "init replaced=true",
+    "value=2 level=10 plain=p tagged=true",
+    "level=10 secret=7 greet=HI BOB",
+    "who=svc self=true metadata=who",
+    "own untouched=true",
+    "class Anonymous static=undefined private=undefined",
+    "anonymous=Anonymous",
+  ];
+
+  test.each([true, false])(
+    "every kind runs as tsc compiles it with useDefineForClassFields: %s",
+    (useDefineForClassFields) => {
+      const result = run(
+        {
+          "package.json": JSON.stringify({ type: "module" }),
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { target: "ES2022", useDefineForClassFields },
+          }),
+          "main.ts": EVERY_KIND,
+        },
+        "./main.ts",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim().split("\n")).toEqual(EXPECTED);
+    },
+  );
+
+  test("an accessor field runs in a file without decorators", () => {
     const result = run(
-      { ...extra, "package.json": JSON.stringify(pkg), [entry.slice(2)]: DECORATED },
-      entry,
+      {
+        "package.json": JSON.stringify({ type: "module" }),
+        "main.ts": [
+          "class Box { accessor size = 1; static accessor count = 2; }",
+          "const box = new Box();",
+          "box.size += 1;",
+          'console.log(`size=${box.size} count=${Box.count} own=${Object.hasOwn(box, "size")}`);',
+        ].join("\n"),
+      },
+      "./main.ts",
     );
-    expect(result.status, `${entry} ${JSON.stringify(pkg)}`).not.toBe(0);
-    expect(result.stderr, `${entry} ${JSON.stringify(pkg)}`).toContain(EXPECTED_ERROR);
-    expect(result.stderr, `${entry} ${JSON.stringify(pkg)}`).not.toContain(
-      "Invalid or unexpected token",
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("size=2 count=2 own=false");
+  });
+
+  test("an undecorated class beside a decorated one stays native", () => {
+    const result = run(
+      {
+        "package.json": JSON.stringify({ type: "module" }),
+        "main.ts": [
+          DECORATED,
+          "class Plain { #step = 1; get step() { return this.#step; } }",
+          'console.log("native:" + Plain.toString().includes("#step = 1"));',
+        ].join("\n"),
+      },
+      "./main.ts",
     );
-  }
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual([STANDARD, "native:true"]);
+  });
+
+  // The lowering turns `class A {}` into a binding that is assigned again, so the exports
+  // must see the decorated class however the file is compiled.
+  const REPLACED = [
+    "function replace(_target: any, context: ClassDecoratorContext): any {",
+    "  return { [context.name!]: class { static replaced = true; } }[context.name!];",
+    "}",
+    "export @replace class Before {}",
+    "@replace export class After {}",
+    "@replace class Listed {}",
+    "export { Listed as Renamed };",
+    "export default @replace class Default {}",
+  ].join("\n");
+  const PRINT =
+    "console.log([m.Before, m.After, m.Renamed, m.default].map((c: any) => `${c.name}=${c.replaced}`).join());";
+  const REPLACED_EXPORTS = "Before=true,After=true,Listed=true,Default=true";
+
+  test.each([
+    ["an ES module", { type: "module" }, 'import * as m from "./lib.ts";'],
+    ["a file compiled to CommonJS", {}, 'const m = require("./lib.ts");'],
+    [
+      "the importer",
+      { type: "module" },
+      'import { createImporter } from "@oxc-node/core/importer";\n' +
+        'const m = await createImporter(import.meta.url).import<any>("./lib.ts");',
+    ],
+  ])("%s exports the class a decorator returns", (_, pkg, load) => {
+    const result = run(
+      {
+        "package.json": JSON.stringify(pkg),
+        "tsconfig.json": JSON.stringify({ compilerOptions: { module: "nodenext" } }),
+        "lib.ts": REPLACED,
+        "main.ts": `${load}\n${PRINT}`,
+      },
+      "./main.ts",
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe(REPLACED_EXPORTS);
+  });
+
+  test("a parameter decorator fails and names experimentalDecorators", () => {
+    // Standard decorators have no parameter form: `tsc` reports TS1206.
+    const result = run(
+      {
+        "package.json": JSON.stringify({ type: "module" }),
+        "main.ts":
+          "function inject(..._args: any[]) {}\n" +
+          "class Service { constructor(@inject dep: string) {} }\n" +
+          "console.log(Service.name);\n",
+      },
+      "./main.ts",
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Failed to transform");
+    expect(result.stderr).toContain("Decorators are not valid here.");
+    expect(result.stderr).toContain("Parameter decorators require `experimentalDecorators`");
+  });
 });
 
-test("a decorator with experimentalDecorators still runs", () => {
+test("a decorator with experimentalDecorators is a legacy one", () => {
   const result = run(
     {
       "package.json": JSON.stringify({ type: "module" }),
@@ -90,10 +280,10 @@ test("a decorator with experimentalDecorators still runs", () => {
     "./main.ts",
   );
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe("ran:Service");
+  expect(result.stdout.trim()).toBe(LEGACY);
 });
 
-test("an @ outside a decorator does not trip the check", () => {
+test("an @ outside a decorator is left alone", () => {
   const result = run(
     {
       "package.json": JSON.stringify({ type: "module" }),
@@ -120,22 +310,20 @@ test("a decorator on an ambient declaration is erased with it", () => {
   expect(result.stdout.trim()).toBe("ran:ambient");
 });
 
-test("a decorated JavaScript file names allowJs too, and runs once it is set", () => {
+test("experimentalDecorators reaches a JavaScript file only with allowJs", () => {
   const files = (compilerOptions: Record<string, unknown>) => ({
     "package.json": JSON.stringify({ type: "module" }),
     "tsconfig.json": JSON.stringify({ compilerOptions }),
-    "main.js": DECORATED.replace("(value: unknown, _context: unknown)", "(value)"),
+    "main.js": DECORATED,
   });
 
-  const rejected = run(files({ experimentalDecorators: true }), "./main.js");
-  expect(rejected.status).not.toBe(0);
-  expect(rejected.stderr).toContain(
-    'decorators require `"experimentalDecorators": true` and `"allowJs": true` in a tsconfig.json that includes this file',
-  );
+  const unclaimed = run(files({ experimentalDecorators: true }), "./main.js");
+  expect(unclaimed.status, unclaimed.stderr).toBe(0);
+  expect(unclaimed.stdout.trim()).toBe(STANDARD);
 
-  const ran = run(files({ experimentalDecorators: true, allowJs: true }), "./main.js");
-  expect(ran.status, ran.stderr).toBe(0);
-  expect(ran.stdout.trim()).toBe("ran:Service");
+  const claimed = run(files({ experimentalDecorators: true, allowJs: true }), "./main.js");
+  expect(claimed.status, claimed.stderr).toBe(0);
+  expect(claimed.stdout.trim()).toBe(LEGACY);
 });
 
 test("a declaration file is erased whole, decorators included", () => {

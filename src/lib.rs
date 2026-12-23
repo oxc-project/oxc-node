@@ -22,11 +22,10 @@ use oxc::{
             Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
             AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
-            BindingRestElement, CallExpression, Class, Declaration, Decorator, Directive,
+            BindingRestElement, CallExpression, Declaration, Directive,
             ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType,
             IdentifierReference, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind,
-            Program, SimpleAssignmentTarget, Statement, StringLiteral, TSExternalModuleDeclaration,
-            TSGlobalDeclaration, TSModuleReference, TSNamespaceDeclaration,
+            Program, SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
             TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
@@ -2784,24 +2783,6 @@ fn transform_program<'a>(
     mut module_runner: Option<&mut ModuleRunner>,
     glob_importer: Option<String>,
 ) -> Result<Output> {
-    let legacy_decorators =
-        compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
-    if !legacy_decorators && has_decorator(program, source_str) {
-        // A tsconfig only claims JavaScript files with `allowJs` (see
-        // `TsconfigSource::for_importer`), so `experimentalDecorators` alone never reaches one.
-        let allow_js =
-            if program.source_type.is_javascript() { " and `\"allowJs\": true`" } else { "" };
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!(
-                "Failed to transform {}: decorators require `\"experimentalDecorators\": true`\
-                 {allow_js} in a tsconfig.json that includes this file; standard (TC39) \
-                 decorators are not supported yet",
-                src_path.display()
-            ),
-        ));
-    }
-
     // `with_enum_eval` pre-computes each enum member's value for the transformer.
     // Without it, a member that initializes another member (e.g. `Default = Theme.Light`)
     // emits a reverse mapping `Theme[Theme["Default"] = Theme.Light] = "Default"` that
@@ -2822,7 +2803,8 @@ fn transform_program<'a>(
     // Every Node.js release with `module.register()` runs class fields, `#private` members
     // and static blocks natively, so they are only lowered where the emitted class has to
     // differ from the source: `[[Set]]` field semantics, and legacy decorators, which are
-    // applied to the lowered class.
+    // applied to the lowered class. Standard decorators need no entry here: oxc lowers the
+    // classes that use them and leaves the others native.
     let lower_class_features = set_public_class_fields || legacy_decorators;
     let TransformerReturn { diagnostics, scoping, .. } = Transformer::new(
         allocator,
@@ -2831,9 +2813,10 @@ fn transform_program<'a>(
             assumptions: CompilerAssumptions { set_public_class_fields, ..Default::default() },
             decorator: DecoratorOptions {
                 legacy: legacy_decorators,
-                // Read only without `legacy`, where decorators were rejected above. `None` follows
-                // `env`, which has no target, so `accessor` stays as written there.
-                lower: None,
+                // Read only without `legacy`: lowers standard (TC39) decorators and `accessor`
+                // fields, which no Node.js release parses. `None` would follow `env`, which has
+                // no target here, and leave both as written.
+                lower: Some(true),
                 emit_decorator_metadata: compiler_options
                     .and_then(|c| c.emit_decorator_metadata)
                     .unwrap_or(false),
@@ -5879,59 +5862,6 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
     (resolver, tsconfig_source)
 }
 
-/// Whether `program` contains a decorator that survives type stripping.
-///
-/// oxc lowers only legacy (`experimentalDecorators`) decorators; without that option it
-/// emits them untouched, and no Node.js release parses decorator syntax, so the file
-/// would fail at the `@` with a bare `SyntaxError: Invalid or unexpected token`. Finding
-/// one lets the transform say what to change instead. A decorator cannot be written
-/// without an `@`, so most files are ruled out by one `memchr` pass and never walked.
-///
-/// Ambient declarations (`declare class`, and anything inside `declare namespace`,
-/// `declare module "x"` or `declare global`) are erased whole, decorators included, and
-/// `tsc` accepts decorators there without `experimentalDecorators`, so they are skipped.
-fn has_decorator(program: &Program<'_>, source: &str) -> bool {
-    struct DecoratorFinder(bool);
-
-    impl<'a> Visit<'a> for DecoratorFinder {
-        fn visit_decorator(&mut self, _decorator: &Decorator<'a>) {
-            self.0 = true;
-        }
-
-        fn visit_class(&mut self, class: &Class<'a>) {
-            if !class.declare {
-                walk::walk_class(self, class);
-            }
-        }
-
-        fn visit_ts_namespace_declaration(&mut self, namespace: &TSNamespaceDeclaration<'a>) {
-            if !namespace.declare {
-                walk::walk_ts_namespace_declaration(self, namespace);
-            }
-        }
-
-        // `module "x" {}` and `global {}` are only valid in an ambient context, so they
-        // are erased whether or not they carry `declare` themselves.
-        fn visit_ts_external_module_declaration(
-            &mut self,
-            _module: &TSExternalModuleDeclaration<'a>,
-        ) {
-        }
-
-        fn visit_ts_global_declaration(&mut self, _global: &TSGlobalDeclaration<'a>) {}
-    }
-
-    // A declaration file is ambient throughout, `declare` or not, and emits nothing.
-    if program.source_type.is_typescript_definition()
-        || memchr::memchr(b'@', source.as_bytes()).is_none()
-    {
-        return false;
-    }
-    let mut finder = DecoratorFinder(false);
-    finder.visit_program(program);
-    finder.0
-}
-
 /// `Failed to parse <path>` or `Failed to transform <path>`, with the report of [`join_errors`].
 fn diagnostics_error(action: &str, errors: Vec<OxcDiagnostic>, source: &str, path: &Path) -> Error {
     let report = join_errors(errors, source, path);
@@ -6396,49 +6326,6 @@ mod tests {
     // The Windows `file:` URL matrix lives with the module in
     // windows_file_url.rs; what remains here is the platform behavior this
     // file owns.
-
-    fn parses_with_decorator(source: &str) -> bool {
-        parses_with_decorator_as(source, SourceType::ts())
-    }
-
-    fn parses_with_decorator_as(source: &str, source_type: SourceType) -> bool {
-        let allocator = Allocator::default();
-        let ret = Parser::new(&allocator, source, source_type).parse();
-        assert!(ret.diagnostics.is_empty(), "{source:?} should parse");
-        has_decorator(&ret.program, source)
-    }
-
-    #[test]
-    fn has_decorator_finds_every_decorator_position() {
-        assert!(parses_with_decorator("@dec class A {}"));
-        assert!(parses_with_decorator("export default @dec class {}"));
-        assert!(parses_with_decorator("class A { @dec method() {} }"));
-        assert!(parses_with_decorator("class A { @dec accessor x = 1; }"));
-        assert!(parses_with_decorator("class A { constructor(@inject x: number) {} }"));
-        assert!(parses_with_decorator("const A = class { @dec static y = 1; };"));
-    }
-
-    #[test]
-    fn has_decorator_ignores_an_at_sign_outside_decorators() {
-        assert!(!parses_with_decorator("class A {}"));
-        assert!(!parses_with_decorator("/** @deprecated */ class A {}"));
-        assert!(!parses_with_decorator("const email = \"a@b.c\";"));
-        assert!(!parses_with_decorator("const t = `@${1}`; // @ts-ignore"));
-    }
-
-    #[test]
-    fn has_decorator_skips_ambient_declarations() {
-        assert!(!parses_with_decorator("@dec declare class A { @dec x: string }"));
-        assert!(!parses_with_decorator("export @dec declare class A {}"));
-        assert!(!parses_with_decorator("declare namespace N { @dec class A { @dec x: string } }"));
-        assert!(!parses_with_decorator("declare module \"m\" { @dec class A {} }"));
-        assert!(!parses_with_decorator("declare global { @dec class A {} }"));
-        // Only the ambient part is skipped.
-        assert!(parses_with_decorator("@dec declare class A {}\n@dec class B {}"));
-        assert!(parses_with_decorator("namespace N { @dec class A {} }"));
-        // Everything in a declaration file is ambient, `declare` or not.
-        assert!(!parses_with_decorator_as("export @dec class A {}", SourceType::d_ts()));
-    }
 
     // Expected strings below are what Node's `pathToFileURL` writes for the
     // same path (issue #837).
