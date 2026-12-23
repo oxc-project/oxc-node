@@ -21,43 +21,31 @@ use oxc::{
     allocator::{Allocator, TakeIn},
     ast::{
         ast::{
-            Argument, ArrayExpressionElement, ArrowFunctionBody, CallExpression, Expression,
-            ImportMeta, ObjectPropertyKind, Program, Statement,
+            Argument, ArrayExpressionElement, CallExpression, Expression, ImportMeta,
+            ObjectPropertyKind, Program,
         },
         builder::AstBuilder,
     },
     ast_visit::{VisitMut, walk_mut},
     semantic::Scoping,
-    span::{GetSpan, Span},
+    span::GetSpanMut,
 };
 
 use globstar::{CompileOptions, Glob};
 
 use crate::{
     EXACT_FILE, JS_EXTENSIONS, WatchGlob, WatchGlobRoot, encode_file_url_path, file_url_to_path,
-    generated_expression, has_module_declaration, parse_generated_module, report_watch_globs,
-    scheme_len,
+    generated_expression, has_module_declaration, parse_generated_module, scheme_len,
 };
 
 /// The prefix of the names eager imports bind, as in Vite.
 const NAME_PREFIX: &str = "__vite_glob_";
 
 /// Expand every glob call in `program`, the importer's syntax tree after the TypeScript
-/// transform, and record the calls for the watch parent. A call that cannot expand throws
+/// transform, and return the calls for the watch parent. A call that cannot expand throws
 /// when it runs ([`Expander::throw`]). `source` is the importer's source, `importer` is
 /// [`importer_path`]'s, and `scoping` the transformer's.
 pub(crate) fn expand<'a>(
-    allocator: &'a Allocator,
-    importer: &str,
-    program: &mut Program<'a>,
-    scoping: &Scoping,
-    source: &str,
-) {
-    report_watch_globs(expand_calls(allocator, importer, program, scoping, source));
-}
-
-/// [`expand`], returning the watch entries instead of recording them.
-fn expand_calls<'a>(
     allocator: &'a Allocator,
     importer: &str,
     program: &mut Program<'a>,
@@ -144,27 +132,18 @@ struct Expander<'a, 'i> {
 
 impl<'a> VisitMut<'a> for Expander<'a, '_> {
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
-        if let Expression::CallExpression(call) = expression {
-            if is_glob_call(call, self.source) {
-                match self.expand_call(call, Form::Map) {
-                    Ok(replacement) => *expression = replacement,
-                    Err(errors) => self.throw(call, &errors),
-                }
-                return;
+        if self.replace(expression, Form::Map) {
+            return;
+        }
+        if let Expression::CallExpression(call) = expression
+            && let Some(form) = keys_or_values(call)
+            && let Some(glob) = call.arguments.first_mut().and_then(Argument::as_expression_mut)
+            && self.replace(glob, form)
+        {
+            for argument in call.arguments.iter_mut().skip(1) {
+                self.visit_argument(argument);
             }
-            if let Some(form) = keys_or_values(call)
-                && let Some(Argument::CallExpression(glob)) = call.arguments.first_mut()
-                && is_glob_call(glob, self.source)
-            {
-                match self.expand_call(glob, form) {
-                    Ok(replacement) => call.arguments[0] = Argument::from(replacement),
-                    Err(errors) => self.throw(glob, &errors),
-                }
-                for argument in call.arguments.iter_mut().skip(1) {
-                    self.visit_argument(argument);
-                }
-                return;
-            }
+            return;
         }
         walk_mut::walk_expression(self, expression);
     }
@@ -203,47 +182,52 @@ fn keys_or_values(call: &CallExpression<'_>) -> Option<Form> {
 }
 
 impl<'a> Expander<'a, '_> {
-    /// Make a call that cannot expand throw `errors`. Without this pass such a call throws
+    /// Replace `expression` if it is a glob call that can expand, and tell whether it did. One
+    /// that cannot now throws and is no glob call any more: the walk goes on into its arguments.
+    fn replace(&mut self, expression: &mut Expression<'a>, form: Form) -> bool {
+        let Expression::CallExpression(call) = expression else { return false };
+        if !is_glob_call(call, self.source) {
+            return false;
+        }
+        match self.expand_call(call, form) {
+            Ok(replacement) => {
+                *expression = replacement;
+                true
+            }
+            Err(error) => {
+                self.throw(call, &error);
+                false
+            }
+        }
+    }
+
+    /// Make a call that cannot expand throw `error`. Without this pass such a call throws
     /// too, as `import.meta.glob` is undefined, so a file that never runs it, or that tests
     /// for `import.meta.glob` first, still works. The arguments stay: they run first, and
     /// hold the names, `await` and glob calls of the code around them.
-    fn throw(&mut self, call: &mut CallExpression<'a>, errors: &[String]) {
-        // Two arguments can have the same error.
-        let mut lines: Vec<&str> = Vec::new();
-        for error in errors {
-            if !lines.contains(&error.as_str()) {
-                lines.push(error);
-            }
-        }
-        let message = json(&lines.join("\n"));
+    fn throw(&self, call: &mut CallExpression<'a>, error: &str) {
         let mut callee = generated_expression(
             &self.ast,
-            &format!("() => {{ throw new TypeError({message}); }}"),
+            &format!("() => {{ throw new TypeError({}); }}", json(error)),
         );
         // The stack has two frames in the lines of this function: its `throw`, and its `}`,
         // where the code around the call calls it. They take the place of the name `glob`,
         // where Node.js reports a missing function: the `throw` its start and the `}` its
         // end, as the output has no mapping for a place that repeats.
-        let name_end = call.callee.span().end;
-        if let Expression::ArrowFunctionExpression(function) = &mut callee
-            && let ArrowFunctionBody::FunctionBody(body) = &mut function.body
-            && let Some(Statement::ThrowStatement(statement)) = body.statements.first_mut()
-        {
-            statement.span = Span::new(name_end - "glob".len() as u32, name_end);
-            body.span = Span::new(call.span.start, name_end);
-        }
+        let Expression::StaticMemberExpression(member) = &call.callee else { unreachable!() };
+        let Expression::ArrowFunctionExpression(function) = &mut callee else { unreachable!() };
+        let Some(body) = function.get_function_body_mut() else { unreachable!() };
+        *body.statements[0].span_mut() = member.property.span;
+        body.span = member.span;
         call.callee = callee;
-        for argument in &mut call.arguments {
-            self.visit_argument(argument);
-        }
     }
 
-    /// The replacement for one glob call, or every error in it.
+    /// The replacement for one glob call, or its first error.
     fn expand_call(
         &mut self,
         call: &CallExpression<'a>,
         form: Form,
-    ) -> Result<Expression<'a>, Vec<String>> {
+    ) -> Result<Expression<'a>, String> {
         let index = self.calls;
         self.calls += 1;
         let GlobCall { patterns, options } = parse_call(call)?;
@@ -421,45 +405,30 @@ const NOT_STATIC: &str = "Unable to parse the glob options as the value is not s
 const NO_ROOT: &str = "has no project root";
 const NO_ALIASES: &str = "resolves no aliases in globs";
 
-/// The patterns and options of a glob call, or every error in them.
-fn parse_call(call: &CallExpression<'_>) -> Result<GlobCall, Vec<String>> {
+/// The patterns and options of a glob call, or the first error in them, as in Vite.
+fn parse_call(call: &CallExpression<'_>) -> Result<GlobCall, String> {
     let count = call.arguments.len();
     if !(1..=2).contains(&count) {
-        return Err(vec![syntax_error(&format!("Expected 1-2 arguments, but got {count}"))]);
+        return Err(syntax_error(&format!("Expected 1-2 arguments, but got {count}")));
     }
-    let mut errors = Vec::new();
-    let mut patterns = Vec::new();
-    let mut pattern = |expression: Option<&Expression<'_>>| match expression {
-        Some(expression) => match pattern_literal(expression) {
-            Ok(found) => patterns.push(found),
-            Err(error) => errors.push(error),
-        },
-        // A spread element.
-        None => errors.push(syntax_error(NOT_LITERAL)),
+    let patterns = match &call.arguments[0] {
+        Argument::ArrayExpression(array) => array
+            .elements
+            .iter()
+            // A hole.
+            .filter(|element| !matches!(element, ArrayExpressionElement::Elision(_)))
+            .map(|element| pattern_literal(element.as_expression()))
+            .collect::<Result<Vec<_>, _>>()?,
+        argument => vec![pattern_literal(argument.as_expression())?],
     };
-    match &call.arguments[0] {
-        Argument::ArrayExpression(array) => {
-            for element in &array.elements {
-                // A hole.
-                if matches!(element, ArrayExpressionElement::Elision(_)) {
-                    continue;
-                }
-                pattern(element.as_expression());
-            }
-        }
-        argument => pattern(argument.as_expression()),
-    }
-    let options = match call.arguments.get(1) {
-        Some(argument) => parse_options(argument, &mut errors),
-        None => GlobOptions::default(),
-    };
+    let options = call.arguments.get(1).map(parse_options).transpose()?.unwrap_or_default();
     if let Some(base) = &options.base {
         if base.starts_with('!') {
-            errors.push("Option \"base\" cannot start with \"!\"".to_owned());
-        } else if base.starts_with('/') {
-            errors.push(invalid_glob(base, NO_ROOT));
-        } else if !is_relative(base) {
-            errors.push(invalid_glob(base, NO_ALIASES));
+            return Err("Option \"base\" cannot start with \"!\"".to_owned());
+        }
+        if !is_relative(base) {
+            let reason = if base.starts_with('/') { NO_ROOT } else { NO_ALIASES };
+            return Err(invalid_glob(base, reason));
         }
     }
     for glob in &patterns {
@@ -474,17 +443,19 @@ fn parse_call(call: &CallExpression<'_>) -> Result<GlobCall, Vec<String>> {
         // Vite resolves these from its root; a positive `**` there walks from `/`.
         let reason =
             if body.starts_with('/') || body.starts_with("**") { NO_ROOT } else { NO_ALIASES };
-        errors.push(invalid_glob(glob, reason));
+        return Err(invalid_glob(glob, reason));
     }
-    if errors.is_empty() { Ok(GlobCall { patterns, options }) } else { Err(errors) }
+    Ok(GlobCall { patterns, options })
 }
 
 fn is_relative(path: &str) -> bool {
     path.starts_with("./") || path.starts_with("../")
 }
 
-/// A pattern: a string, or a template without expressions, by its raw text.
-fn pattern_literal(expression: &Expression<'_>) -> Result<String, String> {
+/// A pattern: a string, or a template without expressions, by its raw text. `None` is a
+/// spread.
+fn pattern_literal(expression: Option<&Expression<'_>>) -> Result<String, String> {
+    let Some(expression) = expression else { return Err(syntax_error(NOT_LITERAL)) };
     match expression {
         Expression::StringLiteral(string) => match string.value.as_str() {
             Some(value) => Ok(value.to_owned()),
@@ -543,42 +514,31 @@ impl Literal {
 }
 
 /// The options object of a glob call. Vite evaluates it; this reads literals only.
-fn parse_options(argument: &Argument<'_>, errors: &mut Vec<String>) -> GlobOptions {
-    let mut options = GlobOptions::default();
+fn parse_options(argument: &Argument<'_>) -> Result<GlobOptions, String> {
     let Argument::ObjectExpression(object) = argument else {
-        errors.push(syntax_error("Expected the second argument to be an object literal"));
-        return options;
+        return Err(syntax_error("Expected the second argument to be an object literal"));
     };
+    let mut options = GlobOptions::default();
     for property in &object.properties {
-        // A spread, a method, a getter or a setter.
+        // A spread.
         let ObjectPropertyKind::ObjectProperty(property) = property else {
-            errors.push(NOT_STATIC.to_owned());
-            continue;
+            return Err(NOT_STATIC.to_owned());
         };
         // A computed key has no literal name.
         let name = property.key.literal_name().filter(|_| !property.shorthand);
-        let Some(key) = name.as_ref().and_then(|name| name.as_str()) else {
-            errors.push(NOT_STATIC.to_owned());
-            continue;
-        };
+        let key = name.as_ref().and_then(|name| name.as_str()).ok_or(NOT_STATIC)?;
         if key == "query" || key == "as" {
-            errors.push(format!(
+            return Err(format!(
                 "Glob option \"{key}\" is not supported: Node.js loads each matched file as a \
                  module, without import queries"
             ));
-            continue;
         }
-        let Some(value) = Literal::of(&property.value) else {
-            errors.push(NOT_STATIC.to_owned());
-            continue;
-        };
+        // A method, a getter or a setter has a function.
+        let value = Literal::of(&property.value).ok_or(NOT_STATIC)?;
         let expected = match key {
             "eager" | "exhaustive" | "caseSensitive" => "boolean",
             "import" | "base" => "string",
-            _ => {
-                errors.push(format!("Unknown glob option \"{key}\""));
-                continue;
-            }
+            _ => return Err(format!("Unknown glob option \"{key}\"")),
         };
         match (key, value) {
             ("eager", Literal::Boolean(value)) => options.eager = value,
@@ -586,13 +546,15 @@ fn parse_options(argument: &Argument<'_>, errors: &mut Vec<String>) -> GlobOptio
             ("caseSensitive", Literal::Boolean(value)) => options.nocase = !value,
             ("import", Literal::String(value)) => options.import = Some(value),
             ("base", Literal::String(value)) => options.base = Some(value),
-            (_, value) => errors.push(format!(
-                "Expected glob option \"{key}\" to be of type {expected}, but got {}",
-                value.type_name()
-            )),
+            (_, value) => {
+                return Err(format!(
+                    "Expected glob option \"{key}\" to be of type {expected}, but got {}",
+                    value.type_name()
+                ));
+            }
         }
     }
-    options
+    Ok(options)
 }
 
 /// The importer as an absolute, normalized path with `/`, or `None` when `src_path` is
@@ -1290,7 +1252,7 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let importer = importer_path(Path::new(importer), None).unwrap();
         let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
-        let globs = expand_calls(&allocator, &importer, &mut program, &scoping, source);
+        let globs = expand(&allocator, &importer, &mut program, &scoping, source);
         (Codegen::new().build(&program).code, globs)
     }
 
@@ -1323,18 +1285,13 @@ mod tests {
             .collect()
     }
 
-    /// The errors that the glob calls in `source` throw, in source order.
-    fn errors(source: &str) -> Vec<String> {
+    /// The error that the glob call in `source` throws.
+    fn error(source: &str) -> String {
         let importer = if cfg!(windows) { "C:/app/main.mjs" } else { "/app/main.mjs" };
         let code = code(importer, source);
-        let thrown = code.split("throw new TypeError(").skip(1);
-        thrown
-            .flat_map(|rest| {
-                let (literal, _) = rest.split_once(");\n").unwrap();
-                let message: String = serde_json::from_str(literal).unwrap();
-                message.lines().map(str::to_owned).collect::<Vec<_>>()
-            })
-            .collect()
+        let (_, thrown) = code.split_once("throw new TypeError(").unwrap();
+        let (literal, _) = thrown.split_once(");\n").unwrap();
+        serde_json::from_str(literal).unwrap()
     }
 
     /// The whole transform, with the pass on, as the `pirates` hook runs it.
@@ -1387,74 +1344,23 @@ mod tests {
         assert_eq!(code(&main, text), text);
     }
 
-    // Vite's `parse.spec.ts` negatives, and oxc-node's own: every error of a call, each once.
+    // Vite's `parse.spec.ts` negatives, and oxc-node's own.
     #[test]
     fn rejects_what_vite_rejects() {
-        let args =
-            |n: usize| format!("Invalid glob import syntax: Expected 1-2 arguments, but got {n}");
-        assert_eq!(errors("import.meta.glob();"), [args(0)]);
-        assert_eq!(errors("import.meta.glob('./a', {}, {});"), [args(3)]);
-        let literals = "Invalid glob import syntax: Could only use literals";
-        for source in [
-            "import.meta.glob(hey);",
-            "import.meta.glob([hey]);",
-            "import.meta.glob(['./a', hey, you]);",
-            "import.meta.glob(...hey);",
-            "import.meta.glob(['./a', ...hey]);",
-        ] {
-            assert_eq!(errors(source), [literals], "{source}");
-        }
-        assert_eq!(
-            errors("import.meta.glob(`./${hey}`);"),
-            [
-                "Invalid glob import syntax: Expected glob to be a string, but got dynamic template literal"
-            ]
-        );
-        let kind = |kind: &str| {
-            format!("Invalid glob import syntax: Expected glob to be a string, but got \"{kind}\"")
+        let syntax = |message: &str| format!("Invalid glob import syntax: {message}");
+        let literals = syntax("Could only use literals");
+        let kind = |kind: &str| syntax(&format!("Expected glob to be a string, but got {kind}"));
+        let object = syntax("Expected the second argument to be an object literal");
+        let not_static = "Unable to parse the glob options as the value is not static".to_owned();
+        let expected = |key: &str, kinds: &str| {
+            format!("Expected glob option \"{key}\" to be of type {kinds}")
         };
-        assert_eq!(errors("import.meta.glob(1);"), [kind("number")]);
-        assert_eq!(
-            errors("import.meta.glob([true, 1n, null, true, /x/]);"),
-            [kind("boolean"), kind("bigint"), kind("object")]
-        );
-        let object =
-            "Invalid glob import syntax: Expected the second argument to be an object literal";
-        assert_eq!(errors("import.meta.glob('./a', hey);"), [object]);
-        assert_eq!(errors("import.meta.glob('./a', []);"), [object]);
-        assert_eq!(errors("import.meta.glob('./a', { hey: 1 });"), ["Unknown glob option \"hey\""]);
-        let not_static = "Unable to parse the glob options as the value is not static";
-        for option in
-            ["import: hey", "...o", "[k]: 1", "eager", "base() {}", "get x() { return 1 }"]
-        {
-            let source = format!("import.meta.glob('./a', {{ {option} }});");
-            assert_eq!(errors(&source), [not_static], "{source}");
-        }
-        assert_eq!(
-            errors(
-                "import.meta.glob('./a', { eager: 123, import: true, base: 1, caseSensitive: 'no' });"
-            ),
-            [
-                "Expected glob option \"eager\" to be of type boolean, but got number",
-                "Expected glob option \"import\" to be of type string, but got boolean",
-                "Expected glob option \"base\" to be of type string, but got number",
-                "Expected glob option \"caseSensitive\" to be of type boolean, but got string",
-            ]
-        );
         let unsupported = |key: &str| {
             format!(
                 "Glob option \"{key}\" is not supported: Node.js loads each matched file as a \
                  module, without import queries"
             )
         };
-        assert_eq!(
-            errors("import.meta.glob('./*.js', { as: 'raw', query: { foo: hey } });"),
-            [unsupported("as"), unsupported("query")]
-        );
-        assert_eq!(
-            errors("import.meta.glob('./*.js', { base: '!/foo' });"),
-            ["Option \"base\" cannot start with \"!\""]
-        );
         let root = |glob: &str| {
             format!(
                 "Invalid glob: \"{glob}\". oxc-node has no project root, so the glob must start \
@@ -1467,23 +1373,55 @@ mod tests {
                  must start with './' or '../'"
             )
         };
-        assert_eq!(errors("import.meta.glob('./*.js', { base: '/src' });"), [root("/src")]);
-        assert_eq!(errors("import.meta.glob('./*.js', { base: 'foo' });"), [alias("foo")]);
-        assert_eq!(
-            errors(
-                "import.meta.glob(['/src/*.ts', '**/*.ts', '!/src/x.ts', '@/a/*.ts', '#a/*', 'pkg/*.ts', `!x`, '', '!**/ok.ts', '../ok/*.ts']);"
+        for (arguments, message) in [
+            ("", syntax("Expected 1-2 arguments, but got 0")),
+            ("'./a', {}, {}", syntax("Expected 1-2 arguments, but got 3")),
+            ("hey", literals.clone()),
+            ("[hey]", literals.clone()),
+            ("['./a', hey]", literals.clone()),
+            ("...hey", literals.clone()),
+            ("['./a', ...hey]", literals.clone()),
+            ("`./${hey}`", kind("dynamic template literal")),
+            ("1", kind("\"number\"")),
+            ("[true]", kind("\"boolean\"")),
+            ("[1n]", kind("\"bigint\"")),
+            ("[null]", kind("\"object\"")),
+            ("[/x/]", kind("\"object\"")),
+            ("'./a', hey", object.clone()),
+            ("'./a', []", object),
+            ("'./a', { hey: 1 }", "Unknown glob option \"hey\"".to_owned()),
+            ("'./a', { import: hey }", not_static.clone()),
+            ("'./a', { ...o }", not_static.clone()),
+            ("'./a', { [k]: 1 }", not_static.clone()),
+            ("'./a', { eager }", not_static.clone()),
+            ("'./a', { base() {} }", not_static.clone()),
+            ("'./a', { get x() { return 1 } }", not_static),
+            ("'./a', { eager: 123 }", expected("eager", "boolean, but got number")),
+            ("'./a', { import: true }", expected("import", "string, but got boolean")),
+            ("'./a', { base: 1 }", expected("base", "string, but got number")),
+            (
+                "'./a', { caseSensitive: 'no' }",
+                expected("caseSensitive", "boolean, but got string"),
             ),
-            [
-                root("/src/*.ts"),
-                root("**/*.ts"),
-                root("!/src/x.ts"),
-                alias("@/a/*.ts"),
-                alias("#a/*"),
-                alias("pkg/*.ts"),
-                alias("!x"),
-                alias(""),
-            ]
-        );
+            ("'./a', { as: 'raw' }", unsupported("as")),
+            ("'./a', { query: { foo: hey } }", unsupported("query")),
+            ("'./a', { base: '!/foo' }", "Option \"base\" cannot start with \"!\"".to_owned()),
+            ("'./a', { base: '/src' }", root("/src")),
+            ("'./a', { base: 'foo' }", alias("foo")),
+            ("'/src/*.ts'", root("/src/*.ts")),
+            ("'**/*.ts'", root("**/*.ts")),
+            ("'!/src/x.ts'", root("!/src/x.ts")),
+            ("'@/a/*.ts'", alias("@/a/*.ts")),
+            ("'#a/*'", alias("#a/*")),
+            ("'pkg/*.ts'", alias("pkg/*.ts")),
+            ("`!x`", alias("!x")),
+            ("['!**/ok.ts', '../ok/*.ts', '']", alias("")),
+            // The first error only: the patterns, then the options, then the folders.
+            ("['/src/*.ts', 1, hey], { query: '?raw' }", kind("\"number\"")),
+            ("'/src/*.ts', { query: '?raw', hey: 1 }", unsupported("query")),
+        ] {
+            assert_eq!(error(&format!("import.meta.glob({arguments});")), message, "{arguments}");
+        }
     }
 
     // The other calls expand, a test for `import.meta.glob` stays false, and the arguments
@@ -1492,25 +1430,19 @@ mod tests {
     fn a_call_that_cannot_expand_throws() {
         let fixture = Fixture::new("throws", &["a.ts"]);
         let main = fixture.path("main.mjs");
-        let throws = |message: &str| format!("(() => {{\n\tthrow new TypeError({message});\n}})");
-        let literals = throws("\"Invalid glob import syntax: Could only use literals\"");
+        let throws = "(() => {\n\tthrow new TypeError(\"Invalid glob import syntax: Could only use literals\");\n})";
         let glob = "Object.assign({ \"./a.ts\": () => import(\"./a.ts\") })";
         let (output, globs) =
             run(&main, "import.meta.glob(a);\nimport.meta.glob('./*.ts');\nimport.meta.glob(b);");
-        assert_eq!(output, format!("{literals}(a);\n{glob};\n{literals}(b);\nexport {{}};\n"));
+        assert_eq!(output, format!("{throws}(a);\n{glob};\n{throws}(b);\nexport {{}};\n"));
         assert_eq!(globs.len(), 1);
         assert_eq!(
             code(&main, "typeof import.meta.glob && Object.keys(import.meta.glob(a), 1);"),
-            format!("typeof import.meta.glob && Object.keys({literals}(a), 1);\n")
+            format!("typeof import.meta.glob && Object.keys({throws}(a), 1);\n")
         );
         assert_eq!(
             code(&main, "import.meta.glob(await a(import.meta.glob('./*.ts')), import.meta.url);"),
-            format!(
-                "{}(await a({glob}), import.meta.url);\n",
-                throws(
-                    r#""Invalid glob import syntax: Could only use literals\nInvalid glob import syntax: Expected the second argument to be an object literal""#
-                )
-            )
+            format!("{throws}(await a({glob}), import.meta.url);\n")
         );
     }
 
@@ -2229,10 +2161,9 @@ mod tests {
         // The code that throws has the place of the name `glob`.
         let source = "const a = 1;\nconst routes = import.meta.glob<Hook>(pattern);\n";
         let output = transform(&main, source).unwrap();
-        let map = output.map.as_ref().unwrap().to_json_string();
-        let map = SourceMap::from_json_string(&map).unwrap();
+        let map = output.map.as_ref().unwrap();
         let line = output.code.lines().position(|line| line.contains("throw")).unwrap() as u32;
-        let token = map.get_tokens().filter(|token| token.get_dst_line() <= line).last().unwrap();
+        let token = map.lookup_token(&map.generate_lookup_table(), line, u32::MAX).unwrap();
         assert_eq!((token.get_src_line(), token.get_src_col()), (1, 27));
 
         // Off by default, and per thread.

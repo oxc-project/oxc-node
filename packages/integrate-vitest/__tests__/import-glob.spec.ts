@@ -393,40 +393,32 @@ describe("a call that cannot expand", () => {
     expect(result.stdout).toBe("config.ts:3,config.ts:3\n");
   });
 
-  // A module that Vite and Node.js both load tests for `import.meta.glob`, or calls it only in
-  // the function that the Vite side uses.
-  test.each([
-    [
-      "that a test for `import.meta.glob` guards",
-      `const files = typeof import.meta.glob === "function" ? Object.keys(${RAW}) : read();`,
-    ],
-    [
-      "in a function that does not run",
-      `export const load = () => Object.keys(${RAW});\nconst files = read();`,
-    ],
-    [
-      "in a `try` block",
-      `let files: string[];\ntry {\n  files = Object.keys(${RAW});\n} catch {\n  files = read();\n}`,
-    ],
-  ])("%s leaves the file working", (_, source) => {
+  // A module that Vite and Node.js both load tests for `import.meta.glob`, calls it only in the
+  // function that the Vite side uses, or catches the error.
+  test("leaves a file working that does not need its result", () => {
     const root = project({
       "package.json": ESM,
       "main.cjs": 'require("./db.ts");\n',
-      "db.ts": [
-        'import { readdirSync } from "node:fs";',
-        'const read = (): string[] => readdirSync(new URL("./migrations/", import.meta.url));',
-        source,
-        'const routes = import.meta.glob("./routes/*.ts");',
-        "console.log(files, Object.keys(routes));",
-        "",
-      ].join("\n"),
+      "db.ts": `import { readdirSync } from "node:fs";
+const read = (): string[] => readdirSync(new URL("./migrations/", import.meta.url));
+const guarded = typeof import.meta.glob === "function" ? Object.keys(${RAW}) : read();
+export const load = () => Object.keys(${RAW});
+let caught: string[];
+try {
+  caught = Object.keys(${RAW});
+} catch {
+  caught = read();
+}
+const routes = import.meta.glob("./routes/*.ts");
+console.log(guarded, caught, Object.keys(routes));
+`,
       "migrations/001.sql": "select 1;\n",
       "routes/a.ts": HEALTH,
     });
     for (const entry of ["./db.ts", "./main.cjs"]) {
       const result = run(root, entry);
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout, entry).toBe("[ '001.sql' ] [ './routes/a.ts' ]\n");
+      expect(result.stdout, entry).toBe("[ '001.sql' ] [ '001.sql' ] [ './routes/a.ts' ]\n");
     }
   });
 });
