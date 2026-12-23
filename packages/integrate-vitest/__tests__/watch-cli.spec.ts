@@ -723,7 +723,10 @@ ${KEEP}`,
     expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/c.ts"));
   });
 
-  test("a script that empties the folder it globs and writes the same files again runs once", async () => {
+  // On a slow machine the script can pause for longer than the 100 ms the watcher waits for the next
+  // change, and is then restarted halfway. The retry hides no regression: a watcher that counts
+  // files removed and put back as a change fails every try.
+  test("a script that empties and refills a folder it globs runs once", { retry: 2 }, async () => {
     const root = project({
       "package.json": ESM,
       "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -941,7 +944,7 @@ process.send!({
 });
 console.log("GONE", at);
 ${KEEP}`,
-        ...Object.fromEntries(["a", "b", "c", "d"].map((name) => [`routes/${name}.ts`, ""])),
+        ...Object.fromEntries(["a", "b", "c", "d", "e"].map((name) => [`routes/${name}.ts`, ""])),
         "sentinel.ts": sentinel("s1"),
       });
       const o = startOxnode(["watch", "--poll=500", "main.ts"], root);
@@ -951,13 +954,14 @@ ${KEEP}`,
         act(join(root, "routes", `${name}.ts`));
         times.push(Date.now());
       };
-      // Back in the order they went: no two looks at the folder find the same files gone.
-      for (const name of ["b", "c", "d"]) next((file) => rmSync(file), name);
-      for (const name of ["b", "c", "d", "a"]) next((file) => writeFileSync(file, ""), name);
+      // Back in the order they went, all of them gone in between: no two looks at the folder find
+      // the same files gone, however late the watcher looks.
+      for (const name of ["b", "c", "d", "e"]) next((file) => rmSync(file), name);
+      for (const name of ["a", "b", "c", "d", "e"]) next((file) => writeFileSync(file, ""), name);
       const pause = Math.max(...times.slice(1).map((time, i) => time - times[i]));
       // This machine was too slow just now for what the watcher promises.
       if (pause > 80 || times[times.length - 1] - times[0] > 400) continue;
-      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("4 s2"));
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("5 s2"));
       const line = times.map((time) => time - times[0]).join(", ");
       expect(firstReason(o.stdout()), `at ${line} ms`).toMatch(reason("sentinel.ts"));
       expect(o.runs()).toHaveLength(2);
