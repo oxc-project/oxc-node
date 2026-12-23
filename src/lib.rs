@@ -24,8 +24,8 @@ use oxc::{
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
             BindingRestElement, CallExpression, Class, ClassElement, Declaration, Directive,
             ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType, IdentifierName,
-            IdentifierReference, ImportDeclarationSpecifier, MemberExpression, ObjectProperty,
-            ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
+            IdentifierReference, ImportDeclarationSpecifier, MemberExpression, MethodDefinition,
+            ObjectProperty, ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
             SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
             TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
@@ -2873,6 +2873,55 @@ impl<'a> ParameterProperties<'a> {
     }
 }
 
+/// Runs the callbacks that method decorators pass to `addInitializer` before the parameter
+/// property assignments, as `tsc` does under `[[Set]]` field semantics. oxc assigns first, so
+/// a callback that defines an accessor for the property on the instance misses the value.
+///
+/// The statements it reorders all come from oxc, at the start of the constructor or right
+/// after `super()`: the assignments, the call that installs `#private` methods if the class
+/// has any, and `_runInitializers(_init, 5, this)`. The other fields follow them.
+struct MethodInitializersFirst;
+
+impl<'a> VisitMut<'a> for MethodInitializersFirst {
+    fn visit_method_definition(&mut self, method: &mut MethodDefinition<'a>) {
+        walk_mut::walk_method_definition(self, method);
+        if !method.kind.is_constructor() {
+            return;
+        }
+        let Some(body) = method.value.body.as_mut() else { return };
+        let Some(run) = body.statements.iter().position(runs_method_initializers) else { return };
+        let generated = &mut body.statements[..=run];
+        let start = generated
+            .iter()
+            .rposition(|statement| {
+                matches!(statement, Statement::ExpressionStatement(statement)
+                    if statement.expression.is_super_call_expression())
+            })
+            .map_or(0, |position| position + 1);
+        let assignments = generated[start..]
+            .iter()
+            .take_while(|statement| {
+                matches!(statement, Statement::ExpressionStatement(statement)
+                    if matches!(statement.expression, Expression::AssignmentExpression(_)))
+            })
+            .count();
+        generated[start..].rotate_left(assignments);
+    }
+}
+
+/// Whether `statement` is oxc's `_runInitializers(_init, 5, this)`, where 5 stands for the
+/// extra initializers of instance methods, getters and setters. Only a generated call has
+/// no span.
+fn runs_method_initializers(statement: &Statement<'_>) -> bool {
+    let Statement::ExpressionStatement(statement) = statement else { return false };
+    let Expression::CallExpression(call) = &statement.expression else { return false };
+    call.span.is_unspanned()
+        && matches!(
+            call.arguments.as_slice(),
+            [_, Argument::NumericLiteral(flags), Argument::ThisExpression(_)] if flags.value == 5.0
+        )
+}
+
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
 /// parsing so the CommonJS sniff path can decide from the parse result and transform
 /// straight away, without a second parse. `glob_importer` is [`glob_importer`]'s answer.
@@ -2892,12 +2941,12 @@ fn transform_program<'a>(
     let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     let legacy_decorators =
         compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
-    // A decorator cannot be written without an `@`, so most files skip the walk.
-    if use_define_for_class_fields
-        && !legacy_decorators
+    // Whether a class can have both standard decorators and parameter properties. A decorator
+    // cannot be written without an `@`, so most files skip the walks.
+    let decorated_parameter_properties = !legacy_decorators
         && program.source_type.is_typescript()
-        && memchr::memchr(b'@', source_str.as_bytes()).is_some()
-    {
+        && memchr::memchr(b'@', source_str.as_bytes()).is_some();
+    if decorated_parameter_properties && use_define_for_class_fields {
         let ast = AstBuilder::from_program(allocator, program);
         ParameterProperties { ast }.visit_program(program);
     }
@@ -3039,6 +3088,10 @@ fn transform_program<'a>(
             return Err(require_async_module_error(src_path));
         }
         return Err(diagnostics_error("transform", diagnostics.into_vec(), source_str, src_path));
+    }
+
+    if decorated_parameter_properties && set_public_class_fields {
+        MethodInitializersFirst.visit_program(program);
     }
 
     if cts {
