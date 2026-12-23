@@ -5,6 +5,15 @@ import { cleanEnv, project, removeProjects } from "./helpers/watch.js";
 
 afterAll(removeProjects);
 
+const [MAJOR, MINOR, PATCH] = process.versions.node.split(".", 3).map(Number);
+// Elsewhere `src/app.ts` stays an ES module: see `LOWERS` in `commonjs-lowering.spec.ts`.
+const LOWERS =
+  MAJOR === 22
+    ? MINOR > 22 || (MINOR === 22 && PATCH >= 3)
+    : MAJOR === 24
+      ? MINOR >= 8
+      : MAJOR >= 25;
+
 const LOADER = `import { readFileSync } from "node:fs";
 import { Module } from "node:module";
 
@@ -17,7 +26,7 @@ Module._extensions[".ts"] = (module, filename) =>
 Module._resolveFilename = createResolveFilename(Module._resolveFilename, binding);
 `;
 
-test.each([
+test.skipIf(!LOWERS).each([
   ["./lib.js", {}],
   ["@/lib.js", { "src/lib.js": 'exports.from = "stale lib.js";\n' }],
 ])("a custom loader resolves %s to lib.ts", (specifier, output) => {
