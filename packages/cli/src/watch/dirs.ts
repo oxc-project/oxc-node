@@ -355,14 +355,23 @@ export class DirWatcher {
     if (isLink(file)) this.#follow(entry);
   }
 
-  /** Drop what only the last run's imports wanted: the next run reports its own. */
+  /**
+   * Drop what only the last run's imports wanted: the next run reports its own. It starts after
+   * this and reads what is on disk now, so a change made before is none, also if its event is late.
+   */
   dropRun(): void {
     const dirs = new Set<string>();
     this.#dropping = dirs;
     // The stat of what goes below. An edit to a file only a glob wanted is no change, between
     // runs either.
     const sigs = new Map<string, Sig>();
-    for (const [k, f] of this.#files) if (!this.#presenceOnly(f)) sigs.set(k, f.sig);
+    // Not the stats of the run before: a link followed again here may lead to one of its files.
+    this.#droppedSigs.clear();
+    for (const [k, f] of this.#files) {
+      if (this.#presenceOnly(f)) continue;
+      this.#update(k, f, false);
+      sigs.set(k, f.sig);
+    }
     this.#globs = [];
     this.#reached.clear();
     for (const [k, f] of this.#files) {
@@ -1104,11 +1113,13 @@ export class DirWatcher {
 
   #check(k: string, event = true) {
     const entry = this.#files.get(k)!;
+    if (this.#presenceOnly(entry)) this.#checkPresence(entry, sigOf(entry.path));
+    else if (this.#update(k, entry, event)) this.#o.onChange(entry.shown);
+  }
+
+  // Take in what is on disk for a file whose edits count, and tell whether it changed.
+  #update(k: string, entry: Entry, event: boolean): boolean {
     const next = sigOf(entry.path);
-    if (this.#presenceOnly(entry)) {
-      this.#checkPresence(entry, next);
-      return;
-    }
     if (!changed(entry.sig, next, event)) {
       // A link stats as its target, so look at the link itself: it may point at another file
       // with the same stat (a hard link of it), or, its target deleted, be gone or pointed at
@@ -1128,9 +1139,9 @@ export class DirWatcher {
           const through = this.#files.get(l);
           if (through?.hops?.includes(k)) follow(through);
         }
-        if (moved) this.#o.onChange(entry.shown);
+        return moved;
       }
-      return;
+      return false;
     }
     if (entry.sig && !next) entry.gone = true;
     else if (next) entry.gone = false;
@@ -1155,6 +1166,6 @@ export class DirWatcher {
         if (through && (link || (next && through.hops?.includes(k)))) this.#follow(through);
       }
     }
-    this.#o.onChange(entry.shown);
+    return true;
   }
 }

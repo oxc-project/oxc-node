@@ -2396,6 +2396,85 @@ describe("DirWatcher", () => {
       }
     });
 
+    test.each([
+      ["an imported", true],
+      ["a given", false],
+    ])("an edit to %s file before the drop is no change after it", async (_, run) => {
+      const root = temp();
+      const file = join(root, "a.ts");
+      writeFileSync(file, "1");
+      const fake = fakeWatch();
+      const { w, changes } = start({ platform: "linux", watch: fake.watch });
+      try {
+        w.add(file, run);
+        await until(() => fake.open(root).length === 1, "the watch");
+        writeFileSync(file, "22");
+        // The next run starts after this and reads the edit. The event comes later.
+        w.dropRun();
+        if (run) w.add(file, true);
+        fake.open(root)[0].emit("a.ts");
+        await new Promise((r) => setTimeout(r, 0));
+        expect(changes).toEqual([]);
+        writeFileSync(file, "333");
+        fake.open(root)[0].emit("a.ts");
+        expect(changes).toEqual([file]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test("a tsconfig.json deleted before the drop is a change once it is back", async () => {
+      const root = temp();
+      const tsconfig = join(root, "tsconfig.json");
+      writeFileSync(tsconfig, "{}");
+      const fake = fakeWatch();
+      const { w, changes } = start({ platform: "linux", watch: fake.watch });
+      try {
+        w.add(tsconfig, true, true);
+        await until(() => fake.open(root).length === 1, "the watch");
+        rmSync(tsconfig);
+        // The next run does not find it, so it does not report it.
+        w.dropRun();
+        fake.open(root)[0].emit("tsconfig.json");
+        expect(changes).toEqual([]);
+        writeFileSync(tsconfig, "{}");
+        fake.open(root)[0].emit("tsconfig.json");
+        expect(changes).toEqual([tsconfig]);
+      } finally {
+        w.close();
+      }
+    });
+
+    test.skipIf(process.platform === "win32")(
+      "the target of a link that took a given file's place before the drop is watched",
+      async () => {
+        const root = temp();
+        const [config, shared] = [join(root, "config"), join(root, "shared")];
+        mkdirSync(config);
+        mkdirSync(shared);
+        const [file, target] = [join(config, "a.json"), join(shared, "b.json")];
+        writeFileSync(file, "1");
+        writeFileSync(target, "22");
+        const fake = fakeWatch();
+        const { w, changes } = start({ platform: "linux", watch: fake.watch });
+        try {
+          w.add(file);
+          await until(() => fake.open(config).length === 1, "the watch");
+          rmSync(file);
+          symlinkSync("../shared/b.json", file);
+          w.dropRun();
+          fake.open(config)[0].emit("a.json");
+          expect(changes).toEqual([]);
+          await until(() => fake.open(shared).length === 1, "the target's watch");
+          writeFileSync(target, "333");
+          fake.open(shared)[0].emit("b.json");
+          expect(changes).toEqual([file]);
+        } finally {
+          w.close();
+        }
+      },
+    );
+
     test("drops a file only the imports wanted, and the watch on its folder a run later", async () => {
       const root = temp();
       const [gen, src] = [join(root, "gen"), join(root, "src")];
