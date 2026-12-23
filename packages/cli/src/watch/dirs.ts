@@ -134,6 +134,11 @@ export interface DirWatcherOptions {
    * wanted again. On macOS a close costs what an open does: 60 s there, 0 elsewhere.
    */
   linger?: number;
+  /**
+   * macOS without `poll`: how long after one look at every file the next one starts, in ms, for
+   * the changes no event reports. 0 for none. 2 s there, 0 elsewhere.
+   */
+  lookEvery?: number;
 }
 
 /**
@@ -258,12 +263,16 @@ function realOf(dir: string): string | undefined {
  * that one stream for every watched folder, which leaks memory for each of them (libuv#5283,
  * nodejs/node#67293) and loses events meanwhile (libuv#3866). Only a new real path, a link on
  * the way pointed elsewhere, opens it again.
+ *
+ * macOS may also drop events when it is busy, and libuv ignores its notice to scan again. So a
+ * look at every file repeats there, `lookEvery` after the last one.
  */
 export class DirWatcher {
   #o: DirWatcherOptions;
   #win: boolean;
   #mac: boolean;
   #linger: number;
+  #lookEvery: number;
   #files = new Map<string, Entry>();
   #byDir = new Map<string, Set<string>>();
   // The `--include` roots, then those of the globs the current run reported.
@@ -309,6 +318,7 @@ export class DirWatcher {
     this.#win = o.platform === "win32";
     this.#mac = o.platform === "darwin";
     this.#linger = o.linger ?? (this.#mac ? 60_000 : 0);
+    this.#lookEvery = o.lookEvery ?? (this.#mac ? 2_000 : 0);
     if (o.poll !== false) {
       // Polling sees new files only by walking again.
       this.#pollTimer = setInterval(() => this.#rewalk(), o.poll * 10);
@@ -904,13 +914,24 @@ export class DirWatcher {
   // close: events not yet delivered (it waits up to 50 ms) or sent meanwhile are lost.
   // So look at every file again once the new stream runs, and for new ones in the walked folders.
   #restarted() {
-    if (this.#o.platform !== "darwin" || this.#closed) return;
+    if (this.#mac) this.#lookIn(250);
+  }
+
+  // Look, and again after `lookEvery`: a busy macOS may drop events at any time. The pause is at
+  // least 50 times as long as the look took, so that looks use at most 2% of the time in a big
+  // project. At most a minute, as a Mac that sleeps during a look makes it seem hours long.
+  #lookIn(ms: number) {
+    if (this.#closed) return;
     clearTimeout(this.#settleTimer);
     this.#settleTimer = setTimeout(() => {
       this.#settleTimer = undefined;
+      const start = performance.now();
       this.look();
       this.#scheduleSync();
-    }, 250);
+      if (this.#lookEvery === 0) return;
+      const pause = Math.min((performance.now() - start) * 50, 60_000);
+      this.#lookIn(Math.max(this.#lookEvery, pause));
+    }, ms);
   }
 
   // Look for new entries in a walked folder, for each owner that walked it.
