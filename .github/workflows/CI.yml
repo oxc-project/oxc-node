@@ -28,6 +28,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-release:
+    name: Check release
+    runs-on: ubuntu-latest
+    outputs:
+      is-release: ${{ steps.check.outputs.is-release }}
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+      # Keep this pattern in sync with the publish step.
+      - name: Check the commit subject for a version
+        id: check
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          if git log -1 --pretty=%s | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
+          then
+            echo "is-release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -220,6 +237,71 @@ jobs:
           path: |
             ./packages/core/*.node
             ./packages/core/*.wasm
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign Windows bindings
+    needs:
+      - check-release
+      - build
+    if: ${{ needs.check-release.outputs.is-release == 'true' }}
+    # The signing action does not support Windows Arm runners.
+    runs-on: windows-2025
+    # Azure accepts the OIDC token only from this repository and environment.
+    environment: windows-signing
+    permissions:
+      id-token: write # Authenticate to Azure with GitHub OIDC
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+      - name: Download x64 binding
+        uses: ./.github/actions/download-artifact
+        with:
+          name: bindings-x86_64-pc-windows-msvc
+          path: bindings
+      - name: Download x86 binding
+        uses: ./.github/actions/download-artifact
+        with:
+          name: bindings-i686-pc-windows-msvc
+          path: bindings
+      - name: Download arm64 binding
+        uses: ./.github/actions/download-artifact
+        with:
+          name: bindings-aarch64-pc-windows-msvc
+          path: bindings
+      - name: Log in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and timestamp bindings
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}/bindings/oxc-node.win32-x64-msvc.node
+            ${{ github.workspace }}/bindings/oxc-node.win32-ia32-msvc.node
+            ${{ github.workspace }}/bindings/oxc-node.win32-arm64-msvc.node
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify signatures and timestamps
+        shell: pwsh
+        run: |
+          foreach ($arch in 'x64', 'ia32', 'arm64') {
+            $file = "bindings/oxc-node.win32-$arch-msvc.node"
+            $signature = Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop
+            if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or !$signature.TimeStamperCertificate) {
+              throw "Expected a valid, timestamped Authenticode signature on ${file}. Status: $($signature.StatusMessage)"
+            }
+          }
+      - name: Upload signed bindings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows-bindings
+          path: bindings/*.node
           if-no-files-found: error
 
   test-freebsd:
@@ -460,7 +542,11 @@ jobs:
   publish:
     name: Publish
     runs-on: ubuntu-latest
+    # `sign-windows` is skipped when the commit is not a release.
+    if: ${{ !failure() && !cancelled() }}
     needs:
+      - check-release
+      - sign-windows
       - lint
       - test-macOS-windows-binding
       - test-linux-binding
@@ -484,6 +570,11 @@ jobs:
         uses: ./.github/actions/download-artifact
         with:
           path: artifacts
+      # The signed files are in `artifacts/signed-windows-bindings`, and
+      # `napi artifacts` rejects two files for the same target.
+      - name: Remove unsigned Windows bindings
+        if: ${{ needs.check-release.outputs.is-release == 'true' }}
+        run: rm -r artifacts/bindings-*-pc-windows-msvc
       - name: Prepare publish
         run: |
           pnpm napi create-npm-dirs --package-json-path packages/core/package.json
@@ -498,11 +589,11 @@ jobs:
           path: ./packages/cli/dist
       - name: Publish
         run: |
-          if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
+          if git log -1 --pretty=%s | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
             pnpm napi pre-publish -t npm --package-json-path packages/core/package.json
             pnpm publish -r --access public --no-git-checks
-          elif git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
+          elif git log -1 --pretty=%s | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
           then
             pnpm napi pre-publish -t npm --package-json-path packages/core/package.json
             pnpm -r publish --tag next --access public --no-git-checks
