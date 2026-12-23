@@ -100,19 +100,19 @@ on the next change.
 
 ### What restarts
 
-| A change to                                          | `oxnode watch`             | `oxnode --watch`                  |
-| ---------------------------------------------------- | -------------------------- | --------------------------------- |
-| a file the app imports or requires                   | yes                        | yes                               |
-| `tsconfig.json` and every file it `extends`          | yes                        | yes                               |
-| a file that did not exist yet (`x.ts` for `./x.js`)  | yes                        | yes, except Linux with Node 22/24 |
-| a module loaded in a worker thread                   | Node 24+                   | Node 24+                          |
-| an `--env-file` file                                 | yes                        | yes                               |
-| a Node.js config file (`--experimental-config-file`) | yes                        | no                                |
-| the `--tsconfig` file                                | yes                        | (no such flag)                    |
-| a file matching `--include`                          | yes, even if created later | use `--watch-path`                |
-| a file an `import.meta.glob` call matches            | yes, when created or gone  | only an edit of a loaded file     |
-| a file in `node_modules`                             | only with `--include`      | Node's rules                      |
-| a file matching `--exclude`                          | no                         | (no such flag)                    |
+| A change to                                          | `oxnode watch`                              | `oxnode --watch`                  |
+| ---------------------------------------------------- | ------------------------------------------- | --------------------------------- |
+| a file the app imports or requires                   | yes                                         | yes                               |
+| `tsconfig.json` and every file it `extends`          | yes                                         | yes                               |
+| a file that did not exist yet (`x.ts` for `./x.js`)  | yes                                         | yes, except Linux with Node 22/24 |
+| a module loaded in a worker thread                   | Node 24+                                    | Node 24+                          |
+| an `--env-file` file                                 | yes                                         | yes                               |
+| a Node.js config file (`--experimental-config-file`) | yes                                         | no                                |
+| the `--tsconfig` file                                | yes                                         | (no such flag)                    |
+| a file matching `--include`                          | yes, even if created later                  | use `--watch-path`                |
+| a file an `import.meta.glob` call matches            | yes, when created or gone                   | only an edit of a loaded file     |
+| a file in `node_modules`                             | only if `--include` or a glob call names it | Node's rules                      |
+| a file matching `--exclude`                          | no                                          | (no such flag)                    |
 
 Globs are relative to the current folder. An imported file counts only while
 the app imports it: before each rerun, oxnode forgets what the last run
@@ -301,7 +301,8 @@ What the two sides agree on, for a loader that does not use these entries:
 
 - **Start.** The app runs as `node <loaderArgs> <node options> <entry> <script args>`
   with stdio `["inherit", "inherit", "inherit", "ipc"]`, and
-  `WATCH_REPORT_DEPENDENCIES=1` in its environment.
+  `WATCH_REPORT_DEPENDENCIES=1` in its environment. `OXNODE_REPORT_FILES` holds
+  the PID of a watcher that takes a glob report as a file.
 - **Reports.** The app sends `{ "watch:import": [url] }` (or `"watch:require"`)
   over IPC. Each entry is a `file:` URL or an absolute path; a bad one is
   skipped alone. A report the loader makes itself (a tsconfig it read, a path a
@@ -314,7 +315,8 @@ What the two sides agree on, for a loader that does not use these entries:
   walk, `depth` 1 for the files in `base` only, absent for no limit),
   `include` and `exclude` (absolute patterns with `/`; an `exclude` that
   matches a folder covers everything in it), `dot` and `nocase`,
-  and `files` (what the app found). Paths are `file:` URLs or absolute
+  and `files` (what the app found; without it, what the first walk finds).
+  Paths are `file:` URLs or absolute
   paths. The watcher walks the roots, and enters a linked folder unless the
   link leads back to a folder it is in. It skips `.git` and what `--exclude`
   covers, and enters the folders that `mayEnter` accepts; without `mayEnter`,
@@ -322,12 +324,22 @@ What the two sides agree on, for a loader that does not use these entries:
   is set, but not a folder that an `include` pattern names before its first
   glob character. A file that `matches` accepts is a change when it appears,
   and a listed or found one is a change when it goes; an edit is not, unless
-  the app loaded the file. A link to a file appears and goes with its target.
+  the app loaded the file. A file that is as listed again when the watcher's
+  wait for more changes ends is no change either: a script may empty a folder and
+  write it again. That wait ends 100 ms after the last file came or went, and
+  after 500 ms at most. A link to a file appears and goes with its target.
+  When two modules list a file differently, as one looked before it was made,
+  that is a change whether it is there in the end or not.
   A listed file is watched only where the walk would find it: below a root,
   within its depth, in folders the walk enters, and accepted by `matches`. A
   listed file already gone, or a matching file the first walk finds that is not
   listed, is a change at once, but not again in the next run for the same file
   in the same state. The watcher drops the globs before each rerun.
+- **Long glob reports.** A script that throws at once cannot send a long array,
+  so above 32 KB `watchSink()` writes it to `oxnode-globs-<id>.json` in the
+  temporary folder and sends the path of that file in its place; the watcher
+  reads the file and removes it. `watchSink()` does so only when
+  `OXNODE_REPORT_FILES` is the PID of its parent process.
 - **Ctrl+C.** On POSIX, `OXNODE_SIGNAL_ACK` names a unix socket. While the app
   has a `SIGINT` listener of its own, it writes the byte `I` to the socket for
   each `SIGINT` it gets, and the watcher then does not send it a second one.

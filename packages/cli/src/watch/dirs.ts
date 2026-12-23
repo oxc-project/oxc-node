@@ -120,7 +120,11 @@ export interface DirWatcherOptions {
   poll: number | false;
   platform: NodeJS.Platform;
   matcher: Pick<Matcher, "classify" | "pruneDir">;
-  onChange(path: string): void;
+  /**
+   * `still` comes with a change to a file only a glob wants: whether the app's list is still wrong
+   * about the file, or about a link to it. Without it, the change holds for good.
+   */
+  onChange(path: string, still?: () => boolean): void;
   debug(line: string): void;
   warn(msg: string): void;
   /** `fs.watch`, replaced in tests. */
@@ -140,12 +144,19 @@ export interface DirWatcherOptions {
 export interface GlobWatch {
   /** Folders to walk. `depth` counts levels below `base`: 1 is the files in it. */
   roots: { base: string; depth: number }[];
-  /** The files that existed when the app listed them. */
+  /** The files that existed when the app listed them. Without them, what the first walk finds. */
   files?: string[];
   /** Whether a file counts for the glob. */
   counts(file: string): boolean;
   /** Whether the walk skips a folder. */
   prune(absDir: string): boolean;
+}
+
+/** A glob of the current run, with the list of the module that reported it. */
+interface RunGlob {
+  glob: GlobWatch;
+  /** The keys of the files the app listed; without `glob.files`, of those the first walk finds. */
+  list: Set<string>;
 }
 
 /**
@@ -268,6 +279,12 @@ export class DirWatcher {
   // finds the same again must not restart forever.
   #fired = new Set<string>();
   #firedBefore = new Set<string>();
+  // The globs the current run reported. Two may count a file and disagree about it, as each module
+  // listed its own at another time: then one of them is wrong whether the file is there or not.
+  #globs: RunGlob[] = [];
+  // Which of them come to the files in a folder, asked once for each folder: thousands of files
+  // may change in a few of them.
+  #reached = new Map<string, RunGlob[]>();
   #handles = new Map<string, Handle>();
   // The first missing folder below each placeholder watch: an event for it means "look again".
   #awaited = new Set<string>();
@@ -336,6 +353,8 @@ export class DirWatcher {
     // runs either.
     const sigs = new Map<string, Sig>();
     for (const [k, f] of this.#files) if (!this.#presenceOnly(f)) sigs.set(k, f.sig);
+    this.#globs = [];
+    this.#reached.clear();
     for (const [k, f] of this.#files) {
       if (f.own !== "run" && f.own !== "glob") continue;
       // The next run may not report a file it did not find (a deleted tsconfig.json is looked for,
@@ -421,13 +440,13 @@ export class DirWatcher {
   addGlob(glob: GlobWatch): void {
     if (this.#closed) return;
     this.#o.debug(`glob ${glob.roots.map((r) => r.base).join(" ")}`);
-    // Asked once for each folder: a glob may list thousands of files in a few of them.
-    const reached = new Map<string, boolean>();
-    for (const file of glob.files ?? []) {
-      const dir = path.dirname(file);
-      let reaches = reached.get(dir);
-      if (reaches === undefined) reached.set(dir, (reaches = this.#reaches(glob, dir)));
-      if (!reaches || !glob.counts(file)) continue;
+    const { files = [] } = glob;
+    const run: RunGlob = { glob, list: new Set(files.map((file) => this.#key(file))) };
+    this.#globs.push(run);
+    this.#reached.clear();
+    for (const file of files) {
+      const globs = this.#reaching(path.dirname(file));
+      if (!globs.includes(run) || !glob.counts(file)) continue;
       const k = this.#key(file);
       const have = this.#files.get(k);
       // Wanted already, a file keeps that behavior. Only a link's target so far, it is the
@@ -435,12 +454,15 @@ export class DirWatcher {
       // (see #presenceOnly).
       if (have) have.own ??= "glob";
       const entry = have ?? this.#put(file, file, "glob", false);
-      if ((have ? sigOf(file) : entry.sig) === null) this.#fireOnce(k, entry.shown, false);
+      const exists = (have ? sigOf(file) : entry.sig) !== null;
+      // There, but not in the list of an earlier glob. Listed now, no event will report it.
+      const late = () => entry.own === "glob" && globs.some((g) => this.#wrong(g, entry, exists));
+      if (!exists || late()) this.#fireOnce(k, entry, exists);
     }
     const owner: Owner = {
       run: true,
       prune: (dir) => glob.prune(dir),
-      found: (file, fire, sig, link) => this.#globFound(glob, file, fire, sig, link),
+      found: (file, fire, sig, link) => this.#globFound(run, file, fire, sig, link),
     };
     for (const { base, depth } of glob.roots) {
       const root: Root = { owner, base, depth, missing: false };
@@ -448,6 +470,16 @@ export class DirWatcher {
       this.#walkRoot(root, glob.files !== undefined);
     }
     if (this.#o.poll === false) this.#scheduleSync();
+  }
+
+  // The globs of this run whose walk comes to the files in `dir`.
+  #reaching(dir: string): RunGlob[] {
+    let globs = this.#reached.get(dir);
+    if (!globs) {
+      globs = this.#globs.filter(({ glob }) => this.#reaches(glob, dir));
+      this.#reached.set(dir, globs);
+    }
+    return globs;
   }
 
   // Whether the glob's walk comes to the files in `dir`: below one of its roots, within that
@@ -468,11 +500,20 @@ export class DirWatcher {
   }
 
   // A file a glob's walk found.
-  #globFound(glob: GlobWatch, file: string, fire: Fire, sig: FileSig, link: boolean) {
+  #globFound(run: RunGlob, file: string, fire: Fire, sig: FileSig, link: boolean) {
+    const { glob, list } = run;
     const k = this.#key(file);
     const have = this.#files.get(k);
     if (have) {
-      if (have.own === undefined && glob.counts(file)) have.own = "glob";
+      const unlisted = !list.has(k) && fire !== true;
+      if ((have.own === undefined || unlisted) && glob.counts(file)) {
+        have.own ??= "glob";
+        if (unlisted && sig() !== null) {
+          if (!glob.files) list.add(k);
+          // Another glob has it, so no event will report it.
+          else if (fire && have.own === "glob") this.#fireOnce(k, have, true);
+        }
+      }
       // The app's list does not say which files are links.
       if (link && have.own && have.target === undefined) this.#follow(have);
       return;
@@ -486,23 +527,55 @@ export class DirWatcher {
       if (existsSync(file) && (next = fileSigOf(file)) === null) return;
     }
     const entry = this.#put(file, file, "glob", false, next);
+    if (!glob.files && !fire && next !== null) list.add(k);
     if (link) this.#follow(entry);
     if (next === null) return;
-    if (fire === "once") this.#fireOnce(k, file, true);
-    else if (fire) this.#o.onChange(file);
+    if (fire === "once") this.#fireOnce(k, entry, true);
+    else if (fire) this.#o.onChange(file, () => this.#differs(entry));
   }
 
   // A change found when a glob is reported. The run before found it too: then the app cannot
   // see it (its list and the glob disagree), and another restart would find it again.
-  #fireOnce(k: string, shown: string, exists: boolean) {
+  #fireOnce(k: string, entry: Entry, exists: boolean) {
+    const { shown } = entry;
     // The state counts too: a file found new for one run and gone for the next changed twice.
     const key = `${exists ? "+" : "-"}${k}`;
+    // Kept for this run either way: else two such changes would restart in turn.
+    this.#fired.add(key);
     if (this.#firedBefore.has(key)) {
       this.#o.debug(`skip ${shown} (found for the run before)`);
       return;
     }
-    this.#fired.add(key);
-    queueMicrotask(() => this.#closed || this.#o.onChange(shown));
+    queueMicrotask(() => this.#closed || this.#o.onChange(shown, () => this.#differs(entry)));
+  }
+
+  // Whether a list of the app is wrong about a file now. One that went and came back, or came and
+  // went, is no change for an app that only lists it.
+  #differs(entry: Entry): boolean {
+    const exists = sigOf(entry.path) !== null;
+    return this.#reaching(path.dirname(entry.path)).some((run) => this.#wrong(run, entry, exists));
+  }
+
+  // Whether the list of one glob is wrong about a file.
+  #wrong({ glob, list }: RunGlob, entry: Entry, exists: boolean): boolean {
+    if (list.has(this.#key(entry.path))) return !exists;
+    return exists && glob.counts(entry.path);
+  }
+
+  /**
+   * Look at every file again, and for new ones in the walked folders: a change that no event has
+   * reported yet is reported now.
+   */
+  look(): void {
+    if (this.#closed) return;
+    if (this.#o.poll !== false) {
+      this.#rewalk();
+      return;
+    }
+    for (const k of this.#files.keys()) this.#check(k, false);
+    // Not the roots again: that would forget a folder that is a file, or cannot be read, just now.
+    // A copy, as a new folder is walked at once.
+    for (const { dir } of Array.from(this.#walked.values())) this.#rescan(dir);
   }
 
   close(): void {
@@ -639,7 +712,8 @@ export class DirWatcher {
       if (!have && (entry.sig === null) !== (target.sig === null)) {
         entry.sig = target.sig;
         entry.gone = target.sig === null;
-        queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown));
+        const still = edits ? undefined : () => this.#differs(entry);
+        queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown, still));
       }
       hops.forEach((h, i) => {
         const hop = this.#files.get(hopKeys[i]) ?? this.#put(h, entry.path, undefined, edits);
@@ -828,13 +902,13 @@ export class DirWatcher {
 
   // On macOS libuv has one FSEvents stream for all watches, made again from "now" on each open or
   // close: events not yet delivered (it waits up to 50 ms) or sent meanwhile are lost.
-  // So look at every file again once the new stream runs.
+  // So look at every file again once the new stream runs, and for new ones in the walked folders.
   #restarted() {
     if (this.#o.platform !== "darwin" || this.#closed) return;
     clearTimeout(this.#settleTimer);
     this.#settleTimer = setTimeout(() => {
       this.#settleTimer = undefined;
-      for (const k of this.#files.keys()) this.#check(k, false);
+      this.look();
       this.#scheduleSync();
     }, 250);
   }
@@ -1002,7 +1076,9 @@ export class DirWatcher {
       for (const link of links) this.#follow(link);
       if (entry.own && (entry.target !== undefined || isLink(entry.path))) this.#follow(entry);
     }
-    if (was !== is) this.#o.onChange(entry.shown);
+    if (was === is) return;
+    const wanted = entry.own ? [entry, ...links] : links;
+    this.#o.onChange(entry.shown, () => wanted.some((e) => this.#differs(e)));
   }
 
   #check(k: string, event = true) {

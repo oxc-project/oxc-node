@@ -1,5 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,6 +24,8 @@ import {
 } from "@oxc-node/core/watch-report";
 import { afterAll, describe, expect, test } from "vitest";
 
+import { cleanEnv } from "./helpers/watch.js";
+
 /**
  * Watch mode (`node --watch`, `oxnode watch`) restarts on what the child reports
  * over IPC. Node.js reports the modules it loads; oxc-node adds the tsconfig
@@ -28,16 +39,7 @@ const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.met
 const REGISTER = ["--import", pathToFileURL(join(CORE, "register.mjs")).href];
 const MAJOR = Number(process.versions.node.split(".")[0]);
 
-const ENV = {
-  ...process.env,
-  NODE_OPTIONS: undefined,
-  OXC_LOG: undefined,
-  OXC_TSCONFIG_PATH: undefined,
-  TS_NODE_PROJECT: undefined,
-  OXNODE_SIGNAL_ACK: undefined,
-  WATCH_REPORT_DEPENDENCIES: undefined,
-  OXC_IMPORT_GLOB: undefined,
-};
+const ENV = cleanEnv();
 
 const roots: string[] = [];
 
@@ -586,6 +588,88 @@ describe("glob reports", () => {
         files: [`${slashed}/jobs/deep/b.ts`],
       },
     ]);
+  });
+
+  // The pipe takes about 64 KB on macOS before the event loop has to turn, and a script that
+  // throws at the start never lets it.
+  test("a long list goes through a file, so that a script that throws at the start loses no report", async () => {
+    const routes = Array.from({ length: 1500 }, (_, i) => `routes/${"r".repeat(110)}${i}.ts`);
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'import "./dep.ts";',
+        'console.log(Object.keys(import.meta.glob("./routes/*.ts")).length);',
+        "",
+      ].join("\n"),
+      "dep.ts": 'throw new Error("boom");\n',
+      ...Object.fromEntries(routes.map((name) => [name, "export {};\n"])),
+    });
+    const run = async (temp: string) => {
+      const env = { TMPDIR: temp, TEMP: temp, TMP: temp };
+      const r = await spy(root, [...REGISTER, "./main.ts"], {
+        WATCH_REPORT_DEPENDENCIES: "1",
+        // This process takes report files.
+        OXNODE_REPORT_FILES: String(process.pid),
+        OXC_IMPORT_GLOB: "1",
+        ...env,
+      });
+      expect(r.code, r.stderr).toBe(1);
+      expect(r.stderr).toContain("boom");
+      return r;
+    };
+    const temp = project({});
+    const { messages, paths } = await run(temp);
+    const [name, ...others] = readdirSync(temp).filter((n) => n.startsWith("oxnode-globs-"));
+    expect(others).toEqual([]);
+    const file = join(temp, name);
+    expect(messages.filter((m) => "watch:glob" in (m as object))).toEqual([
+      { "watch:glob": file, "oxc-node": true },
+    ]);
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+    const [glob, ...rest] = JSON.parse(readFileSync(file, "utf8"));
+    expect(rest).toEqual([]);
+    const base = `${root.replaceAll("\\", "/")}/routes`;
+    expect({ ...glob, files: glob.files.sort() }).toEqual({
+      roots: [{ base, depth: 1 }],
+      include: [`${base}/*.ts`],
+      files: routes.map((n) => `${root.replaceAll("\\", "/")}/${n}`).sort(),
+    });
+    // Node.js reports it after the glob: without it, the fix of the script restarts nothing.
+    expect(paths).toContain("dep.ts");
+    // With nowhere to write the file, the script still runs as it would without a watcher.
+    await run(join(temp, "missing"));
+  });
+
+  // An older `oxnode watch`, `node --watch`, or an app that forks another: none of them would read
+  // the file, or remove it.
+  test("a long list is sent as it is to a parent that does not say it takes files", async () => {
+    const routes = Array.from({ length: 350 }, (_, i) => `routes/${"r".repeat(100)}${i}.ts`);
+    const temp = project({});
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'console.log(Object.keys(import.meta.glob("./routes/*.ts")).length);',
+        // Time for the pipe to take it all.
+        "await new Promise((resolve) => setTimeout(resolve, 300));",
+        "",
+      ].join("\n"),
+      ...Object.fromEntries(routes.map((name) => [name, ""])),
+    });
+    // The variable of the watcher the app runs under reaches what the app starts, too.
+    for (const pid of [undefined, "", "1", String(process.ppid)]) {
+      const { messages, stdout, stderr } = await spy(root, [...REGISTER, "./main.ts"], {
+        WATCH_REPORT_DEPENDENCIES: "1",
+        OXNODE_REPORT_FILES: pid,
+        OXC_IMPORT_GLOB: "1",
+        TMPDIR: temp,
+        TEMP: temp,
+        TMP: temp,
+      });
+      expect(stdout, stderr).toBe("350\n");
+      const globs = messages.flatMap((m) => (m as Partial<WatchGlobMessage>)["watch:glob"] ?? []);
+      expect(globs.map((glob) => glob.files?.length)).toEqual([350]);
+      expect(readdirSync(temp).filter((n) => n.startsWith("oxnode-globs-"))).toEqual([]);
+    }
   });
 });
 

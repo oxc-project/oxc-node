@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 
 import {
@@ -720,6 +721,249 @@ ${KEEP}`,
     rmSync(join(routes, "c.ts"));
     await o.waitFor(runLine("./routes/a.ts s2"), 20_000, from);
     expect(firstReason(o.stdout().slice(from))).toMatch(reason("routes/c.ts"));
+  });
+
+  test("a script that empties the folder it globs and writes the same files again runs once", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { s } from "./sentinel.js";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+const files = readdirSync("routes").map((name) => "routes/" + name);
+for (const file of files) rmSync(file);
+for (const file of files) writeFileSync(file, "export {};\\n");
+console.log("RUN", routes, s, process.pid);
+${KEEP}`,
+      // Enough for macOS to show some of them gone, in a report that needs no file.
+      ...Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`routes/r${i}.ts`, ""])),
+      "sentinel.ts": sentinel("s1"),
+    });
+    const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+    await o.waitFor(runLine("200 s1"));
+    for (const next of ["s2", "s3", "s4"]) {
+      await reported(o, join(root, "routes"), "glob");
+      await reported(o, join(root, "sentinel.ts"));
+      const from = o.mark();
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel(next), runLine(`200 ${next}`));
+      expect(firstReason(o.stdout().slice(from))).toMatch(reason("sentinel.ts"));
+    }
+    expect(o.runs()).toHaveLength(4);
+  });
+
+  // Above 32 KB the report goes through a file: 350 names of 100 characters.
+  const LONG = Object.fromEntries(
+    Array.from({ length: 350 }, (_, i) => [`routes/${"r".repeat(100)}${i}.ts`, ""]),
+  );
+  for (const [what, act, after] of [
+    ["adds", 'writeFileSync("routes/extra.ts", "");', 351],
+    ["removes", 'rmSync("routes/extra.ts");', 350],
+  ] as const) {
+    test(`a script that ${what} a file right after a long list was reported runs again`, async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { existsSync, rmSync, writeFileSync } from "node:fs";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+if (!existsSync("done")) {
+  writeFileSync("done", "");
+  ${act}
+}
+console.log("RUN", routes, process.pid);
+${KEEP}`,
+        ...LONG,
+        ...(what === "removes" ? { "routes/extra.ts": "" } : {}),
+      });
+      const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+      await o.waitFor(runLine(String(after)));
+      expect(o.runs()).toHaveLength(2);
+    });
+  }
+
+  // Both globs are in one report, and both lose a file; only one gets it back.
+  for (const [first, second] of [
+    ["ts", "js"],
+    ["js", "ts"],
+  ]) {
+    test(`two long lists of one folder, *.${first} and *.${second}: the file that stays away counts`, async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { existsSync, rmSync, writeFileSync } from "node:fs";
+const first = Object.keys(import.meta.glob("./routes/*.${first}")).length;
+const second = Object.keys(import.meta.glob("./routes/*.${second}")).length;
+const step = existsSync("done") ? "" : process.env.STEP!;
+if (step) {
+  writeFileSync("done", "");
+  for (const name of ["routes/extra.ts", "routes/extra.js"]) rmSync(name);
+  setTimeout(() => {
+    writeFileSync("routes/extra.js", "");
+    if (step === "both") writeFileSync("routes/extra.ts", "");
+  }, 60);
+}
+console.log("RUN", first + second, process.pid);
+setTimeout(() => console.log("STILL HERE"), 1500);
+${KEEP}`,
+        ...LONG,
+        "routes/extra.ts": "",
+        "routes/extra.js": "",
+      });
+      const env = { OXC_IMPORT_GLOB: "1" };
+      const both = startOxnode(["watch", "main.ts"], root, { env: { ...env, STEP: "both" } });
+      await both.waitFor(/^STILL HERE$/m);
+      expect(both.stdout()).not.toMatch(/change in/);
+      rmSync(join(root, "done"));
+      const one = startOxnode(["watch", "main.ts"], root, { env: { ...env, STEP: "one" } });
+      await one.waitFor(runLine("351"));
+      expect(firstReason(one.stdout())).toMatch(reason("routes/extra.ts"));
+      expect(one.runs()).toHaveLength(2);
+    });
+  }
+
+  test("--exclude holds for a long list too: such a file is no change, there before or not", async () => {
+    const temp = project({});
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `import { existsSync, writeFileSync } from "node:fs";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+if (!existsSync("routes/ignored.ts")) writeFileSync("routes/ignored.ts", "");
+console.log("RUN", routes, process.pid);
+setTimeout(() => console.log("STILL HERE"), 1500);
+${KEEP}`,
+      ...LONG,
+      "routes/ignored-too.ts": "",
+    });
+    const o = startOxnode(["watch", "--exclude", "routes/ignored*.ts", "main.ts"], root, {
+      env: { OXC_IMPORT_GLOB: "1", TMPDIR: temp, TEMP: temp, TMP: temp },
+    });
+    await o.waitFor(/^STILL HERE$/m);
+    expect(o.stdout()).not.toMatch(/change in/);
+    writeFileSync(join(root, "routes/watched.ts"), "");
+    await o.waitFor(runLine("353"));
+    expect(firstReason(o.stdout())).toMatch(reason("routes/watched.ts"));
+    // The watcher removes the file of each report once it has read it.
+    await reported(o, join(root, "routes"), "glob");
+    expect(readdirSync(temp).filter((name) => name.endsWith(".json"))).toEqual([]);
+  });
+
+  test("a long list restarts too when it does not go through a file, as with an older @oxc-node/core", async () => {
+    const root = project({
+      "package.json": ESM,
+      "older.mjs": "delete process.env.OXNODE_REPORT_FILES;\n",
+      "main.ts": `const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+console.log("RUN", routes, process.pid);
+${KEEP}`,
+      ...LONG,
+    });
+    const NODE_OPTIONS = `--import=${pathToFileURL(join(root, "older.mjs")).href}`;
+    const o = startOxnode(["watch", "main.ts"], root, {
+      env: { OXC_IMPORT_GLOB: "1", NODE_OPTIONS },
+    });
+    await o.waitFor(runLine("350"));
+    await reported(o, join(root, "routes"), "glob");
+    writeFileSync(join(root, "routes/new.ts"), "");
+    await o.waitFor(runLine("351"));
+    expect(firstReason(o.stdout())).toMatch(reason("routes/new.ts"));
+  });
+
+  test("oxnode --watch leaves no report of a long list behind: Node.js' watcher does not read them", async () => {
+    const temp = project({});
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `import { s } from "./sentinel.js";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+console.log("RUN", routes, s, process.pid);
+${KEEP}`,
+      "sentinel.ts": sentinel("s1"),
+      ...LONG,
+    });
+    const o = startOxnode(["--watch", "main.ts"], root, {
+      env: { OXC_IMPORT_GLOB: "1", TMPDIR: temp, TEMP: temp, TMP: temp },
+    });
+    await o.waitFor(runLine("350 s1"));
+    await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("350 s2"));
+    expect(readdirSync(temp).filter((name) => name.endsWith(".json"))).toEqual([]);
+  });
+
+  test("two modules that report the same glob with other files restart, whatever is there in the end", async () => {
+    const root = project({
+      "package.json": ESM,
+      // Sends its own reports, for the time between them.
+      "main.ts": `import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const base = join(import.meta.dirname, "routes");
+const file = join(base, "b.ts");
+const report = (files: string[]) =>
+  process.send!({
+    "watch:glob": [
+      { roots: [{ base, depth: 1 }], include: [base.replaceAll("\\\\", "/") + "/*.ts"], files },
+    ],
+  });
+console.log("RUN", "up", process.pid);
+report([]);
+if (!existsSync("done")) {
+  writeFileSync("done", "");
+  setTimeout(() => {
+    writeFileSync(file, "");
+    setTimeout(() => {
+      report([file]);
+      rmSync(file);
+    }, 60);
+  }, 1000);
+}
+${KEEP}`,
+      "routes/notes.md": "",
+    });
+    const o = startOxnode(["watch", "main.ts"], root);
+    await o.waitFor(/^RUN up \d+\n[\s\S]*^RUN up \d+\n/m);
+    expect(o.stdout()).toMatch(reason("routes/b.ts"));
+  });
+
+  // The watcher waits while files come and go, with no pause of 100 ms, for 500 ms at most. A slow
+  // --poll stands in for events that come late, as they do for thousands of files on macOS.
+  test("a globbed folder that takes a while to be written again restarts nothing on the way", async ({
+    skip,
+  }) => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { s } from "./sentinel.js";
+const base = join(import.meta.dirname, "routes");
+const files = readdirSync(base).map((name) => join(base, name));
+console.log("RUN", files.length, s, process.pid);
+const again = existsSync("again");
+writeFileSync("again", "");
+const at = Date.now();
+if (!again) rmSync(join(base, "a.ts"));
+process.send!({
+  "watch:glob": [
+    { roots: [{ base, depth: 1 }], include: [base.replaceAll("\\\\", "/") + "/*.ts"], files },
+  ],
+});
+console.log("GONE", at);
+${KEEP}`,
+        ...Object.fromEntries(["a", "b", "c", "d"].map((name) => [`routes/${name}.ts`, ""])),
+        "sentinel.ts": sentinel("s1"),
+      });
+      const o = startOxnode(["watch", "--poll=500", "main.ts"], root);
+      const times = [Number((await o.waitFor(/^GONE (\d+)$/m))[1])];
+      const next = (act: (file: string) => void, name: string) => {
+        while (Date.now() < times[0] + 25 * times.length);
+        act(join(root, "routes", `${name}.ts`));
+        times.push(Date.now());
+      };
+      // Back in the order they went: no two looks at the folder find the same files gone.
+      for (const name of ["b", "c", "d"]) next((file) => rmSync(file), name);
+      for (const name of ["b", "c", "d", "a"]) next((file) => writeFileSync(file, ""), name);
+      const pause = Math.max(...times.slice(1).map((time, i) => time - times[i]));
+      // This machine was too slow just now for what the watcher promises.
+      if (pause > 80 || times[times.length - 1] - times[0] > 400) continue;
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("4 s2"));
+      const line = times.map((time) => time - times[0]).join(", ");
+      expect(firstReason(o.stdout()), `at ${line} ms`).toMatch(reason("sentinel.ts"));
+      expect(o.runs()).toHaveLength(2);
+      return;
+    }
+    skip("too slow a machine");
   });
 
   for (const args of [[], ["--poll=20"]]) {

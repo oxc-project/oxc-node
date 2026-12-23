@@ -21,7 +21,10 @@ export interface WatchGlob {
   /** Match files whose name starts with `.`, and walk such folders. */
   dot?: boolean;
   nocase?: boolean;
-  /** The files that existed when the app listed them, as absolute paths or `file:` URLs. */
+  /**
+   * The files that existed when the app listed them, as absolute paths or `file:` URLs. Absent,
+   * the watcher takes what its first walk finds.
+   */
   files?: string[];
 }
 

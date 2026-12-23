@@ -9,9 +9,18 @@
 // binding (issue #871). It loads no binding: `take` is the caller's
 // `takeWatchDependencies`, and `takeGlobs` its `takeWatchGlobs`. The protocol is
 // in the README, "Embedding the watcher".
+import { randomUUID } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
+
+// The pipe to the watch parent takes about 64 KB on macOS before the event loop
+// has to turn. A script that throws or exits before that loses the rest of a
+// longer message, and every report behind it.
+const MAX_GLOB_BYTES = 32 * 1024;
 
 let threadSink = null;
 
@@ -27,6 +36,32 @@ export function watchSink() {
   return (threadSink ??= openSink());
 }
 
+/**
+ * Writes `globs` as JSON to a file when they are too long for the pipe, and returns its path. The
+ * parent reads and removes it.
+ */
+function toFile(globs) {
+  const json = JSON.stringify(globs);
+  if (Buffer.byteLength(json) <= MAX_GLOB_BYTES) {
+    return undefined;
+  }
+  const file = resolve(tmpdir(), `oxnode-globs-${randomUUID()}.json`);
+  try {
+    writeFileSync(file, json, { flag: "wx", mode: 0o600 });
+    return file;
+  } catch {
+    // No room for it, or no permission: sent as it is, it arrives once the script yields.
+    drop(file);
+    return undefined;
+  }
+}
+
+function drop(file) {
+  try {
+    rmSync(file, { force: true });
+  } catch {}
+}
+
 function openSink() {
   if (!process.env.WATCH_REPORT_DEPENDENCIES) {
     return null;
@@ -36,13 +71,18 @@ function openSink() {
     if (typeof process.send !== "function") {
       return null;
     }
+    // The watcher that takes files says so with its PID. Any other parent gets the list itself:
+    // an older `oxnode watch`, Node.js' own watcher, or an app that runs under a watcher and
+    // forks this process, which has its environment.
+    const takesFiles = Number(process.env.OXNODE_REPORT_FILES) === process.ppid;
     const seen = new Set();
     const send = (message) => {
       if (!process.connected) {
         return;
       }
-      // A glob report goes as it is: the files it lists are those of this run.
-      if (!Array.isArray(message?.["watch:glob"])) {
+      const globs = message?.["watch:glob"];
+      // A glob report is never a repeat: the files it lists are those of this run.
+      if (!Array.isArray(globs)) {
         const url = message?.["watch:import"]?.[0];
         if (typeof url !== "string" || seen.has(url)) {
           return;
@@ -50,8 +90,11 @@ function openSink() {
         seen.add(url);
       }
       try {
+        const file = takesFiles && Array.isArray(globs) ? toFile(globs) : undefined;
         // The callback keeps a failed send from becoming an 'error' event.
-        process.send(message, () => {});
+        process.send(file ? { ...message, "watch:glob": file } : message, (error) => {
+          if (error && file) drop(file);
+        });
       } catch {
         // The parent went away; there is nobody left to tell.
       }

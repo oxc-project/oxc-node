@@ -3,9 +3,15 @@
  * (spawn, kill, timers, output) and feeds back what happens as events.
  */
 
+interface Change {
+  path: string;
+  /** Whether the change still holds, for one that can be undone. Absent, it holds for good. */
+  still?: () => boolean;
+}
+
 interface Debounce {
   firstAt: number;
-  paths: string[];
+  changes: Change[];
 }
 
 export type State =
@@ -21,8 +27,10 @@ export type State =
 
 export type Event =
   | { t: "start" }
-  | { t: "change"; path: string; now: number }
-  | { t: "debounceFired" }
+  /** `still`: whether a change that can be undone still holds; without it, it does. */
+  | { t: "change"; path: string; now: number; still?: () => boolean }
+  /** `movedAt`: when, if a look just now reported changes that no event had yet. */
+  | { t: "debounceFired"; movedAt?: number }
   | { t: "enter" }
   /** The app exited. After a rerun stopped it, what it had started is gone too: command.ts waits for that. */
   | { t: "childExit"; code: number | null; signal: string | null }
@@ -86,6 +94,11 @@ function trigger(
   return { state: { k: "stopping", after: "restart" }, effects };
 }
 
+/** Whether the debounce waits only for changes that can be undone, so that a look before it ends helps. */
+export function mayBeUndone(s: State): boolean {
+  return "debounce" in s && s.debounce !== undefined && s.debounce.changes.every((c) => c.still);
+}
+
 export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; effects: Effect[] } {
   const same = { state: s, effects: [] as Effect[] };
   const hint = cfg.enter ? " (Enter to rerun)" : "";
@@ -113,25 +126,34 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
             effects: [{ e: "log", msg: `watching for changes${hint}` }, { e: "spawn" }],
           };
         case "change": {
-          const db = s.debounce;
-          if (!db) {
-            return {
-              state: { ...s, debounce: { firstAt: ev.now, paths: [ev.path] } },
-              effects: [{ e: "startTimer", id: "debounce", ms: DEBOUNCE_MS }],
-            };
-          }
-          const paths = db.paths.includes(ev.path) ? db.paths : [...db.paths, ev.path];
-          const left = Math.max(0, DEBOUNCE_CAP_MS - (ev.now - db.firstAt));
+          const { path, still, now } = ev;
+          const { firstAt, changes } = s.debounce ?? { firstAt: now, changes: [] };
+          const left = Math.max(0, DEBOUNCE_CAP_MS - (now - firstAt));
           return {
-            state: { ...s, debounce: { firstAt: db.firstAt, paths } },
+            state: { ...s, debounce: { firstAt, changes: [...changes, { path, still }] } },
             effects: [{ e: "startTimer", id: "debounce", ms: Math.min(DEBOUNCE_MS, left) }],
           };
         }
         case "debounceFired": {
           const db = s.debounce;
           if (!db) return same;
-          const more = db.paths.length > 1 ? ` (+${db.paths.length - 1} more)` : "";
-          return trigger(s, `change in ${db.paths[0]}${more}`, cfg);
+          // A script that empties a folder it lists and fills it again changes nothing. Of the
+          // changes under one path, one that holds is enough: two links to a file share a path.
+          const holds = new Map<string, boolean>();
+          for (const { path, still } of db.changes) {
+            holds.set(path, holds.get(path) || (still?.() ?? true));
+          }
+          const left = [...holds.keys()].filter((path) => holds.get(path));
+          const { movedAt } = ev;
+          const stop: Effect[] = movedAt === undefined ? [] : [{ e: "clearTimer", id: "debounce" }];
+          if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: stop };
+          // It may be at it still: wait on, or it would be stopped with the folder half empty. The
+          // changes just reported started the timer again.
+          const early = movedAt !== undefined && movedAt - db.firstAt < DEBOUNCE_CAP_MS;
+          if (early && mayBeUndone(s)) return same;
+          const more = left.length > 1 ? ` (+${left.length - 1} more)` : "";
+          const r = trigger(s, `change in ${left[0]}${more}`, cfg);
+          return { ...r, effects: [...stop, ...r.effects] };
         }
         case "enter": {
           const r = trigger(s, "Enter", cfg);

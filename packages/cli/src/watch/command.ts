@@ -26,7 +26,7 @@ import {
   type ProcRow,
 } from "./kill-tree.js";
 import { createLog, debug } from "./log.js";
-import { step, type Effect, type Event, type State } from "./machine.js";
+import { mayBeUndone, step, type Effect, type Event, type State } from "./machine.js";
 import { fromOxcNode, parseWatchGlobs, parseWatchMessage } from "./messages.js";
 
 const isBareReturn = (chunk: string) => /[\r\n]/.test(chunk) && chunk.replace(/[\r\n]/g, "") === "";
@@ -112,6 +112,8 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
     const env = {
       ...process.env,
       WATCH_REPORT_DEPENDENCIES: "1",
+      // `parseWatchGlobs` reads a report that comes as a file, and removes it.
+      OXNODE_REPORT_FILES: String(process.pid),
       ...ack.env,
       ...tsconfigEnv(args.tsconfig, cwd),
     };
@@ -163,8 +165,13 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       poll: args.poll,
       platform: process.platform,
       matcher,
-      onChange: (p) =>
-        dispatch({ t: "change", path: display(reported.get(fold(p)) ?? p), now: Date.now() }),
+      onChange: (p, still) =>
+        dispatch({
+          t: "change",
+          path: display(reported.get(fold(p)) ?? p),
+          now: Date.now(),
+          still,
+        }),
       debug,
       warn: log,
     });
@@ -198,11 +205,12 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       } catch {}
     };
     const globMatcher = options.globMatcher ?? defaultGlobMatcher;
-    // The globs the current run reported, by everything but their files.
+    // The globs the current run reported. The files count: a module that listed the same glob
+    // later may have found others.
     const runGlobs = new Set<string>();
     const wantGlob = (glob: WatchGlob) => {
-      const { roots, include, exclude = [], dot = false, nocase = false } = glob;
-      const key = JSON.stringify([roots, include, exclude, dot, nocase]);
+      const { roots, include, exclude = [], dot = false, nocase = false, files } = glob;
+      const key = JSON.stringify([roots, include, exclude, dot, nocase, files]);
       if (runGlobs.has(key)) return;
       runGlobs.add(key);
       let test: GlobTest;
@@ -298,12 +306,12 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
           break;
         case "startTimer": {
           clearTimeout(timers.get(e.id));
-          const ev: Event = e.id === "debounce" ? { t: "debounceFired" } : { t: "killTimeout" };
+          const fired = e.id === "debounce" ? endDebounce : () => dispatch({ t: "killTimeout" });
           timers.set(
             e.id,
             setTimeout(() => {
               timers.delete(e.id);
-              dispatch(ev);
+              fired();
             }, e.ms),
           );
           break;
@@ -325,6 +333,14 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       const r = step(state, ev, cfg);
       state = r.state;
       for (const e of r.effects) run(e);
+    }
+
+    // The events may lag behind: with thousands of files they come after the timer.
+    function endDebounce() {
+      if (mayBeUndone(state)) watcher.look();
+      // A change the look reported started the timer again.
+      const movedAt = timers.has("debounce") ? Date.now() : undefined;
+      dispatch({ t: "debounceFired", movedAt });
     }
 
     const onSignal = (sig: NodeJS.Signals) => dispatch({ t: "signal", sig, now: Date.now() });
