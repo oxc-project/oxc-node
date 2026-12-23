@@ -678,9 +678,9 @@ Module._extensions[".ts"] = (module, filename) =>
 Module._resolveFilename = createResolveFilename(Module._resolveFilename, binding);
 ```
 
-In a compiled ES module, `require("./lib.js")` then finds `lib.ts`, even when an old `lib.js` is next to it, and `paths` and `baseUrl` in `tsconfig.json` work.
+In an ES module [compiled to CommonJS](#es-module-syntax-in-a-commonjs-package), `require("./lib.js")` then finds `lib.ts`, even when an old `lib.js` is next to it, and `paths` and `baseUrl` in `tsconfig.json` work.
 
-- `createResolveFilename` only finds files. Your loader compiles them, as `Module._extensions[".ts"]` does above.
+- `createResolveFilename` only finds files. Your loader compiles them, as `Module._extensions[".ts"]` does above; they can also be `.tsx`, `.jsx`, `.mts` or `.cts` files.
 - Compiled code can load helpers from `@oxc-node/core/helpers/`. For projects that can't resolve them, pass `resolveHelper`, which returns a helper's path, or `undefined` for any other request. Call the function you replaced in it: `require.resolve()` would call `resolveHelper` again.
 
   ```js
