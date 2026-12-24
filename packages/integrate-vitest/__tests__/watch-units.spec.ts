@@ -505,6 +505,188 @@ describe("DirWatcher", () => {
     }
   });
 
+  /** On macOS, with a look every 10 ms: `looks` waits for two that start after it. */
+  const looking = () => {
+    const fake = fakeWatch();
+    const s = start({ platform: "darwin", watch: fake.watch, lookEvery: 10 });
+    const look = vi.spyOn(s.w, "look");
+    const looks = async () => {
+      const n = look.mock.calls.length + 2;
+      await until(() => look.mock.calls.length >= n, "two looks");
+    };
+    return { ...s, fake, looks };
+  };
+
+  // A hard link moves the ctime of the file it leads to, and nothing else of it.
+  test("macOS: a look does not take a new hard link to a file for an edit", async () => {
+    const root = temp();
+    const file = join(root, "lib.ts");
+    writeFileSync(file, "1");
+    const { w, changes, looks } = looking();
+    try {
+      w.add(file);
+      await looks();
+      linkSync(file, join(root, "linked.ts"));
+      await looks();
+      unlinkSync(join(root, "linked.ts"));
+      await looks();
+      expect(changes).toEqual([]);
+      writeFileSync(file, "22");
+      await until(() => changes.length > 0, "the edit");
+      await looks();
+      expect(changes).toEqual([file]);
+    } finally {
+      w.close();
+    }
+  });
+
+  test("macOS: an edit that keeps the size and mtime counts when its event comes after a look", async () => {
+    const root = temp();
+    const file = join(root, "lib.ts");
+    writeFileSync(file, "1");
+    utimesSync(file, 1_700_000_000.5, 1_700_000_000.5);
+    const { w, changes, fake, looks } = looking();
+    try {
+      w.add(file);
+      await looks();
+      writeFileSync(file, "2");
+      utimesSync(file, 1_700_000_000.5, 1_700_000_000.5);
+      await looks();
+      expect(changes).toEqual([]);
+      fake.open(root)[0].emit("lib.ts");
+      expect(changes).toEqual([file]);
+    } finally {
+      w.close();
+    }
+  });
+
+  test("a run that links a file it loads before it reports the file is not started again", async () => {
+    const root = temp();
+    const file = join(root, "lib.ts");
+    writeFileSync(file, "1");
+    const { w, changes, looks } = looking();
+    try {
+      w.add(file, true);
+      await looks();
+      w.dropRun();
+      linkSync(file, join(root, "linked.ts"));
+      w.add(file, true);
+      await looks();
+      expect(changes).toEqual([]);
+    } finally {
+      w.close();
+    }
+  });
+
+  test("a hard link made before a restart is no change when its event comes after it", async () => {
+    const root = temp();
+    const file = join(root, "lib.ts");
+    writeFileSync(file, "1");
+    const { w, changes, fake, looks } = looking();
+    try {
+      // The entry point: it stays when a run is dropped.
+      w.add(file);
+      await looks();
+      linkSync(file, join(root, "linked.ts"));
+      w.dropRun();
+      fake.open(root)[0].emit("lib.ts");
+      expect(changes).toEqual([]);
+    } finally {
+      w.close();
+    }
+  });
+
+  // `--env-file=/dev/null`: a write by any process moves the mtime of a device on macOS. A pipe
+  // stands in for it here, as its mtime can be set.
+  test.runIf(process.platform !== "win32")(
+    "macOS: a look does not take a new mtime of a device or a pipe for an edit",
+    async () => {
+      const root = temp();
+      const pipe = join(root, "pipe");
+      expect(spawnSync("mkfifo", [pipe]).status).toBe(0);
+      const { w, changes, looks } = looking();
+      try {
+        w.add(pipe);
+        await looks();
+        utimesSync(pipe, 1_700_000_000.5, 1_700_000_000.5);
+        await looks();
+        expect(changes).toEqual([]);
+        // Gone, and back as a file.
+        rmSync(pipe);
+        await until(() => changes.length === 1, "the removal");
+        writeFileSync(pipe, "1");
+        await until(() => changes.length === 2, "the file");
+        writeFileSync(pipe, "22");
+        await until(() => changes.length === 3, "the edit");
+        await looks();
+        expect(changes).toEqual([pipe, pipe, pipe]);
+      } finally {
+        w.close();
+      }
+    },
+  );
+
+  /** An edit that keeps the size and the mtime, so only the ctime moves. */
+  const keepEdit = async (file: string, body: string) => {
+    // Some file systems have a ctime that moves only every few ms.
+    await new Promise((r) => setTimeout(r, 15));
+    writeFileSync(file, body);
+    utimesSync(file, 1_700_000_000.5, 1_700_000_000.5);
+  };
+
+  // The stat through the new link is the file's own, but for the ctime.
+  test.skipIf(process.platform === "win32")(
+    "a file moved away before its watch opens, with a link to it left in its place, is a change",
+    async () => {
+      const root = temp();
+      const [file, dir] = [join(root, "x.ts"), join(root, "d")];
+      const target = join(dir, "y.ts");
+      mkdirSync(dir);
+      writeFileSync(file, "1");
+      await new Promise((r) => setTimeout(r, 15));
+      const fake = fakeWatch();
+      const { w, changes } = start({ platform: "linux", watch: fake.watch });
+      try {
+        w.add(file);
+        renameSync(file, target);
+        symlinkSync(target, file);
+        await until(() => fake.open(dir).length === 1, "the target's watch");
+        expect(changes).toEqual([file]);
+        writeFileSync(target, "22");
+        fake.open(dir)[0].emit("y.ts");
+        expect(changes).toEqual([file, file]);
+      } finally {
+        w.close();
+      }
+    },
+  );
+
+  // Polling has no event that could still name the file.
+  test("--poll: an edit that keeps the size and mtime counts before the first poll", async () => {
+    const root = temp();
+    const [main, dep] = [join(root, "main.ts"), join(root, "dep.ts")];
+    await keepEdit(main, "1");
+    await keepEdit(dep, "1");
+    const { w, changes } = start({ poll: 5_000 });
+    try {
+      w.add(main);
+      await keepEdit(main, "2");
+      w.look();
+      expect(changes).toEqual([main]);
+      w.add(dep, true);
+      w.dropRun();
+      await keepEdit(dep, "2");
+      w.add(dep, true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(changes).toEqual([main, dep]);
+      // Taken in: no change again.
+      w.look();
+      expect(changes).toEqual([main, dep]);
+    } finally {
+      w.close();
+    }
+  });
+
   test("two roots on one folder: the deeper walk wins", async () => {
     const root = temp();
     const src = join(root, "src");
@@ -2170,6 +2352,49 @@ describe("DirWatcher", () => {
         report();
         await settle();
         expect(changes.sort()).toEqual([a, b].sort());
+      } finally {
+        w.close();
+      }
+    });
+
+    test("an edit between the runs that keeps the size and mtime counts, with an event while only a glob has the file", async () => {
+      const root = temp();
+      const [routes, shared] = [join(root, "routes"), join(root, "shared")];
+      mkdirSync(routes);
+      mkdirSync(shared);
+      const files = ["a.ts", "b.ts", "c.ts"].map((n) => join(routes, n));
+      for (const file of files) await keepEdit(file, "1");
+      const [a, b, c] = files;
+      let loaded = files;
+      if (process.platform !== "win32") {
+        // The run loads b.ts through a link that the glob does not have, and c.ts through one it has.
+        loaded = [a, join(shared, "b.ts"), join(routes, "link.ts")];
+        symlinkSync("../routes/b.ts", loaded[1]);
+        symlinkSync("c.ts", loaded[2]);
+      }
+      const { w, changes, emit, ready } = linux();
+      const glob = () => w.addGlob(globOf(routes, { files: [...new Set([...files, loaded[2]])] }));
+      const imports = () => {
+        for (const file of loaded) w.add(file, true);
+      };
+      try {
+        glob();
+        imports();
+        await ready(routes);
+        for (const [file, body] of [
+          [a, "2"],
+          [b, "3"],
+          [c, "4"],
+        ]) {
+          w.dropRun();
+          glob();
+          await keepEdit(file, body);
+          emit(routes, basename(file));
+          expect(changes).toEqual([]);
+          imports();
+          await settle();
+          expect(changes.splice(0)).toEqual([file]);
+        }
       } finally {
         w.close();
       }

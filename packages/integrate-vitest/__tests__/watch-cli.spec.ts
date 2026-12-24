@@ -545,6 +545,51 @@ ${KEEP}`;
     await o.editUntil(join(root, ".env"), () => "GREETING=two\n", runLine("two"));
   });
 
+  // macOS looks at every file again every 2 s. The app prints `SETTLED` once it has run through
+  // two of these looks, which one that is restarted by them never does.
+  const SETTLED = 'setTimeout(() => console.log("SETTLED"), 5_000);\n';
+  test.runIf(process.platform === "darwin")(
+    "macOS: writes to /dev/null as the env file do not restart the app",
+    async () => {
+      const root = project({
+        "package.json": ESM,
+        // Any process on the machine may write to it: that moves its mtime.
+        "main.ts": `import { writeFileSync } from "node:fs";
+import { s } from "./sentinel.js";
+setInterval(() => writeFileSync("/dev/null", "x"), 100);
+console.log("RUN", s, process.pid);
+${SETTLED}`,
+        "sentinel.ts": sentinel("s1"),
+      });
+      const o = startOxnode(["watch", "--env-file=/dev/null", "main.ts"], root);
+      await o.waitFor(/^SETTLED\n/m);
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("s2"));
+      expect(o.stdout()).toMatch(reason("sentinel.ts"));
+      expect(o.runs()).toHaveLength(2);
+    },
+  );
+
+  test.runIf(process.platform === "darwin")(
+    "macOS: an app that hard-links a file it loads at each start does not restart itself",
+    async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { linkSync, mkdirSync, rmSync } from "node:fs";
+import { s } from "./sentinel.js";
+mkdirSync("out", { recursive: true });
+rmSync("out/sentinel.ts", { force: true });
+linkSync("sentinel.ts", "out/sentinel.ts");
+console.log("RUN", s, process.pid);
+${SETTLED}${KEEP}`,
+        "sentinel.ts": sentinel("s1"),
+      });
+      const o = startOxnode(["watch", "main.ts"], root);
+      await o.waitFor(/^SETTLED\n/m);
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("s2"));
+      expect(o.runs()).toHaveLength(2);
+    },
+  );
+
   test("a Node.js config file edit, and one that fixes a missing file", async () => {
     const root = project({
       "package.json": ESM,
