@@ -141,6 +141,8 @@ export interface Oxnode {
   stdout(): string;
   /** OXNODE_WATCH_DEBUG lines and the app's errors. */
   stderr(): string;
+  /** Both, for the message of a failed check. */
+  output(): string;
   /** Where stdout ends now, to look only at what comes after. */
   mark(): number;
   /** The text after `RUN ` of every complete line the app printed, in order. */
@@ -199,6 +201,7 @@ export function startOxnode(
     child.on("exit", (code, signal) => resolve({ code, signal })),
   );
 
+  const output = () => `--- stdout:\n${buffers.stdout}\n--- stderr:\n${buffers.stderr}`;
   const wait = (
     stream: "stdout" | "stderr",
     re: RegExp,
@@ -215,11 +218,7 @@ export function startOxnode(
       };
       const timer = setTimeout(() => {
         waiters.delete(check);
-        reject(
-          new Error(
-            `timed out waiting for ${re} in ${stream}\n--- stdout:\n${buffers.stdout}\n--- stderr:\n${buffers.stderr}`,
-          ),
-        );
+        reject(new Error(`timed out waiting for ${re} in ${stream}\n${output()}`));
       }, ms);
       waiters.add(check);
       check();
@@ -230,6 +229,7 @@ export function startOxnode(
     exited,
     stdout: () => buffers.stdout,
     stderr: () => buffers.stderr,
+    output,
     mark: () => buffers.stdout.length,
     runs: () =>
       buffers.stdout

@@ -189,13 +189,13 @@ describe("step", () => {
       gone(`./${now}.ts`, now),
       { t: "debounceFired", movedAt: now },
     ];
-    const r = run([gone("./a.ts", 0), ...look(100), ...look(200), ...look(420)], running());
+    const r = run([gone("./a.ts", 0), ...look(100), ...look(600), ...look(4920)], running());
     expect(r.effects).toEqual([timer(100), timer(100), timer(100), timer(80)]);
     expect(r.state.k).toBe("running");
     // Quiet at last, or at the cap: what is still wrong restarts.
     const restarted = { e: "log", msg: "change in ./a.ts (+3 more), restarting" };
     expect(run([{ t: "debounceFired" }], r.state).effects).toContainEqual(restarted);
-    const cap = run([gone("./100.ts", 500), { t: "debounceFired", movedAt: 500 }], r.state);
+    const cap = run([gone("./100.ts", 5000), { t: "debounceFired", movedAt: 5000 }], r.state);
     expect(cap.effects).toContainEqual(restarted);
     expect(cap.effects).toContainEqual({ e: "clearTimer", id: "debounce" });
 
@@ -207,6 +207,48 @@ describe("step", () => {
     const none = run([...undone, { t: "debounceFired", movedAt: 100 }]);
     expect(none.state).toEqual({ k: "idle" });
     expect(none.effects).toEqual([timer(100), timer(100), { e: "clearTimer", id: "debounce" }]);
+  });
+
+  test("an edit made while files come and go restarts 500 ms later at most", () => {
+    const events: Event[] = [];
+    for (let now = 0; now <= 1480; now += 40) {
+      events.push({ t: "change", path: "./a.ts", now, still: () => true });
+      if (now === 1000) events.push({ t: "change", path: "./b.ts", now });
+    }
+    const timers = run(events, running()).effects.flatMap((e) =>
+      e.e === "startTimer" && e.id === "debounce" ? [e.ms] : [],
+    );
+    // Until 1400 ms there is time for a whole wait. The edit was at 1000 ms.
+    expect(timers.slice(0, -2)).toEqual(timers.slice(0, -2).map(() => 100));
+    expect(timers.slice(-2)).toEqual([60, 20]);
+  });
+
+  test("an edit late in the wait for files that come and go does not extend it past 5 s", () => {
+    const still = () => true;
+    const waiting = run([{ t: "change", path: "./a.ts", now: 0, still }], running());
+    const edit: Event = { t: "change", path: "./b.ts", now: 4950 };
+    expect(run([edit], waiting.state).effects).toEqual([
+      { e: "startTimer", id: "debounce", ms: 50 },
+    ]);
+  });
+
+  test("a change takes no longer the more changes wait already", () => {
+    const still = () => true;
+    const half = 50_000;
+    const start = performance.now();
+    let state = running();
+    for (let i = 0; i < 2 * half; i++) {
+      // Files of a glob, then edits of loaded files.
+      const change: Event = { t: "change", path: `./${i}.ts`, now: 0 };
+      state = step(state, i < half ? { ...change, still } : change, cfg).state;
+    }
+    const { effects } = step(state, { t: "debounceFired" }, cfg);
+    // Well below 1 s, but many seconds when each change copies or scans those before it.
+    expect(performance.now() - start).toBeLessThan(3000);
+    expect(effects).toContainEqual({
+      e: "log",
+      msg: `change in ./0.ts (+${2 * half - 1} more), restarting`,
+    });
   });
 
   test("a stale debounceFired does nothing", () => {
