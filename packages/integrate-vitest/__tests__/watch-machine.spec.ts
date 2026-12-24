@@ -232,6 +232,25 @@ describe("step", () => {
     ]);
   });
 
+  test("a change takes no longer the more changes wait already", () => {
+    const still = () => true;
+    const half = 50_000;
+    const start = performance.now();
+    let state = running();
+    for (let i = 0; i < 2 * half; i++) {
+      // Files of a glob, then edits of loaded files.
+      const change: Event = { t: "change", path: `./${i}.ts`, now: 0 };
+      state = step(state, i < half ? { ...change, still } : change, cfg).state;
+    }
+    const { effects } = step(state, { t: "debounceFired" }, cfg);
+    // Well below 1 s, but many seconds when each change copies or scans those before it.
+    expect(performance.now() - start).toBeLessThan(3000);
+    expect(effects).toContainEqual({
+      e: "log",
+      msg: `change in ./0.ts (+${2 * half - 1} more), restarting`,
+    });
+  });
+
   test("a stale debounceFired does nothing", () => {
     expect(run([{ t: "debounceFired" }], running())).toEqual({ state: running(), effects: [] });
   });
