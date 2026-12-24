@@ -799,35 +799,40 @@ ${KEEP}`,
     expect(o.runs(), o.output()).toHaveLength(4);
   });
 
-  // The retry is for a machine that stalls, as above.
-  test(
-    "a script that takes 1 s to empty and refill a folder it globs runs once",
-    { retry: 2 },
-    async () => {
+  // The test does the work of the script: a script cannot tell of the pause it is stopped in.
+  test("a globbed folder that takes 1 s to be emptied and refilled restarts nothing", async ({
+    skip,
+  }) => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const names = Array.from({ length: 20 }, (_, i) => `routes/r${i}.ts`);
       const root = project({
         "package.json": ESM,
-        "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
-import { s } from "./sentinel.js";
+        "main.ts": `import { s } from "./sentinel.js";
 const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
-const files = readdirSync("routes").map((name) => "routes/" + name);
-const cell = new Int32Array(new SharedArrayBuffer(4));
-let due = Date.now();
-const pace = () => Atomics.wait(cell, 0, 0, Math.max(0, (due += 25) - Date.now()));
-for (const file of files) (rmSync(file), pace());
-for (const file of files) (writeFileSync(file, "export {};\\n"), pace());
 console.log("RUN", routes, s, process.pid);
 ${KEEP}`,
-        ...Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`routes/r${i}.ts`, ""])),
+        ...Object.fromEntries(names.map((name) => [name, ""])),
         "sentinel.ts": sentinel("s1"),
       });
       const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
       await o.waitFor(runLine("20 s1"));
+      await o.waitDebug(new RegExp(`^ready ${escapeRe(join(root, "routes"))}$`, "m"));
       await reported(o, join(root, "sentinel.ts"));
+      const files = names.map((name) => join(root, name));
+      const pause = paced([
+        ...files.map((file) => () => rmSync(file)),
+        ...files.map((file) => () => writeFileSync(file, "")),
+      ]);
+      // The watcher waits on for as long as no pause reaches 100 ms: this machine was too slow.
+      if (pause > 80) continue;
       await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("20 s2"));
-      expect(firstReason(o.stdout()), o.output()).toMatch(reason("sentinel.ts"));
-      expect(o.runs(), o.output()).toHaveLength(2);
-    },
-  );
+      const seen = `longest pause ${pause} ms\n${o.output()}`;
+      expect(firstReason(o.stdout()), seen).toMatch(reason("sentinel.ts"));
+      expect(o.runs(), seen).toHaveLength(2);
+      return;
+    }
+    skip("too slow a machine");
+  });
 
   // Above 32 KB the report goes through a file: 350 names of 100 characters.
   const LONG = Object.fromEntries(
@@ -1303,6 +1308,24 @@ function escapeRe(text: string) {
 function reported(o: Oxnode, path: string, what: "watch" | "glob" = "watch") {
   const line = `^${what} ${escapeRe(path)}$`;
   return o.waitDebug(new RegExp(`(?:${line}[\\s\\S]*?){${o.runs().length}}`, "m"));
+}
+
+/**
+ * Runs the steps 25 ms apart, and returns the longest pause between two. In a busy loop, as a
+ * timer can fire more than 100 ms late on a CI machine.
+ */
+function paced(steps: (() => void)[]): number {
+  const start = Date.now();
+  let last = start;
+  let longest = 0;
+  steps.forEach((step, i) => {
+    while (Date.now() < start + 25 * i);
+    step();
+    const now = Date.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+  });
+  return longest;
 }
 
 /** The first restart or rerun reason in `text`, with its line end. */
