@@ -135,9 +135,10 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
         case "change": {
           const { path, still, now } = ev;
           const db: Debounce = s.debounce ?? { until: now + DEBOUNCE_UNDO_CAP_MS, changes: [] };
-          // Only the first change that cannot be undone sets this limit: more must not extend it.
+          // Only the first change that cannot be undone brings the end closer: neither it nor more
+          // of them may extend the wait.
           const first = !still && db.changes.every((c) => c.still);
-          const until = first ? now + DEBOUNCE_CAP_MS : db.until;
+          const until = first ? Math.min(db.until, now + DEBOUNCE_CAP_MS) : db.until;
           const left = Math.max(0, until - now);
           return {
             state: { ...s, debounce: { until, changes: [...db.changes, { path, still }] } },

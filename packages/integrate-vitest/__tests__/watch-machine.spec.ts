@@ -223,6 +223,15 @@ describe("step", () => {
     expect(timers.slice(-2)).toEqual([60, 20]);
   });
 
+  test("an edit late in the wait for files that come and go does not extend it past 5 s", () => {
+    const still = () => true;
+    const waiting = run([{ t: "change", path: "./a.ts", now: 0, still }], running());
+    const edit: Event = { t: "change", path: "./b.ts", now: 4950 };
+    expect(run([edit], waiting.state).effects).toEqual([
+      { e: "startTimer", id: "debounce", ms: 50 },
+    ]);
+  });
+
   test("a stale debounceFired does nothing", () => {
     expect(run([{ t: "debounceFired" }], running())).toEqual({ state: running(), effects: [] });
   });
