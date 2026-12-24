@@ -803,6 +803,7 @@ ${KEEP}`,
   test("a globbed folder that takes 1 s to be emptied and refilled restarts nothing", async ({
     skip,
   }) => {
+    const pauses: number[] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
       const names = Array.from({ length: 20 }, (_, i) => `routes/r${i}.ts`);
       const root = project({
@@ -823,6 +824,7 @@ ${KEEP}`,
         ...files.map((file) => () => rmSync(file)),
         ...files.map((file) => () => writeFileSync(file, "")),
       ]);
+      pauses.push(pause);
       // The watcher waits on for as long as no pause reaches 100 ms: this machine was too slow.
       if (pause > 80) continue;
       await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("20 s2"));
@@ -831,6 +833,8 @@ ${KEEP}`,
       expect(o.runs(), seen).toHaveLength(2);
       return;
     }
+    // The reporter names no skipped test: a CI machine that always skips this one should show.
+    console.warn(`skipped, too slow a machine: paused for up to ${pauses.join(", ")} ms`);
     skip("too slow a machine");
   });
 
@@ -1311,19 +1315,20 @@ function reported(o: Oxnode, path: string, what: "watch" | "glob" = "watch") {
 }
 
 /**
- * Runs the steps 25 ms apart, and returns the longest pause between two. In a busy loop, as a
- * timer can fire more than 100 ms late on a CI machine.
+ * Runs the steps 25 ms apart, and returns the longest pause there can have been between two: from
+ * before one to after the next, as the machine may stall on either side of a step. In a busy loop,
+ * as a timer can fire more than 100 ms late on a CI machine.
  */
 function paced(steps: (() => void)[]): number {
   const start = Date.now();
-  let last = start;
+  let before = start;
   let longest = 0;
   steps.forEach((step, i) => {
     while (Date.now() < start + 25 * i);
+    const from = before;
+    before = Date.now();
     step();
-    const now = Date.now();
-    longest = Math.max(longest, now - last);
-    last = now;
+    longest = Math.max(longest, Date.now() - from);
   });
   return longest;
 }

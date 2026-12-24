@@ -243,8 +243,9 @@ describe("step", () => {
       state = step(state, i < half ? { ...change, still } : change, cfg).state;
     }
     const { effects } = step(state, { t: "debounceFired" }, cfg);
-    // Well below 1 s, but many seconds when each change copies or scans those before it.
-    expect(performance.now() - start).toBeLessThan(3000);
+    // About 1 s under QEMU and far less elsewhere, but many seconds when each change copies or
+    // scans those before it.
+    expect(performance.now() - start).toBeLessThan(6000);
     expect(effects).toContainEqual({
       e: "log",
       msg: `change in ./0.ts (+${2 * half - 1} more), restarting`,
