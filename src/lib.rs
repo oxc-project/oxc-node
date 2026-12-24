@@ -22,11 +22,11 @@ use oxc::{
             Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
             AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
-            BindingRestElement, CallExpression, Class, Declaration, Decorator, Directive,
-            ExportDefaultDeclarationKind, Expression, ForOfStatement, FunctionType,
-            IdentifierReference, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind,
-            Program, SimpleAssignmentTarget, Statement, StringLiteral, TSExternalModuleDeclaration,
-            TSGlobalDeclaration, TSModuleReference, TSNamespaceDeclaration,
+            BindingRestElement, CallExpression, Class, ClassElement, Declaration, Directive,
+            ExportDefaultDeclarationKind, Expression, ForOfStatement, FormalParameter,
+            FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
+            ObjectProperty, ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
+            SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
             TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
@@ -39,6 +39,7 @@ use oxc::{
     parser::{ParseOptions, Parser, ParserReturn},
     semantic::{Scoping, SemanticBuilder, SymbolId},
     span::{SPAN, SourceType, Span},
+    str::Ident,
     syntax::{module_record::ModuleRecord, node::NodeId, scope::ScopeFlags},
     transformer::{
         ClassPropertiesOptions, CompilerAssumptions, DecoratorOptions, ES2022Options,
@@ -2768,6 +2769,148 @@ fn glob_importer(
     import_glob::importer_path(src_path, cwd)
 }
 
+/// Stands for a constructor parameter in the field written for its parameter property. It is
+/// not a valid name, so oxc never takes it for one of the constructor's bindings, which it
+/// renames where a field initializer uses the same name.
+const PARAMETER: &str = "\0";
+
+/// Writes out the parameter properties of decorated classes, in the order `tsc` gives them.
+/// `class A { constructor(public x: T) {} }` becomes
+/// - `class A { x; constructor(x: T) { this.x = x; } }` under `useDefineForClassFields`,
+/// - `class A { x = x; constructor(x: T) {} }` without it, where the initializer is the
+///   parameter: a [`PARAMETER`] that [`NameParameters`] names once oxc has lowered the class.
+///
+/// oxc lowers the fields of every class with standard decorators, and then assigns a
+/// parameter property ahead of everything else it moves into the constructor. Under define
+/// semantics `tsc` declares the field first, which hides an inherited accessor, and assigns
+/// it after the field initializers. Under assignment semantics it assigns it after the
+/// callbacks that method decorators pass to `addInitializer`. oxc places a field that way.
+struct ParameterProperties<'a> {
+    ast: AstBuilder<'a>,
+    use_define_for_class_fields: bool,
+    /// Whether a [`PARAMETER`] was written.
+    unnamed: bool,
+}
+
+impl<'a> VisitMut<'a> for ParameterProperties<'a> {
+    fn visit_class(&mut self, class: &mut Class<'a>) {
+        walk_mut::walk_class(self, class);
+        if class.decorators.is_empty()
+            && !class.body.body.iter().any(|element| element.has_decorator())
+        {
+            return;
+        }
+        let derived = class.heritage.is_some();
+        let fields = class.body.body.iter_mut().find_map(|element| match element {
+            ClassElement::MethodDefinition(method) if method.kind.is_constructor() => {
+                self.write_out(&mut method.value, derived)
+            }
+            _ => None,
+        });
+        if let Some(fields) = fields {
+            class.body.body.splice(0..0, fields);
+        }
+    }
+}
+
+impl<'a> ParameterProperties<'a> {
+    /// Turns the parameter properties of `constructor` into plain parameters and returns the
+    /// fields to declare. `None` leaves the constructor to oxc: one without a body (an overload
+    /// or an ambient class), or a derived class with no `super()` statement at the top level of
+    /// its body, which leaves no place the assignments could go.
+    fn write_out(
+        &mut self,
+        constructor: &mut oxc::ast::ast::Function<'a>,
+        derived: bool,
+    ) -> Option<Vec<ClassElement<'a>>> {
+        let ast = &self.ast;
+        let statements = &mut constructor.body.as_mut()?.statements;
+        let position = if derived {
+            statements.iter().position(|statement| {
+                matches!(statement, Statement::ExpressionStatement(statement)
+                    if statement.expression.is_super_call_expression())
+            })? + 1
+        } else {
+            0
+        };
+        let mut fields = Vec::new();
+        let mut assignments = Vec::new();
+        for param in &mut constructor.params.items {
+            if !param.has_modifier() {
+                continue;
+            }
+            let Some(ident) = param.pattern.get_binding_identifier() else { continue };
+            let (span, name) = (ident.span, ident.name);
+            param.accessibility = None;
+            param.readonly = false;
+            param.r#override = false;
+            let value = if self.use_define_for_class_fields {
+                assignments.push(Statement::new_expression_statement(
+                    SPAN,
+                    Expression::new_assignment_expression(
+                        SPAN,
+                        AssignmentOperator::Assign,
+                        AssignmentTarget::new_static_member_expression(
+                            span,
+                            Expression::new_this_expression(span, ast),
+                            IdentifierName::new(SPAN, name, ast),
+                            false,
+                            ast,
+                        ),
+                        Expression::new_identifier(span, name, ast),
+                        ast,
+                    ),
+                    ast,
+                ));
+                None
+            } else {
+                self.unnamed = true;
+                Some(Expression::new_identifier(span, PARAMETER, ast))
+            };
+            fields.push(ClassElement::new_property_definition(
+                span,
+                PropertyDefinitionType::PropertyDefinition,
+                [],
+                PropertyKey::new_static_identifier(span, name, ast),
+                None,
+                value,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                ast,
+            ));
+        }
+        statements.splice(position..position, assignments);
+        Some(fields)
+    }
+}
+
+/// Gives every [`PARAMETER`] the name of the parameter it shares its span with, as oxc left
+/// it. By now the reference is in the constructor's body, which is visited after the parameters.
+#[derive(Default)]
+struct NameParameters<'a>(HashMap<u32, Ident<'a>>);
+
+impl<'a> VisitMut<'a> for NameParameters<'a> {
+    fn visit_formal_parameter(&mut self, param: &mut FormalParameter<'a>) {
+        if let Some(ident) = param.pattern.get_binding_identifier() {
+            self.0.insert(ident.span.start, ident.name);
+        }
+        walk_mut::walk_formal_parameter(self, param);
+    }
+
+    fn visit_identifier_reference(&mut self, ident: &mut IdentifierReference<'a>) {
+        if ident.name == PARAMETER
+            && let Some(name) = self.0.get(&ident.span.start)
+        {
+            ident.name = *name;
+        }
+    }
+}
+
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
 /// parsing so the CommonJS sniff path can decide from the parse result and transform
 /// straight away, without a second parse. `glob_importer` is [`glob_importer`]'s answer.
@@ -2784,22 +2927,20 @@ fn transform_program<'a>(
     mut module_runner: Option<&mut ModuleRunner>,
     glob_importer: Option<String>,
 ) -> Result<Output> {
+    let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     let legacy_decorators =
         compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
-    if !legacy_decorators && has_decorator(program, source_str) {
-        // A tsconfig only claims JavaScript files with `allowJs` (see
-        // `TsconfigSource::for_importer`), so `experimentalDecorators` alone never reaches one.
-        let allow_js =
-            if program.source_type.is_javascript() { " and `\"allowJs\": true`" } else { "" };
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!(
-                "Failed to transform {}: decorators require `\"experimentalDecorators\": true`\
-                 {allow_js} in a tsconfig.json that includes this file; standard (TC39) \
-                 decorators are not supported yet",
-                src_path.display()
-            ),
-        ));
+    let mut unnamed_parameters = false;
+    // A decorator cannot be written without an `@`, so most files skip the walk.
+    if !legacy_decorators
+        && program.source_type.is_typescript()
+        && memchr::memchr(b'@', source_str.as_bytes()).is_some()
+    {
+        let ast = AstBuilder::from_program(allocator, program);
+        let mut properties =
+            ParameterProperties { ast, use_define_for_class_fields, unnamed: false };
+        properties.visit_program(program);
+        unnamed_parameters = properties.unnamed;
     }
 
     // `with_enum_eval` pre-computes each enum member's value for the transformer.
@@ -2813,16 +2954,14 @@ fn transform_program<'a>(
     // JavaScript on its way out.
     let cts = is_cts(program.source_type);
 
-    let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     // `useDefineForClassFields` selects `[[Define]]` semantics; oxc's `setPublicClassFields`
     // assumption selects the opposite, `[[Set]]`, so it is the negation of it.
     let set_public_class_fields = !use_define_for_class_fields;
-    let legacy_decorators =
-        compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
     // Every Node.js release with `module.register()` runs class fields, `#private` members
     // and static blocks natively, so they are only lowered where the emitted class has to
     // differ from the source: `[[Set]]` field semantics, and legacy decorators, which are
-    // applied to the lowered class.
+    // applied to the lowered class. Standard decorators need no entry here: oxc lowers the
+    // classes that use them and leaves the others native.
     let lower_class_features = set_public_class_fields || legacy_decorators;
     let TransformerReturn { diagnostics, scoping, .. } = Transformer::new(
         allocator,
@@ -2831,9 +2970,10 @@ fn transform_program<'a>(
             assumptions: CompilerAssumptions { set_public_class_fields, ..Default::default() },
             decorator: DecoratorOptions {
                 legacy: legacy_decorators,
-                // Read only without `legacy`, where decorators were rejected above. `None` follows
-                // `env`, which has no target, so `accessor` stays as written there.
-                lower: None,
+                // Read only without `legacy`: lowers standard (TC39) decorators and `accessor`
+                // fields, which no Node.js release parses. `None` would follow `env`, which has
+                // no target here, and leave both as written.
+                lower: Some(true),
                 emit_decorator_metadata: compiler_options
                     .and_then(|c| c.emit_decorator_metadata)
                     .unwrap_or(false),
@@ -2940,6 +3080,10 @@ fn transform_program<'a>(
             return Err(require_async_module_error(src_path));
         }
         return Err(diagnostics_error("transform", diagnostics.into_vec(), source_str, src_path));
+    }
+
+    if unnamed_parameters {
+        NameParameters::default().visit_program(program);
     }
 
     if cts {
@@ -3525,7 +3669,7 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
                 scoping.get_root_binding(name.as_str().into()).is_none()
                     && !scoping
                         .root_unresolved_references()
-                        .contains_key(&oxc::str::Ident::from(name.as_str()))
+                        .contains_key(&Ident::from(name.as_str()))
             })
             .expect("an unused name")
     });
@@ -5879,59 +6023,6 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
     (resolver, tsconfig_source)
 }
 
-/// Whether `program` contains a decorator that survives type stripping.
-///
-/// oxc lowers only legacy (`experimentalDecorators`) decorators; without that option it
-/// emits them untouched, and no Node.js release parses decorator syntax, so the file
-/// would fail at the `@` with a bare `SyntaxError: Invalid or unexpected token`. Finding
-/// one lets the transform say what to change instead. A decorator cannot be written
-/// without an `@`, so most files are ruled out by one `memchr` pass and never walked.
-///
-/// Ambient declarations (`declare class`, and anything inside `declare namespace`,
-/// `declare module "x"` or `declare global`) are erased whole, decorators included, and
-/// `tsc` accepts decorators there without `experimentalDecorators`, so they are skipped.
-fn has_decorator(program: &Program<'_>, source: &str) -> bool {
-    struct DecoratorFinder(bool);
-
-    impl<'a> Visit<'a> for DecoratorFinder {
-        fn visit_decorator(&mut self, _decorator: &Decorator<'a>) {
-            self.0 = true;
-        }
-
-        fn visit_class(&mut self, class: &Class<'a>) {
-            if !class.declare {
-                walk::walk_class(self, class);
-            }
-        }
-
-        fn visit_ts_namespace_declaration(&mut self, namespace: &TSNamespaceDeclaration<'a>) {
-            if !namespace.declare {
-                walk::walk_ts_namespace_declaration(self, namespace);
-            }
-        }
-
-        // `module "x" {}` and `global {}` are only valid in an ambient context, so they
-        // are erased whether or not they carry `declare` themselves.
-        fn visit_ts_external_module_declaration(
-            &mut self,
-            _module: &TSExternalModuleDeclaration<'a>,
-        ) {
-        }
-
-        fn visit_ts_global_declaration(&mut self, _global: &TSGlobalDeclaration<'a>) {}
-    }
-
-    // A declaration file is ambient throughout, `declare` or not, and emits nothing.
-    if program.source_type.is_typescript_definition()
-        || memchr::memchr(b'@', source.as_bytes()).is_none()
-    {
-        return false;
-    }
-    let mut finder = DecoratorFinder(false);
-    finder.visit_program(program);
-    finder.0
-}
-
 /// `Failed to parse <path>` or `Failed to transform <path>`, with the report of [`join_errors`].
 fn diagnostics_error(action: &str, errors: Vec<OxcDiagnostic>, source: &str, path: &Path) -> Error {
     let report = join_errors(errors, source, path);
@@ -6396,49 +6487,6 @@ mod tests {
     // The Windows `file:` URL matrix lives with the module in
     // windows_file_url.rs; what remains here is the platform behavior this
     // file owns.
-
-    fn parses_with_decorator(source: &str) -> bool {
-        parses_with_decorator_as(source, SourceType::ts())
-    }
-
-    fn parses_with_decorator_as(source: &str, source_type: SourceType) -> bool {
-        let allocator = Allocator::default();
-        let ret = Parser::new(&allocator, source, source_type).parse();
-        assert!(ret.diagnostics.is_empty(), "{source:?} should parse");
-        has_decorator(&ret.program, source)
-    }
-
-    #[test]
-    fn has_decorator_finds_every_decorator_position() {
-        assert!(parses_with_decorator("@dec class A {}"));
-        assert!(parses_with_decorator("export default @dec class {}"));
-        assert!(parses_with_decorator("class A { @dec method() {} }"));
-        assert!(parses_with_decorator("class A { @dec accessor x = 1; }"));
-        assert!(parses_with_decorator("class A { constructor(@inject x: number) {} }"));
-        assert!(parses_with_decorator("const A = class { @dec static y = 1; };"));
-    }
-
-    #[test]
-    fn has_decorator_ignores_an_at_sign_outside_decorators() {
-        assert!(!parses_with_decorator("class A {}"));
-        assert!(!parses_with_decorator("/** @deprecated */ class A {}"));
-        assert!(!parses_with_decorator("const email = \"a@b.c\";"));
-        assert!(!parses_with_decorator("const t = `@${1}`; // @ts-ignore"));
-    }
-
-    #[test]
-    fn has_decorator_skips_ambient_declarations() {
-        assert!(!parses_with_decorator("@dec declare class A { @dec x: string }"));
-        assert!(!parses_with_decorator("export @dec declare class A {}"));
-        assert!(!parses_with_decorator("declare namespace N { @dec class A { @dec x: string } }"));
-        assert!(!parses_with_decorator("declare module \"m\" { @dec class A {} }"));
-        assert!(!parses_with_decorator("declare global { @dec class A {} }"));
-        // Only the ambient part is skipped.
-        assert!(parses_with_decorator("@dec declare class A {}\n@dec class B {}"));
-        assert!(parses_with_decorator("namespace N { @dec class A {} }"));
-        // Everything in a declaration file is ambient, `declare` or not.
-        assert!(!parses_with_decorator_as("export @dec class A {}", SourceType::d_ts()));
-    }
 
     // Expected strings below are what Node's `pathToFileURL` writes for the
     // same path (issue #837).

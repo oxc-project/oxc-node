@@ -418,6 +418,22 @@ transformation. These include path aliases, module and JSX settings, legacy
 decorators and decorator metadata, class-field semantics, and relative import
 extension rewriting.
 
+### Decorators
+
+As in `tsc`, the tsconfig picks the decorator semantics:
+
+- By default, and in a file no tsconfig covers, decorators are standard (TC39)
+  ones. They and `accessor` fields are compiled away, as no Node.js release runs
+  them.
+- With `"experimentalDecorators": true`, decorators are legacy ones, and
+  `"emitDecoratorMetadata": true` records their types. `include`, and its default
+  of every file, only covers a JavaScript file with `"allowJs": true`. One listed
+  in `files`, or run with an explicit tsconfig, does not need it.
+
+Standard decorators cannot decorate parameters. A file with a parameter
+decorator, as dependency injection frameworks use, needs
+`experimentalDecorators` and fails to transform without it.
+
 ### ES module syntax in a CommonJS package
 
 A `.ts`, `.tsx`, `.js` or `.jsx` file with `import`/`export` syntax in a
@@ -732,8 +748,8 @@ installed in the process: no loader hooks, no `require.extensions`, nothing in
 `import()` and `require()` calls keep working as before. Inside the importer:
 
 - Files are transformed as the loader transforms them, with the same
-  `tsconfig.json` lookup: path aliases, enums, legacy decorators, JSX,
-  extensionless imports, JSON, `.mts`/`.cts`, top-level await.
+  `tsconfig.json` lookup: path aliases, enums, decorators, JSX, extensionless
+  imports, JSON, `.mts`/`.cts`, top-level await.
 - A file is an ES module when its extension or `package.json` says so, or when it
   uses `import`, `export`, `import.meta` or top-level await. Type-only imports and
   exports such as `import type` do not count. Other files run as CommonJS, even

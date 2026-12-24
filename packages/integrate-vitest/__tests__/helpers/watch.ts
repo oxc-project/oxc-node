@@ -1,13 +1,16 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -75,6 +78,20 @@ export function atomicWrite(file: string, contents: string): void {
   const temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, contents);
   renameSync(temp, file);
+}
+
+/**
+ * Writes each of `contents` over the file in turn. They must be as long as what it holds, as it
+ * is not emptied first: `write` does that, and an app that starts before the text follows, on a
+ * CI machine that stalls there, reads an empty file.
+ */
+export function overwrite(file: string, ...contents: string[]): void {
+  const fd = openSync(file, "r+");
+  try {
+    for (const text of contents) writeSync(fd, text, 0);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Removes the file first: for `editUntil`, where only a file that appears is a change. */

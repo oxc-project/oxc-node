@@ -36,14 +36,14 @@ if (!isMainThread) {
 // transformer and registers a resolver for that tag: a tagged specifier only ever
 // resolves against the copy that emitted it.
 //
-// `register.mjs` computes this module's tag too: a file compiled to CommonJS here
-// `require()`s its helpers on the main thread, which has to resolve them.
+// The tag is a hash of the copy's folder, the same one `register.mjs` computes: a file can
+// be transformed on one thread and have its helpers resolved on the other.
 const HELPER_SPECIFIER_PREFIX = "@oxc-node/core/helpers/";
 const HELPER_TAGGED_PREFIX = "@oxc-node/core@";
 const HELPER_TAG =
   "c" +
   createHash("sha256")
-    .update(import.meta.url)
+    .update(new URL(".", import.meta.url).href)
     .digest("hex")
     .slice(0, 12);
 const HELPER_MODULE_NAME = `${HELPER_TAGGED_PREFIX}${HELPER_TAG}`;

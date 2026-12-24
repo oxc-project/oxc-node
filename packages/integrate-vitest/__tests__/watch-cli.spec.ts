@@ -13,6 +13,7 @@ import {
   EMULATED,
   isGone,
   MAJOR,
+  overwrite,
   POSIX,
   project,
   reason,
@@ -442,14 +443,14 @@ console.log("RUN", v, s, process.pid);\n${KEEP}`,
     await o.watched(join(root, "dep.ts"));
     await o.watched(join(root, "sentinel.ts"));
     // First show that the folder watch is live, so no write below is lost.
-    await o.editUntil(join(root, "dep.ts"), () => value("live"), runLine("live s1"));
+    await o.editUntil(join(root, "dep.ts"), () => value("b0"), runLine("b0 s1"));
     await reported(o, join(root, "dep.ts"));
     const from = o.mark();
     const before = o.runs().length;
     // Back to back: a timer between writes can stall past the debounce on a busy CI machine.
-    for (let i = 1; i <= 5; i++) writeFileSync(join(root, "dep.ts"), value(`b${i}`));
+    overwrite(join(root, "dep.ts"), ...[1, 2, 3, 4, 5].map((i) => value(`b${i}`)));
     await o.waitFor(runLine("b5 s1"), 20_000, from);
-    await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("b5 s2"));
+    await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("b5 s2"), overwrite);
     expect(
       o
         .runs()
@@ -459,7 +460,7 @@ console.log("RUN", v, s, process.pid);\n${KEEP}`,
     // Up to the sentinel's run: on a slow machine editUntil may write it again after that.
     const text = o.stdout().slice(from);
     const upTo = text.slice(0, text.search(runLine("b5 s2")));
-    expect(count(upTo, /\[oxnode\] change in /)).toBe(2);
+    expect(count(upTo, /\[oxnode\] change in /), text).toBe(2);
     expect(firstReason(text)).toMatch(reason("dep.ts"));
   });
 
