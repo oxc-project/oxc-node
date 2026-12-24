@@ -12,6 +12,8 @@ interface Change {
 interface Debounce {
   firstAt: number;
   changes: Change[];
+  /** Whether every change can be undone. */
+  undoable: boolean;
 }
 
 export type State =
@@ -59,6 +61,11 @@ export interface MachineConfig {
 
 export const DEBOUNCE_MS = 100;
 export const DEBOUNCE_CAP_MS = 500;
+/**
+ * The cap while every change can be undone. Stopped halfway, a script that fills a folder again
+ * would leave it half empty for good. A folder that never rests still restarts the app.
+ */
+export const UNDO_CAP_MS = 5000;
 /** A second SIGINT counts as a second press only after this long; sooner, it is npm forwarding. */
 export const SECOND_PRESS_MS = 500;
 
@@ -96,7 +103,7 @@ function trigger(
 
 /** Whether the debounce waits only for changes that can be undone, so that a look before it ends helps. */
 export function mayBeUndone(s: State): boolean {
-  return "debounce" in s && s.debounce !== undefined && s.debounce.changes.every((c) => c.still);
+  return "debounce" in s && s.debounce !== undefined && s.debounce.undoable;
 }
 
 export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; effects: Effect[] } {
@@ -127,10 +134,14 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           };
         case "change": {
           const { path, still, now } = ev;
-          const { firstAt, changes } = s.debounce ?? { firstAt: now, changes: [] };
-          const left = Math.max(0, DEBOUNCE_CAP_MS - (now - firstAt));
+          const before = s.debounce ?? { firstAt: now, changes: [], undoable: true };
+          const { firstAt } = before;
+          const undoable = before.undoable && still !== undefined;
+          const cap = undoable ? UNDO_CAP_MS : DEBOUNCE_CAP_MS;
+          const left = Math.max(0, cap - (now - firstAt));
+          const changes = [...before.changes, { path, still }];
           return {
-            state: { ...s, debounce: { firstAt, changes: [...changes, { path, still }] } },
+            state: { ...s, debounce: { firstAt, changes, undoable } },
             effects: [{ e: "startTimer", id: "debounce", ms: Math.min(DEBOUNCE_MS, left) }],
           };
         }
@@ -149,7 +160,7 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: stop };
           // It may be at it still: wait on, or it would be stopped with the folder half empty. The
           // changes just reported started the timer again.
-          const early = movedAt !== undefined && movedAt - db.firstAt < DEBOUNCE_CAP_MS;
+          const early = movedAt !== undefined && movedAt - db.firstAt < UNDO_CAP_MS;
           if (early && mayBeUndone(s)) return same;
           const more = left.length > 1 ? ` (+${left.length - 1} more)` : "";
           const r = trigger(s, `change in ${left[0]}${more}`, cfg);

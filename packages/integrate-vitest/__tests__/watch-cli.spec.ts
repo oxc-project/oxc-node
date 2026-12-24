@@ -799,6 +799,41 @@ ${KEEP}`,
     expect(o.runs()).toHaveLength(4);
   });
 
+  // Stopped halfway, the script would leave the folder half empty for good. The retry is for a
+  // machine that pauses it for 100 ms, as above.
+  test(
+    "a script that takes a second to refill a folder it globs is not stopped halfway",
+    { retry: 2 },
+    async () => {
+      const root = project({
+        "package.json": ESM,
+        // It pauses for 20 ms after every 10 files, 40 times in all.
+        "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { s } from "./sentinel.js";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+const files = readdirSync("routes").map((name) => "routes/" + name);
+const slowly = (act: (file: string) => void) =>
+  files.forEach((file, i) => {
+    act(file);
+    if (i % 10 === 9) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  });
+slowly((file) => rmSync(file));
+slowly((file) => writeFileSync(file, "export {};\\n"));
+console.log("RUN", routes, s, process.pid);
+${KEEP}`,
+        ...Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`routes/r${i}.ts`, ""])),
+        "sentinel.ts": sentinel("s1"),
+      });
+      const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+      // Any run: one that comes after a restart finds fewer files.
+      await o.waitFor(/^RUN /m);
+      await reported(o, join(root, "sentinel.ts"));
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), /^RUN \d+ s2 \d+\n/m);
+      expect(firstReason(o.stdout())).toMatch(reason("sentinel.ts"));
+      expect(o.runs().map((run) => run.split(" ")[0])).toEqual(["200", "200"]);
+    },
+  );
+
   // Above 32 KB the report goes through a file: 350 names of 100 characters.
   const LONG = Object.fromEntries(
     Array.from({ length: 350 }, (_, i) => [`routes/${"r".repeat(100)}${i}.ts`, ""]),
@@ -965,7 +1000,7 @@ ${KEEP}`,
     expect(o.stdout()).toMatch(reason("routes/b.ts"));
   });
 
-  // The watcher waits while files come and go, with no pause of 100 ms, for 500 ms at most. A slow
+  // The watcher waits while files come and go, with no pause of 100 ms, for 5 s at most. A slow
   // --poll stands in for events that come late, as they do for thousands of files on macOS.
   test("a globbed folder that takes a while to be written again restarts nothing on the way", async ({
     skip,

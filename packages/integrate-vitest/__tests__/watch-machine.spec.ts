@@ -190,14 +190,26 @@ describe("step", () => {
       { t: "debounceFired", movedAt: now },
     ];
     const r = run([gone("./a.ts", 0), ...look(100), ...look(200), ...look(420)], running());
-    expect(r.effects).toEqual([timer(100), timer(100), timer(100), timer(80)]);
+    expect(r.effects).toEqual([timer(100), timer(100), timer(100), timer(100)]);
     expect(r.state.k).toBe("running");
-    // Quiet at last, or at the cap: what is still wrong restarts.
-    const restarted = { e: "log", msg: "change in ./a.ts (+3 more), restarting" };
-    expect(run([{ t: "debounceFired" }], r.state).effects).toContainEqual(restarted);
-    const cap = run([gone("./100.ts", 500), { t: "debounceFired", movedAt: 500 }], r.state);
-    expect(cap.effects).toContainEqual(restarted);
+    const restarted = (more: number): Effect => ({
+      e: "log",
+      msg: `change in ./a.ts (+${more} more), restarting`,
+    });
+    // Quiet at last: what is still wrong restarts.
+    expect(run([{ t: "debounceFired" }], r.state).effects).toContainEqual(restarted(3));
+    // A script on a slow machine is at it for longer than the 500 ms an edit waits at most.
+    const slow = run([...look(500), ...look(4_950)], r.state);
+    expect(slow.effects).toEqual([timer(100), timer(50)]);
+    expect(slow.state.k).toBe("running");
+    // At the cap, it restarts even so.
+    const cap = run(look(5_000), slow.state);
+    expect(cap.effects).toContainEqual(restarted(6));
     expect(cap.effects).toContainEqual({ e: "clearTimer", id: "debounce" });
+    // So does an edit of a loaded file in the middle of it, at once.
+    const late = run([{ t: "change", path: "./b.ts", now: 600 }], r.state);
+    expect(late.effects).toEqual([timer(0)]);
+    expect(run([{ t: "debounceFired" }], late.state).state).toEqual(stopping("restart"));
 
     // An edit of a loaded file does not wait for them.
     const edit: Event = { t: "change", path: "./b.ts", now: 0 };
