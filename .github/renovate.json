@@ -1,6 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>Boshen/renovate", "helpers:pinGitHubActionDigestsToSemver"],
+  "updatePinnedDependencies": true,
   "packageRules": [
     {
       "matchManagers": ["cargo", "npm"],
@@ -12,6 +13,24 @@
       "matchFileNames": ["packages/bench/package.json"],
       "matchDepNames": ["typescript"],
       "allowedVersions": "<7"
+    },
+    {
+      "description": "globstar has to stay on the version that Rolldown uses (see the comment in Cargo.toml), so a person decides when to merge its update",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["globstar"],
+      "groupName": null,
+      "automerge": false
+    },
+    {
+      "description": "The emnapi packages have to move together with @emnapi/core, which comes in only through other packages (see #866)",
+      "matchManagers": ["npm"],
+      "matchDepNames": ["emnapi", "@emnapi/runtime"],
+      "enabled": false
+    },
+    {
+      "description": "A custom manager in Boshen/renovate already updates rust-toolchain.toml, so the built-in manager would open a second PR for the same line",
+      "matchManagers": ["rust-toolchain"],
+      "enabled": false
     }
   ]
 }
