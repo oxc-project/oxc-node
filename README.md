@@ -192,6 +192,11 @@ watcher ignores `SIGHUP`.
 - **Docker, WSL (`/mnt/c`) and network drives** often send no file events. Use
   `--poll`.
 - **Linux `ENOSPC`.** Raise `fs.inotify.max_user_watches`, or use `--poll`.
+- **Edits that keep the size and the mtime.** `cp -p` can overwrite a file with
+  other content and leave both as they were. `oxnode watch` then restarts only
+  when a file event names the file. It misses the edit if the system drops the
+  event, or if the edit comes while the app starts, before oxnode watches the
+  folder. Touch the file, press Return, or use `--poll`, which needs no event.
 - **Globs** need Node 22.5 or later.
 - **Return and stdin.** On a terminal, oxnode and the app both read stdin, so a
   line typed for the app can go to oxnode. If the app reads the terminal (a
