@@ -288,6 +288,32 @@ await probe("hashbang", async () => {
   const m = await imp.import("./hashbang.ts");
   return [m.shebang === "ok", m.shebang];
 });
+// Whether loading files leaves less than 2 KB each: the median growth of the heap over
+// batches of 10, after a first batch to warm up. A leak grows every batch; a one-time cost
+// moves one or two of them, which the median leaves out. One such cost: V8 compiles hot
+// functions on another thread, and until it is done with one of the importer's, the decoded
+// source map that function last worked on, about 240 KB, can stay in the heap. Several small
+// batches, since that can come and go more than once.
+async function leavesNothing(files, load) {
+  const batch = 10;
+  const loadBatch = async (start) => {
+    for (const file of files.slice(start, start + batch)) await load(file);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // A plain `gc()` leaves garbage unswept in `heapUsed`; the last-resort one does not.
+    globalThis.gc({ type: "major", execution: "sync", flavor: "last-resort" });
+    return process.memoryUsage().heapUsed;
+  };
+  let before = await loadBatch(0);
+  const growth = [];
+  for (let start = batch; start < files.length; start += batch) {
+    const after = await loadBatch(start);
+    growth.push((after - before) / batch / 1024);
+    before = after;
+  }
+  const kb = growth.toSorted((a, b) => a - b)[growth.length >> 1];
+  const batches = growth.map((value) => value.toFixed(1)).join(" ");
+  return [kb < 2, `${kb.toFixed(1)} KB per file (by batch: ${batches})`];
+}
 // Bounded, not exact: 200 runs of a module with a 2000-entry array must not keep them.
 await probe("memory-module-cache-false", async () => {
   const fresh = createImporter(path.join(DIR, "host.mjs"), { moduleCache: false });
@@ -305,22 +331,13 @@ await probe("memory-module-cache-false-new-files", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oxc-node-importer-files-"));
   try {
     const body = Array.from({ length: 1200 }, (_, i) => `export const v${i}: number = ${i};`).join("\n");
-    const files = Array.from({ length: 120 }, (_, i) => {
+    const files = Array.from({ length: 100 }, (_, i) => {
       const file = path.join(dir, `m${i}.ts`);
       fs.writeFileSync(file, body);
       return file;
     });
     const fresh = createImporter(path.join(dir, "host.mjs"), { moduleCache: false });
-    // A plain `gc()` leaves garbage unswept in `heapUsed`; the last-resort one does not.
-    const collect = () => globalThis.gc({ type: "major", execution: "sync", flavor: "last-resort" });
-    for (const file of files.slice(0, 20)) await fresh.import(file);
-    collect();
-    const before = process.memoryUsage().heapUsed;
-    for (const file of files.slice(20)) await fresh.import(file);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    collect();
-    const kb = (process.memoryUsage().heapUsed - before) / 100 / 1024;
-    return [kb < 2, `${kb.toFixed(1)} KB per file`];
+    return await leavesNothing(files, (file) => fresh.import(file));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -331,22 +348,13 @@ await probe("memory-failed-new-files", async () => {
   try {
     const lines = Array.from({ length: 600 }, (_, i) => `export const v${i}: number = ${i};`);
     const body = [...lines, "throw new Error('fails');"].join("\n");
-    const files = Array.from({ length: 120 }, (_, i) => {
+    const files = Array.from({ length: 100 }, (_, i) => {
       const file = path.join(dir, `m${i}.ts`);
       fs.writeFileSync(file, body);
       return file;
     });
     const cached = createImporter(path.join(dir, "host.mjs"));
-    const collect = () => globalThis.gc({ type: "major", execution: "sync", flavor: "last-resort" });
-    const load = (file) => cached.import(file).catch(() => {});
-    for (const file of files.slice(0, 20)) await load(file);
-    collect();
-    const before = process.memoryUsage().heapUsed;
-    for (const file of files.slice(20)) await load(file);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    collect();
-    const kb = (process.memoryUsage().heapUsed - before) / 100 / 1024;
-    return [kb < 2, `${kb.toFixed(1)} KB per file`];
+    return await leavesNothing(files, (file) => cached.import(file).catch(() => {}));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -357,7 +365,7 @@ await probe("memory-failed-caught-new-files", async () => {
   try {
     const lines = Array.from({ length: 600 }, (_, i) => `export const v${i}: number = ${i};`);
     const body = [...lines, "throw new Error('fails');"].join("\n");
-    const files = Array.from({ length: 120 }, (_, i) => {
+    const files = Array.from({ length: 100 }, (_, i) => {
       const file = path.join(dir, `m${i}.ts`);
       fs.writeFileSync(file, body);
       return file;
@@ -368,15 +376,7 @@ await probe("memory-failed-caught-new-files", async () => {
         "  try { await import(file); } catch {}\n}\n",
     );
     const { tryLoad } = await createImporter(path.join(dir, "host.mjs")).import("./loader.ts");
-    const collect = () => globalThis.gc({ type: "major", execution: "sync", flavor: "last-resort" });
-    for (const file of files.slice(0, 20)) await tryLoad(file);
-    collect();
-    const before = process.memoryUsage().heapUsed;
-    for (const file of files.slice(20)) await tryLoad(file);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    collect();
-    const kb = (process.memoryUsage().heapUsed - before) / 100 / 1024;
-    return [kb < 2, `${kb.toFixed(1)} KB per file`];
+    return await leavesNothing(files, tryLoad);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
