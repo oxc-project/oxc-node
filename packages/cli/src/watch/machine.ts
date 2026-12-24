@@ -10,7 +10,8 @@ interface Change {
 }
 
 interface Debounce {
-  firstAt: number;
+  /** When it ends at the latest. */
+  until: number;
   changes: Change[];
 }
 
@@ -58,7 +59,13 @@ export interface MachineConfig {
 }
 
 export const DEBOUNCE_MS = 100;
+/** The debounce ends this long after the first change that cannot be undone, at the latest. */
 export const DEBOUNCE_CAP_MS = 500;
+/**
+ * The limit while every change can be undone, from the first one: a script may take seconds to
+ * empty and refill a folder. It is finite, so that an app that never stops doing so still restarts.
+ */
+export const DEBOUNCE_UNDO_CAP_MS = 5000;
 /** A second SIGINT counts as a second press only after this long; sooner, it is npm forwarding. */
 export const SECOND_PRESS_MS = 500;
 
@@ -127,10 +134,13 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           };
         case "change": {
           const { path, still, now } = ev;
-          const { firstAt, changes } = s.debounce ?? { firstAt: now, changes: [] };
-          const left = Math.max(0, DEBOUNCE_CAP_MS - (now - firstAt));
+          const db: Debounce = s.debounce ?? { until: now + DEBOUNCE_UNDO_CAP_MS, changes: [] };
+          // Only the first change that cannot be undone sets this limit: more must not extend it.
+          const first = !still && db.changes.every((c) => c.still);
+          const until = first ? now + DEBOUNCE_CAP_MS : db.until;
+          const left = Math.max(0, until - now);
           return {
-            state: { ...s, debounce: { firstAt, changes: [...changes, { path, still }] } },
+            state: { ...s, debounce: { until, changes: [...db.changes, { path, still }] } },
             effects: [{ e: "startTimer", id: "debounce", ms: Math.min(DEBOUNCE_MS, left) }],
           };
         }
@@ -149,7 +159,7 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
           if (left.length === 0) return { state: { ...s, debounce: undefined }, effects: stop };
           // It may be at it still: wait on, or it would be stopped with the folder half empty. The
           // changes just reported started the timer again.
-          const early = movedAt !== undefined && movedAt - db.firstAt < DEBOUNCE_CAP_MS;
+          const early = movedAt !== undefined && movedAt < db.until;
           if (early && mayBeUndone(s)) return same;
           const more = left.length > 1 ? ` (+${left.length - 1} more)` : "";
           const r = trigger(s, `change in ${left[0]}${more}`, cfg);

@@ -794,10 +794,40 @@ ${KEEP}`,
       await reported(o, join(root, "sentinel.ts"));
       const from = o.mark();
       await o.editUntil(join(root, "sentinel.ts"), () => sentinel(next), runLine(`200 ${next}`));
-      expect(firstReason(o.stdout().slice(from))).toMatch(reason("sentinel.ts"));
+      expect(firstReason(o.stdout().slice(from)), o.output()).toMatch(reason("sentinel.ts"));
     }
-    expect(o.runs()).toHaveLength(4);
+    expect(o.runs(), o.output()).toHaveLength(4);
   });
+
+  // The retry is for a machine that stalls, as above.
+  test(
+    "a script that takes 1 s to empty and refill a folder it globs runs once",
+    { retry: 2 },
+    async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { s } from "./sentinel.js";
+const routes = Object.keys(import.meta.glob("./routes/*.ts")).length;
+const files = readdirSync("routes").map((name) => "routes/" + name);
+const cell = new Int32Array(new SharedArrayBuffer(4));
+let due = Date.now();
+const pace = () => Atomics.wait(cell, 0, 0, Math.max(0, (due += 25) - Date.now()));
+for (const file of files) (rmSync(file), pace());
+for (const file of files) (writeFileSync(file, "export {};\\n"), pace());
+console.log("RUN", routes, s, process.pid);
+${KEEP}`,
+        ...Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`routes/r${i}.ts`, ""])),
+        "sentinel.ts": sentinel("s1"),
+      });
+      const o = startOxnode(["watch", "main.ts"], root, { env: { OXC_IMPORT_GLOB: "1" } });
+      await o.waitFor(runLine("20 s1"));
+      await reported(o, join(root, "sentinel.ts"));
+      await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("20 s2"));
+      expect(firstReason(o.stdout()), o.output()).toMatch(reason("sentinel.ts"));
+      expect(o.runs(), o.output()).toHaveLength(2);
+    },
+  );
 
   // Above 32 KB the report goes through a file: 350 names of 100 characters.
   const LONG = Object.fromEntries(
@@ -965,7 +995,7 @@ ${KEEP}`,
     expect(o.stdout()).toMatch(reason("routes/b.ts"));
   });
 
-  // The watcher waits while files come and go, with no pause of 100 ms, for 500 ms at most. A slow
+  // The watcher waits while files come and go, with no pause of 100 ms, for 5 s at most. A slow
   // --poll stands in for events that come late, as they do for thousands of files on macOS.
   test("a globbed folder that takes a while to be written again restarts nothing on the way", async ({
     skip,
@@ -1006,7 +1036,7 @@ ${KEEP}`,
       for (const name of ["a", "b", "c", "d", "e"]) next((file) => writeFileSync(file, ""), name);
       const pause = Math.max(...times.slice(1).map((time, i) => time - times[i]));
       // This machine was too slow just now for what the watcher promises.
-      if (pause > 80 || times[times.length - 1] - times[0] > 400) continue;
+      if (pause > 80) continue;
       await o.editUntil(join(root, "sentinel.ts"), () => sentinel("s2"), runLine("5 s2"));
       const line = times.map((time) => time - times[0]).join(", ");
       expect(firstReason(o.stdout()), `at ${line} ms`).toMatch(reason("sentinel.ts"));
