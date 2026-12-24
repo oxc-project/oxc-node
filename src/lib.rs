@@ -2524,6 +2524,50 @@ fn require_async_module_error(path: &Path) -> Error {
     )
 }
 
+/// Whether the file holds type declarations only: `.d.ts`, `.d.mts`, `.d.cts`, or a form
+/// such as `.d.css.ts`.
+fn is_declaration_file(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        // The compiler reads a file named `.d.ts` as source: `.d.` cannot come first.
+        let mut rest = name.char_indices().skip(1).map(|(start, _)| &name[start..]);
+        rest.any(|rest| rest.starts_with(".d."))
+            && [".d.mts", ".d.cts", ".ts"].iter().any(|end| name.ends_with(end))
+    })
+}
+
+fn in_node_modules(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| path.contains(NODE_MODULES_PATH))
+}
+
+fn is_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SOURCE_FIRST_EXTENSIONS.contains(&extension))
+}
+
+/// Whether the file is JavaScript, TypeScript or JSON that this process can load, which the
+/// TypeScript source of a dependency is only under [`deps_mode`]. The counterpart of
+/// `canLoad` in `packages/core/cjs-resolve.mjs`.
+fn can_load(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if is_source(path) {
+        !is_declaration_file(path) && (!in_node_modules(path) || deps_mode().transforms(extension))
+    } else {
+        matches!(extension, Some("js" | "mjs" | "cjs" | "json"))
+    }
+}
+
+/// A copy of the config that maps no request to a file. Its other options, such as
+/// `customConditions`, still apply.
+fn without_aliases(tsconfig: &TsConfig) -> TsConfig {
+    let mut copy = tsconfig.clone();
+    copy.compiler_options.paths = None;
+    copy.compiler_options.base_url = None;
+    // The resolver tries the `paths` of these as well.
+    copy.references_resolved.clear();
+    copy
+}
+
 /// Whether Node.js runs the file as CommonJS whatever its syntax: a `.cts`/`.cjs`
 /// extension, or an ambiguous one inside a `"type": "commonjs"` package. Without a
 /// `type`, Node.js' syntax detection runs a file with top-level await as an ES module.
@@ -4812,8 +4856,6 @@ pub fn create_resolve<'env>(
     // A directory parent has no file to discover from, as the entry point has not.
     let parent_file = parent.filter(|_| !parent_is_directory);
 
-    let in_node_modules =
-        |path: &Path| path.to_str().is_some_and(|path| path.contains(NODE_MODULES_PATH));
     let mut order = extension_order(parent, parent_file);
     // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
     // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
@@ -4934,6 +4976,16 @@ pub fn create_resolve<'env>(
     let mut resolution = resolve(resolver);
     // oxc's own answer, before any fallback below.
     let failed = resolution.is_err();
+    let is_dependency_source =
+        |resolved: &Resolution| in_node_modules(resolved.path()) && is_source(resolved.path());
+    let package_resolver = || {
+        resolver_for_conditions(
+            base_resolver,
+            &context.conditions,
+            ExtensionOrder::Package,
+            symlinks,
+        )
+    };
     // TypeScript first is for the project's own files. A package that ships its
     // `.ts` (or `.jsx`) sources beside the compiled `.js` is still run from what
     // it compiled, as it is when the package imports itself. When the source
@@ -4944,20 +4996,45 @@ pub fn create_resolve<'env>(
     // no `.jsx` alias, and the `.js` is kept, as tsc and tsx resolve it.
     if order != ExtensionOrder::Package
         && let Ok(resolved) = &resolution
-        && in_node_modules(resolved.path())
-        && resolved
-            .path()
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| SOURCE_FIRST_EXTENSIONS.contains(&ext))
+        && is_dependency_source(resolved)
     {
-        let package_resolver = resolver_for_conditions(
-            base_resolver,
-            &context.conditions,
-            ExtensionOrder::Package,
-            symlinks,
-        );
-        resolution = resolve(&package_resolver);
+        resolution = resolve(&package_resolver());
+    }
+
+    // The config whose `paths` and `baseUrl` apply to the request.
+    let importer_tsconfig = || match (tsconfig_source, parent_file, is_absolute_path) {
+        (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
+        (TsconfigSource::Auto, Some(parent_file), false) => {
+            tsconfig_source.for_importer(resolver, parent_file, &specifier)
+        }
+        _ => None,
+    };
+
+    // `paths` can map a package to the type declarations written for it
+    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the package runs instead, when
+    // it has code. Otherwise, as for an alias to shared types, the declaration file is kept
+    // and loads as an empty module.
+    if let Ok(mapped) = &resolution
+        && is_declaration_file(mapped.path())
+        && is_bare_specifier(&specifier)
+        && !is_declaration_file(Path::new(&specifier))
+        && let Some((directory, resolver_specifier)) = &request
+        && let Some(tsconfig) = importer_tsconfig()
+    {
+        let tsconfig = without_aliases(&tsconfig);
+        let resolve = |resolver: &Resolver| {
+            let context = &mut ResolverContext::default();
+            resolver.resolve_with_context(directory, resolver_specifier, Some(&tsconfig), context)
+        };
+        let mut package = resolve(resolver);
+        if order != ExtensionOrder::Package && package.as_ref().is_ok_and(is_dependency_source) {
+            package = resolve(&package_resolver());
+        }
+        if let Ok(package) = package
+            && can_load(package.path())
+        {
+            resolution = Ok(package);
+        }
     }
 
     // A file that does not exist yet can still be created, so a watch parent
@@ -4973,13 +5050,7 @@ pub fn create_resolve<'env>(
         && let Some((directory, resolver_specifier)) = &request
     {
         // The config the failed resolve used.
-        let tsconfig = match (tsconfig_source, parent_file, is_absolute_path) {
-            (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
-            (TsconfigSource::Auto, Some(parent_file), false) => {
-                tsconfig_source.for_importer(resolver, parent_file, &specifier)
-            }
-            _ => None,
-        };
+        let tsconfig = importer_tsconfig();
         let mut resolve_context = ResolverContext::default();
         let _ = resolver.resolve_with_context(
             directory,
@@ -6766,6 +6837,16 @@ mod tests {
             assert!(reported.contains(&url_of(&root.join(file))), "{file}: {reported:?}");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declaration_files_by_name() {
+        for name in ["x.d.ts", "x.d.mts", "x.d.cts", "x.d.css.ts", ".d.d.ts", "é.d.ts"] {
+            assert!(is_declaration_file(Path::new(name)), "{name}");
+        }
+        for name in [".d.ts", "x.ts", "d.ts", "x.d.js", "x.d.tsx", "x.d.ts/index.ts"] {
+            assert!(!is_declaration_file(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

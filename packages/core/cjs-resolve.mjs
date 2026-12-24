@@ -38,7 +38,6 @@ export function createResolveFilename(resolveFilename, binding) {
     if (helper !== undefined) {
       return helper;
     }
-    const conditions = options?.conditions ?? startConditions;
     // Node.js' CommonJS resolution knows nothing of tsconfig `paths` and `baseUrl`. The
     // ES module resolver, `tsc` and tsx try them before `node_modules`, so a bare
     // request does here too: an ES module compiled to CommonJS finds what it imported as
@@ -55,16 +54,45 @@ export function createResolveFilename(resolveFilename, binding) {
         flush(watch, takeWatchDependencies);
       }
       for (const candidate of candidates) {
+        let mapped;
         try {
-          return oxcResolveFilename.call(this, candidate, parent, isMain, options);
+          mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
         } catch (error) {
           // The next candidate, then the request itself, may still resolve.
           if (error?.code !== "MODULE_NOT_FOUND") {
             throw error;
           }
+          continue;
+        }
+        if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
+          return mapped;
+        }
+        // An alias can map a package to the type declarations written for it. They hold no
+        // code, so the package is loaded instead, when it has code.
+        try {
+          const found = resolveUnmapped.call(this, request, parent, isMain, options);
+          return canLoad(found, transformsDep) ? found : mapped;
+        } catch {
+          return mapped;
         }
       }
     }
+    return resolveUnmapped.call(this, request, parent, isMain, options);
+  };
+
+  /**
+   * Resolves a request that no tsconfig alias maps to a file.
+   *
+   * @this {unknown}
+   * @param {string} request
+   * @param {any} parent
+   * @param {boolean} isMain
+   * @param {any} [options]
+   * @returns {string}
+   */
+  function resolveUnmapped(request, parent, isMain, options) {
+    const conditions = options?.conditions ?? startConditions;
+    const searchedElsewhere = Array.isArray(options?.paths);
     let resolved;
     try {
       resolved = resolveFilename.call(this, request, parent, isMain, options);
@@ -205,7 +233,7 @@ export function createResolveFilename(resolveFilename, binding) {
     return source === undefined
       ? resolved
       : resolveFilename.call(this, source, parent, isMain, options);
-  };
+  }
 }
 
 // The files the ES module resolver tries, for a TypeScript importer, ahead of the
@@ -245,6 +273,24 @@ const SOURCE_EXTENSIONS = [
 
 // `.` and `..` themselves are relative too: `require("..")` names the parent directory.
 const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
+
+/** Type declarations only: `.d.ts`, `.d.mts`, `.d.cts`, or a form such as `.d.css.ts`. */
+const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
+
+/**
+ * Whether the file is JavaScript, TypeScript or JSON that a `require()` can load
+ * (`can_load` in `src/lib.rs`).
+ *
+ * @param {string} path
+ * @param {(path: string) => boolean} transformsDep the binding's function
+ */
+function canLoad(path, transformsDep) {
+  const extension = extname(path);
+  if ([".ts", ".tsx", ".mts", ".cts", ".jsx"].includes(extension)) {
+    return !DECLARATION_FILE.test(path) && (!inNodeModules(path) || transformsDep(path));
+  }
+  return [".js", ".mjs", ".cjs", ".json"].includes(extension);
+}
 
 /**
  * The conditions Node.js resolves a `require()` with, for the ES module resolver to map
