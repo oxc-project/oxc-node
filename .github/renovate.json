@@ -2,6 +2,24 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>Boshen/renovate", "helpers:pinGitHubActionDigestsToSemver"],
   "updatePinnedDependencies": true,
+  "customDatasources": {
+    "rolldown-crates": {
+      "description": "The crate versions in Rolldown's Cargo.lock",
+      "defaultRegistryUrlTemplate": "https://raw.githubusercontent.com/rolldown/rolldown/main/Cargo.lock",
+      "format": "toml",
+      "transformTemplates": [
+        "{\"releases\": [package[name = \"{{packageName}}\"].{\"version\": version}]}"
+      ]
+    },
+    "rolldown-catalog": {
+      "description": "The npm versions in Rolldown's pnpm catalog",
+      "defaultRegistryUrlTemplate": "https://raw.githubusercontent.com/rolldown/rolldown/main/pnpm-workspace.yaml",
+      "format": "yaml",
+      "transformTemplates": [
+        "{\"releases\": [{\"version\": $lookup(catalog, \"{{packageName}}\")}]}"
+      ]
+    }
+  },
   "packageRules": [
     {
       "matchManagers": ["cargo", "npm"],
@@ -15,17 +33,23 @@
       "allowedVersions": "<7"
     },
     {
-      "description": "globstar has to stay on the version that Rolldown uses (see the comment in Cargo.toml), so a person decides when to merge its update",
+      "description": "globstar stays on the version that Rolldown uses (see the comment in Cargo.toml). An update may change what import.meta.glob matches, so a person merges it",
       "matchManagers": ["cargo"],
       "matchDepNames": ["globstar"],
+      "overrideDatasource": "custom.rolldown-crates",
+      "versioning": "cargo",
       "groupName": null,
       "automerge": false
     },
     {
-      "description": "The emnapi packages have to move together with @emnapi/core, which comes in only through other packages (see #866)",
+      "description": "The emnapi packages have to match (see the comment in pnpm-workspace.yaml), so they move together, to the versions that Rolldown uses",
       "matchManagers": ["npm"],
-      "matchDepNames": ["emnapi", "@emnapi/runtime"],
-      "enabled": false
+      "matchDepNames": ["emnapi", "@emnapi/core", "@emnapi/runtime", "@napi-rs/wasm-runtime"],
+      "overrideDatasource": "custom.rolldown-catalog",
+      "versioning": "npm",
+      "groupName": "emnapi",
+      "minimumReleaseAge": null,
+      "automerge": false
     },
     {
       "description": "A custom manager in Boshen/renovate already updates rust-toolchain.toml, so the built-in manager would open a second PR for the same line",

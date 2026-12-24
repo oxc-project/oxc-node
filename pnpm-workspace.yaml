@@ -8,8 +8,20 @@ allowBuilds:
   nx: true
 
 catalog:
+  # The four emnapi packages have to match, and Renovate keeps them on Rolldown's versions:
+  # `napi build` refuses different versions of the first three, and each release of
+  # `@napi-rs/wasm-runtime` accepts only the emnapi prereleases it names.
+  "@emnapi/core": 2.0.0-rc.1
+  "@emnapi/runtime": 2.0.0-rc.1
+  emnapi: 2.0.0-rc.1
+  "@napi-rs/wasm-runtime": 1.3.1
   "@napi-rs/cli": 3.10.12
   vite-plus: 1.5.1
+
+# With `--preserve-symlinks`, Node.js looks for this dependency of `@emnapi/core` only in the
+# root `node_modules`, and the wasm binding does not load without it.
+publicHoistPattern:
+  - "@emnapi/wasi-threads"
 
 verifyDepsBeforeRun: install
 # CI installs on the host and tests foreign arch/libc targets in containers,
@@ -17,14 +29,18 @@ verifyDepsBeforeRun: install
 forceIgnoresPlatform: true
 
 minimumReleaseAgeExclude:
+  - "@emnapi/*"
   - "@napi-rs/*"
   - "@oxc-project/*"
   - "@oxfmt/*"
   - "@oxlint/*"
   - "@oxlint-tsgolint/*"
+  - "@rolldown/*"
   - "@vitest/*"
   - "@voidzero-dev/*"
+  - emnapi
   - oxfmt
   - oxlint
+  - rolldown
   - vite-plus
   - vitest

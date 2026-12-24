@@ -71,7 +71,8 @@ yarn_pnp = ["oxc_resolver/yarn_pnp"]
 
 [dependencies]
 # The matcher of `import.meta.glob`. A minor release may change behavior, so this pins one
-# version: the one Rolldown 1.6.0 uses, so that an addon that links both gets one copy.
+# version: the one in Rolldown's `Cargo.lock`, so that an addon that links both gets one copy.
+# Renovate reads it from there.
 globstar = "=0.2.0"
 memchr = "2"
 napi = { version = "3.12.2", default-features = false, features = ["serde-json", "napi3"] }

@@ -10,14 +10,15 @@
     "prepare": "vp config || exit 0"
   },
   "devDependencies": {
-    "@emnapi/runtime": "2.0.0-beta.3",
+    "@emnapi/core": "catalog:",
+    "@emnapi/runtime": "catalog:",
     "@napi-rs/cli": "catalog:",
-    "@napi-rs/wasm-runtime": "^1.2.7",
+    "@napi-rs/wasm-runtime": "catalog:",
     "@oxc-node/cli": "workspace:*",
     "@oxc-node/core": "workspace:*",
     "@oxc-project/runtime": "^0.164.0",
     "@types/node": "^26.6.4",
-    "emnapi": "2.0.0-beta.3",
+    "emnapi": "catalog:",
     "lerna": "^10.0.1",
     "typescript": "^7.0.2",
     "vite-plus": "catalog:"
