@@ -24,7 +24,9 @@ on:
   pull_request: null
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each push to `main` gets its own group, so a later push cannot cancel a running release or
+  # replace a pending one. A new push to a pull request still cancels the older run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -505,13 +507,16 @@ jobs:
         with:
           name: cli
           path: ./packages/cli/dist
+      # The subject must be a version and nothing else, except for the ` (#<number>)` that GitHub
+      # appends on a squash merge. A prerelease version goes to `next`.
       - name: Publish
+        if: ${{ github.event_name == 'push' }}
         run: |
-          if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
+          if git log -1 --pretty=%s | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+( \(#[0-9]+\))?$';
           then
             pnpm napi pre-publish -t npm --package-json-path packages/core/package.json
             pnpm publish -r --access public --no-git-checks
-          elif git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
+          elif git log -1 --pretty=%s | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+( \(#[0-9]+\))?$';
           then
             pnpm napi pre-publish -t npm --package-json-path packages/core/package.json
             pnpm -r publish --tag next --access public --no-git-checks
