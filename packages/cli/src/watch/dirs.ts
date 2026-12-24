@@ -34,6 +34,9 @@ function sigOf(p: string): Sig {
     const s = statSync(p, { bigint: true });
     // A folder where a file was wanted (a literal --include): its walk sees what is in it.
     if (s.isDirectory()) return null;
+    // A write to a device or a pipe, by any process, moves its times or its size and is no edit:
+    // only another file in its place is a change. Not 0 for a time, as that is a whole second.
+    if (!s.isFile()) return { ino: s.ino, size: 0n, mtimeNs: -1n, ctimeNs: -1n };
     return sigFrom(s);
   } catch {
     return null;
@@ -103,17 +106,23 @@ function linkSigOf(p: string): Sig {
  */
 export function changed(prev: Sig, next: Sig, event = true): boolean {
   if (!prev || !next) return prev !== next;
-  if (
-    prev.ino !== next.ino ||
-    prev.size !== next.size ||
-    prev.mtimeNs !== next.mtimeNs ||
-    prev.ctimeNs !== next.ctimeNs
-  ) {
+  if (prev.ino !== next.ino || prev.size !== next.size || prev.mtimeNs !== next.mtimeNs) {
     return true;
   }
+  // A hard link made to the file moves only the ctime, and so does an edit that keeps the size and
+  // the mtime. An event names the file for the edit, not for the link.
+  if (prev.ctimeNs !== next.ctimeNs) return event;
   // Nothing moved: FSEvents replays old events. With whole-second timestamps, though,
   // a same-size edit within the second looks the same, so after an event it still counts.
   return event && next.mtimeNs % 1_000_000_000n === 0n;
+}
+
+/**
+ * Whether anything of a stat moved, the ctime alone too: a link may be another one now. A new link
+ * can have the inode number and the mtime of the old one.
+ */
+function statMoved(prev: Sig, next: Sig): boolean {
+  return changed(prev, next, false) || prev?.ctimeNs !== next?.ctimeNs;
 }
 
 export interface DirWatcherOptions {
@@ -343,16 +352,19 @@ export class DirWatcher {
       const presence = this.#presenceOnly(have);
       if (have.own !== "static") have.own = run ? "run" : "static";
       have.shown = file;
-      if (presence) this.#sinceDrop(have);
       if (keepGone) have.keepGone = true;
       // A hop of another link's chain: its own target was that link's to watch.
       if (have.target === undefined && isLink(file)) this.#follow(have);
+      if (presence) this.#sinceDrop(have);
       return;
     }
     if (this.#closed) return;
     const entry = this.#put(file, file, run ? "run" : "static");
     if (keepGone) entry.keepGone = true;
-    if (isLink(file)) this.#follow(entry);
+    if (!isLink(file)) return;
+    this.#follow(entry);
+    // Its target may have been there, wanted only by a glob until now.
+    this.#sinceDrop(entry);
   }
 
   /**
@@ -369,7 +381,8 @@ export class DirWatcher {
     this.#droppedSigs.clear();
     for (const [k, f] of this.#files) {
       if (this.#presenceOnly(f)) continue;
-      this.#update(k, f, false);
+      // As for an event, so that a move of the ctime alone is taken in too.
+      this.#update(k, f, true);
       sigs.set(k, f.sig);
     }
     this.#globs = [];
@@ -430,15 +443,29 @@ export class DirWatcher {
   }
 
   // Dropped at the restart and changed since: the new run may have read it before the change.
-  // Asked once its edits count: not while only a glob wants it.
-  #sinceDrop(entry: Entry) {
-    const k = this.#key(entry.path);
-    const before = this.#droppedSigs.get(k);
-    if (before === undefined) return;
-    this.#droppedSigs.delete(k);
-    if (changed(before, entry.sig, false)) {
-      queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown));
+  // Asked once its edits count: not while only a glob wants it. With those of a link, those of its
+  // target and of the links on the way count too.
+  #sinceDrop(link: Entry) {
+    const keys = [this.#key(link.path), ...(link.hops ?? [])];
+    if (link.target !== undefined) keys.push(link.target);
+    for (const k of keys) {
+      const before = this.#droppedSigs.get(k);
+      const entry = this.#files.get(k);
+      if (before === undefined || !entry) continue;
+      this.#droppedSigs.delete(k);
+      if (this.#moved(before, entry.sig, false)) {
+        queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown));
+      } else {
+        // Maybe its ctime moved: an event still to come tells whether that was an edit.
+        entry.sig = before;
+      }
     }
+  }
+
+  // Whether a file changed, as `changed` tells. With `poll` no event comes that could name a file
+  // whose ctime moved alone, so that counts at once.
+  #moved(prev: Sig, next: Sig, event: boolean): boolean {
+    return changed(prev, next, event) || (this.#o.poll !== false && statMoved(prev, next));
   }
 
   /** Walk `base` to `depth` levels for files the matcher accepts, now and as they appear. */
@@ -1002,6 +1029,12 @@ export class DirWatcher {
     }
     const full = path.join(dir, name);
     const k = this.#key(full);
+    // Dropped at the restart and changed since: a change once the new run reports the file, also
+    // if only its ctime moved. A glob of that run may have the file already.
+    const before = this.#droppedSigs.get(k);
+    if (before && statMoved(before, sigOf(full))) {
+      this.#droppedSigs.set(k, { ...before, ino: -1n });
+    }
     if (this.#files.has(k)) {
       this.#check(k);
     } else {
@@ -1084,8 +1117,8 @@ export class DirWatcher {
     // A link was pointed elsewhere, or is now where a file or nothing was, or the other way round.
     const moved =
       entry.linkSig !== undefined
-        ? changed(entry.linkSig, linkSigOf(entry.path), false)
-        : changed(entry.sig, next, false) || !is;
+        ? statMoved(entry.linkSig, linkSigOf(entry.path))
+        : statMoved(entry.sig, next) || !is;
     const links = Array.from(entry.links ?? [], (l) => this.#files.get(l)!);
     entry.sig = next;
     if (was !== is) {
@@ -1117,14 +1150,18 @@ export class DirWatcher {
     else if (this.#update(k, entry, event)) this.#o.onChange(entry.shown);
   }
 
-  // Take in what is on disk for a file whose edits count, and tell whether it changed.
+  // Take in what is on disk for a file whose edits count, and tell whether it changed. Without an
+  // event, a ctime that moved alone is left for one that may still come.
   #update(k: string, entry: Entry, event: boolean): boolean {
     const next = sigOf(entry.path);
-    if (!changed(entry.sig, next, event)) {
+    // A link now, to where the file was moved or to a hard link of it: only the ctime tells.
+    const linked =
+      entry.linkSig === undefined && entry.sig?.ctimeNs !== next?.ctimeNs && isLink(entry.path);
+    if (!linked && !this.#moved(entry.sig, next, event)) {
       // A link stats as its target, so look at the link itself: it may point at another file
       // with the same stat (a hard link of it), or, its target deleted, be gone or pointed at
       // another missing file. Either way its old target must not stay.
-      if (entry.linkSig !== undefined && changed(entry.linkSig, linkSigOf(entry.path), false)) {
+      if (entry.linkSig !== undefined && statMoved(entry.linkSig, linkSigOf(entry.path))) {
         let moved = false;
         const follow = (link: Entry) => {
           const before = link.target;
