@@ -323,6 +323,66 @@ test.each(ENTRIES)(
   },
 );
 
+// These projects inherit the same `paths`, which lead to other files in each of them.
+test.each(
+  ENTRIES.flatMap((entry) => [
+    [entry, ["./left", "./right", "./right/nested"]] as const,
+    [entry, ["./right/nested", "./right", "./left"]] as const,
+  ]),
+)("%s uses the targets of its own project with `${configDir}` in %j", (entry, references) => {
+  const names = ["everywhere", "right", "left"];
+  const files = (folder: string, extend: string, code: string[]) => ({
+    [`${folder}/tsconfig.json`]: JSON.stringify({ extends: extend }),
+    [`${folder}/types/api.d.ts`]: DECLARATION,
+    ...Object.fromEntries(
+      code.map((name) => [
+        `${folder}/src/${name}.ts`,
+        `export const from: string = "${folder} code";\n`,
+      ]),
+    ),
+    [`${folder}/${entry}`]: printFrom(entry, names),
+  });
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.base.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        composite: true,
+        paths: Object.fromEntries(
+          names.map((name) => [
+            name,
+            ["${configDir}/types/api.d.ts", `\${configDir}/src/${name}.ts`],
+          ]),
+        ),
+      },
+    }),
+    ...files("left", "../tsconfig.base.json", ["everywhere", "left"]),
+    ...files("right", "../tsconfig.base.json", ["everywhere", "right"]),
+    ...files("right/nested", "../../tsconfig.base.json", ["everywhere"]),
+    "tsconfig.json": JSON.stringify({
+      extends: "./tsconfig.base.json",
+      files: [],
+      references: references.map((path) => ({ path })),
+    }),
+    "types/api.d.ts": DECLARATION,
+    [entry]: printFrom(entry, names),
+    ...Object.fromEntries(
+      names.map((name) => [`node_modules/${name}/index.js`, 'exports.from = "installed";\n']),
+    ),
+  });
+  const env = { OXC_TSCONFIG_PATH: "tsconfig.json" };
+  const from = (folder: string) => run(root, join(folder, entry), env).split("\n");
+  expect(from("left")).toEqual(["everywhere: left code", "right: installed", "left: left code"]);
+  expect(from("right")).toEqual(["everywhere: right code", "right: right code", "left: installed"]);
+  expect(from("right/nested")).toEqual([
+    "everywhere: right/nested code",
+    "right: installed",
+    "left: installed",
+  ]);
+  expect(from(".")).toEqual(["everywhere: installed", "right: installed", "left: installed"]);
+});
+
 // `paths` apply to the files in their `baseUrl`, but a `require()` has always used the ones of
 // the first project whose directory the importer is in.
 test.each(["main.cts", "main.cjs"])(

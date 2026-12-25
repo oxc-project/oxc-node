@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     cell::{LazyCell, OnceCell, RefCell},
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
@@ -162,7 +163,7 @@ enum TsconfigSource {
     /// one silently substituted.
     ///
     /// The projects are the ones it references that have aliases, and the config itself.
-    Manual(Option<Arc<TsConfig>>, Vec<AliasProject>),
+    Manual(Option<Arc<TsConfig>>, Vec<AliasProjects>),
     /// No config was requested explicitly, so each file gets the nearest
     /// ancestor `tsconfig.json` that actually claims it.
     ///
@@ -188,37 +189,41 @@ enum Nearest {
     Unusable,
 }
 
-/// A project with `paths`, for [`TsconfigSource::alias_project`].
-struct AliasProject {
-    tsconfig: Arc<TsConfig>,
+/// The projects that share their `paths`, for [`TsconfigSource::alias_project`].
+struct AliasProjects {
+    /// Never empty.
+    tsconfigs: Vec<Arc<TsConfig>>,
     /// The config without its `baseUrl`, so that it maps a request only through an alias.
     aliases: TsConfig,
-    /// The directory that `paths` are relative to. They apply to the files in it.
+    /// The directory that `paths` are relative to. Those of a reference apply to the files in it.
     paths_base: PathBuf,
 }
 
-impl AliasProject {
+impl AliasProjects {
     /// The projects a config references, directly or not, nearest first, then the config.
     fn all(tsconfig: &Arc<TsConfig>) -> Vec<Self> {
         let mut seen = HashSet::from([tsconfig.path()]);
-        let mut projects = vec![tsconfig];
+        let mut queue = vec![tsconfig];
         let mut visited = 0;
-        while let Some(&project) = projects.get(visited) {
+        while let Some(&project) = queue.get(visited) {
             let references = project.references_resolved.iter();
-            projects.extend(references.filter(|reference| seen.insert(reference.path())));
+            queue.extend(references.filter(|reference| seen.insert(reference.path())));
             visited += 1;
         }
-        // Projects that inherit the same `paths` share them, and map a request alike: the
-        // first one is enough.
-        let mut shared = HashSet::new();
-        let references = projects.into_iter().skip(1).filter(|project| {
-            let paths = project.compiler_options.paths.as_ref();
-            paths.is_some_and(|paths| shared.insert(Arc::as_ptr(paths)))
-        });
-        // The config's own `paths` apply to every file.
-        let itself =
-            Self::new(tsconfig).map(|itself| Self { paths_base: PathBuf::new(), ..itself });
-        references.filter_map(Self::new).chain(itself).collect()
+        let mut all = Vec::<Self>::new();
+        for reference in queue.into_iter().skip(1) {
+            // Projects that inherit the same `paths` have the same `Arc`, unless `${configDir}`
+            // leads to other files in each of them.
+            let paths_of =
+                |tsconfig: &TsConfig| tsconfig.compiler_options.paths.as_ref().map(Arc::as_ptr);
+            let same = |projects: &&mut Self| paths_of(&projects.aliases) == paths_of(reference);
+            match all.iter_mut().find(same) {
+                Some(projects) => projects.tsconfigs.push(Arc::clone(reference)),
+                None => all.extend(Self::new(reference)),
+            }
+        }
+        all.extend(Self::new(tsconfig));
+        all
     }
 
     fn new(tsconfig: &Arc<TsConfig>) -> Option<Self> {
@@ -230,7 +235,12 @@ impl AliasProject {
         aliases.compiler_options.base_url = Some(PathBuf::new());
         let paths_base = base_directory(&aliases)?;
         aliases.compiler_options.base_url = None;
-        Some(Self { tsconfig: Arc::clone(tsconfig), aliases, paths_base })
+        Some(Self { tsconfigs: vec![Arc::clone(tsconfig)], aliases, paths_base })
+    }
+
+    /// The names of the `paths`, which stay the same when a project inherits them.
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.aliases.compiler_options.paths.iter().flat_map(|paths| paths.keys())
     }
 }
 
@@ -340,14 +350,26 @@ impl TsconfigSource {
     /// say which project that was, so this repeats its search
     /// (`TsConfig::resolve_references_then_self_paths`).
     fn alias_project(&self, directory: &Path, specifier: &str) -> Option<&TsConfig> {
-        let Self::Manual(_, projects) = self else {
+        let Self::Manual(Some(itself), projects) = self else {
             return None;
         };
-        let project = projects.iter().find(|project| {
-            directory.starts_with(&project.paths_base)
-                && !project.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
-        })?;
-        Some(&project.tsconfig)
+        let has_alias = |projects: &&AliasProjects| {
+            // The config's own `paths` apply to every file.
+            (directory.starts_with(&projects.paths_base)
+                || Arc::ptr_eq(&projects.tsconfigs[0], itself))
+                && !projects.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
+        };
+        let first = projects.iter().find(has_alias)?;
+        // With `${configDir}`, the `paths` that projects inherit apply to the files of all of
+        // them, but lead to other files in each. The file's own project counts then.
+        projects
+            .iter()
+            .filter(|projects| projects.paths_base == first.paths_base)
+            .filter(|projects| projects.names().eq(first.names()))
+            .filter(has_alias)
+            .flat_map(|projects| &projects.tsconfigs)
+            .min_by_key(|tsconfig| Reverse(depth_above(tsconfig, directory)))
+            .map(AsRef::as_ref)
     }
 
     /// Ask the resolver which `tsconfig.json` claims `path`.
@@ -2638,6 +2660,13 @@ fn can_load(path: &Path) -> bool {
     }
 }
 
+/// How deep the directory of a config is, if `directory` is in it: of two such configs, the
+/// deeper one is nearer.
+fn depth_above(tsconfig: &TsConfig, directory: &Path) -> Option<usize> {
+    let above = tsconfig.directory();
+    directory.starts_with(above).then(|| above.components().count())
+}
+
 /// The directory of a config's `baseUrl`, if it has one: what it maps `.` to, which never
 /// matches an alias. `compiler_options.base_url` is relative to the wrong config when it is
 /// inherited through `extends`.
@@ -4882,16 +4911,17 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
         return candidates;
     }
     let directory = parent.parent().unwrap_or(parent);
-    let others = tsconfig_source
-        .alias_project(directory, specifier)
-        .map(|project| mapped_files(project, specifier))
-        .unwrap_or_default();
+    let Some(alias_project) = tsconfig_source.alias_project(directory, specifier) else {
+        return candidates;
+    };
+    let others = mapped_files(alias_project, specifier);
     // The same project, or one that inherits the same `paths`, has nothing to add.
-    if others.is_empty() || others == candidates {
+    if others == candidates {
         return candidates;
     }
     // After type declarations, the code is looked for where [`create_resolve`] does, in the
-    // project it takes the alias from, and then in the rest of the importer's own project.
+    // project it takes the alias from, and then in the rest of the importer's project, unless
+    // the other one is nearer to the importer.
     // Only the resolver can tell which target leads to them: with `moduleSuffixes`,
     // `./types/pkg.d.ts` can be `pkg.native.d.ts`, and a folder can name them as its `main`.
     let types = candidates.iter().position(|file| {
@@ -4902,7 +4932,10 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
             .is_ok_and(|found| is_declaration_file(found.path()))
     });
     if let Some(types) = types {
-        let rest = candidates.split_off(types + 1);
+        let mut rest = candidates.split_off(types + 1);
+        if depth_above(alias_project, directory) > depth_above(importer_project, directory) {
+            rest.clear();
+        }
         for file in others.into_iter().chain(rest) {
             if !candidates.contains(&file) {
                 candidates.push(file);
@@ -6251,7 +6284,7 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
     let tsconfig_source = match explicit_tsconfig_path {
         Some((path, _)) => match resolver.resolve_tsconfig(&path) {
             Ok(tsconfig) => {
-                let projects = AliasProject::all(&tsconfig);
+                let projects = AliasProjects::all(&tsconfig);
                 TsconfigSource::Manual(Some(tsconfig), projects)
             }
             Err(err) => {
