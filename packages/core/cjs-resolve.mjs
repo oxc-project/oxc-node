@@ -75,36 +75,35 @@ export function createResolveFilename(resolveFilename, binding) {
       // the package that the request names, has any. `create_resolve` in `src/lib.rs` looks
       // for the code the same way.
       if (declarations !== undefined) {
+        /** @param {() => string} find returns the file, or throws */
+        const codeFrom = (find) => {
+          try {
+            const file = find();
+            return canLoad(file, transformsDep) ? file : "";
+          } catch {
+            return "";
+          }
+        };
         /** @type {string | undefined} */
         let found;
-        const findPackage = () => {
-          if (found === undefined) {
-            try {
-              found = resolveUnmapped.call(this, request, parent, isMain, options);
-            } catch {
-              found = "";
-            }
-            found = canLoad(found, transformsDep) ? found : "";
-          }
-          return found;
-        };
+        const findPackage = () =>
+          (found ??= codeFrom(() => resolveUnmapped.call(this, request, parent, isMain, options)));
         for (const candidate of candidates) {
-          try {
-            // A package is loaded by its `exports`, also when a target names its folder.
-            const file =
+          // A package is loaded by its `exports`, also when a target names its folder.
+          const file = codeFrom(
+            () =>
               packageAt(candidate, request, findPackage) ||
-              oxcResolveFilename.call(this, candidate, parent, isMain, options);
-            if (canLoad(file, transformsDep)) {
-              if (dirname(file) === dirname(parent.filename)) {
-                rememberByFile(file, request);
-              }
-              // A file that wraps the package it is named after does not require itself.
-              if (file !== parent.filename) {
-                return file;
-              }
-            }
-          } catch {
-            // The next candidate may still resolve.
+              oxcResolveFilename.call(this, candidate, parent, isMain, options),
+          );
+          if (!file) {
+            continue;
+          }
+          if (dirname(file) === dirname(parent.filename)) {
+            rememberByFile(file, request);
+          }
+          // A file that wraps the package it is named after does not require itself.
+          if (file !== parent.filename) {
+            return file;
           }
         }
         return findPackage() || declarations;
@@ -311,11 +310,11 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
 
 /**
- * The requests that can lead each file of a folder to another one, with the folder before them.
+ * The requests that can lead each file of a folder to another one, with those folders.
  *
- * @type {Set<string>}
+ * @type {Map<string, Set<string>>}
  */
-const rememberedByFile = new Set();
+const rememberedByFile = new Map();
 
 /**
  * Has Node.js remember what `request` leads to for each file beside `file`. It remembers that
@@ -333,7 +332,7 @@ function rememberByFile(file, request) {
     Module._load = function (request, parent, ...rest) {
       const importer = parent?.filename;
       const folder =
-        typeof importer === "string" && rememberedByFile.has(`${dirname(importer)}\0${request}`)
+        typeof importer === "string" && rememberedByFile.get(request)?.has(dirname(importer))
           ? Object.getOwnPropertyDescriptor(parent, "path")
           : undefined;
       // Without a value, it is the getter below, of another registered copy of this file.
@@ -359,7 +358,8 @@ function rememberByFile(file, request) {
       }
     };
   }
-  rememberedByFile.add(`${dirname(file)}\0${request}`);
+  const folders = rememberedByFile.get(request) ?? new Set();
+  rememberedByFile.set(request, folders.add(dirname(file)));
 }
 
 /**
@@ -377,7 +377,7 @@ function packageAt(path, request, find) {
   if (resolvePath(path).endsWith(join(sep, "node_modules", request, "."))) {
     return find();
   }
-  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
+  if (!isDirectory(path)) {
     return "";
   }
   const file = find();
@@ -535,6 +535,14 @@ function isFile(path) {
 }
 
 /**
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isDirectory(path) {
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+}
+
+/**
  * Whether the importer's tsconfig may map `request`, as the ES module resolver decides:
  * a bare request that is not a built-in module, from a file outside `node_modules`.
  *
@@ -679,7 +687,7 @@ function directoryMainSource(request, filename, resolved) {
  */
 function directoryLinkSource(request, filename, resolved) {
   const directory = resolvePath(dirname(filename), request);
-  if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+  if (!isDirectory(directory)) {
     return undefined;
   }
   /** @param {string} file */
