@@ -52,7 +52,7 @@ use oxc::{
 use oxc_resolver::{
     CompilerOptions, EnforceExtension, FileMetadata, FileSystem, FileSystemOs, ModuleType,
     PackageType, Resolution, ResolveContext as ResolverContext, ResolveError, ResolveOptions,
-    ResolverGeneric, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+    ResolverGeneric, Restriction, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use oxc_sourcemap::{SourceMap, Token};
 use phf::Set;
@@ -2545,16 +2545,39 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| SOURCE_FIRST_EXTENSIONS.contains(&extension))
 }
 
-/// Whether the file is JavaScript, TypeScript or JSON that this process can load, which the
-/// TypeScript source of a dependency is only under [`deps_mode`]. The counterpart of
-/// `canLoad` in `packages/core/cjs-resolve.mjs`.
+/// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
+/// The TypeScript source of a dependency is only under [`deps_mode`], and a dependency's
+/// addon is left out, as Node.js cannot `import` it. The counterpart of `canLoad` in
+/// `packages/core/cjs-resolve.mjs`.
 fn can_load(path: &Path) -> bool {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if is_source(path) {
         !is_declaration_file(path) && (!in_node_modules(path) || deps_mode().transforms(extension))
     } else {
         matches!(extension, Some("js" | "mjs" | "cjs" | "json"))
+            || extension == Some("node") && !in_node_modules(path)
     }
+}
+
+/// A resolver that finds only code, and no package. With a tsconfig, it looks where a
+/// request is looked for before the packages: every target of its `paths` alias in order,
+/// then `baseUrl`.
+fn project_code_resolver(resolver: &Resolver) -> Resolver {
+    let symlinks = resolver.options().symlinks;
+    // Decided for the file a symlink leads to, which is the one that loads.
+    let is_code = move |path: &Path| {
+        let real_path = symlinks.then(|| FileSystemOs::canonicalize(path).ok()).flatten();
+        can_load(real_path.as_deref().unwrap_or(path))
+    };
+    resolver.clone_with_options(ResolveOptions {
+        modules: Vec::new(),
+        // Otherwise the folders of `NODE_PATH` are added to `modules`.
+        node_path: false,
+        // A package `imports` entry can name a package, and another file in case it is missing.
+        imports_fields: Vec::new(),
+        restrictions: vec![Restriction::Fn(Arc::new(is_code))],
+        ..resolver.options().clone()
+    })
 }
 
 /// A copy of the config that maps no request to a file. Its other options, such as
@@ -5010,10 +5033,11 @@ pub fn create_resolve<'env>(
         _ => None,
     };
 
-    // `paths` can map a package to the type declarations written for it
-    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the package runs instead, when
-    // it has code. Otherwise, as for an alias to shared types, the declaration file is kept
-    // and loads as an empty module.
+    // `paths` can map a request to the type declarations written for it
+    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so what runs is what is found
+    // without them: the alias's next targets, then `baseUrl`, then the package. When none has
+    // code, as for an alias to shared types, the declaration file is kept and loads as an
+    // empty module.
     if let Ok(mapped) = &resolution
         && is_declaration_file(mapped.path())
         && is_bare_specifier(&specifier)
@@ -5021,19 +5045,32 @@ pub fn create_resolve<'env>(
         && let Some((directory, resolver_specifier)) = &request
         && let Some(tsconfig) = importer_tsconfig()
     {
-        let tsconfig = without_aliases(&tsconfig);
-        let resolve = |resolver: &Resolver| {
-            let context = &mut ResolverContext::default();
-            resolver.resolve_with_context(directory, resolver_specifier, Some(&tsconfig), context)
+        let mut tried = ResolverContext::default();
+        let mut find_code = |in_project: bool, tsconfig: &TsConfig| {
+            let mut resolve = |resolver: &Resolver| {
+                let project_resolver = in_project.then(|| project_code_resolver(resolver));
+                project_resolver.as_ref().unwrap_or(resolver).resolve_with_context(
+                    directory,
+                    resolver_specifier,
+                    Some(tsconfig),
+                    &mut tried,
+                )
+            };
+            let mut found = resolve(resolver);
+            if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
+                found = resolve(&package_resolver());
+            }
+            found.ok().filter(|found| can_load(found.path()))
         };
-        let mut package = resolve(resolver);
-        if order != ExtensionOrder::Package && package.as_ref().is_ok_and(is_dependency_source) {
-            package = resolve(&package_resolver());
-        }
-        if let Ok(package) = package
-            && can_load(package.path())
-        {
-            resolution = Ok(package);
+        let code =
+            find_code(true, &tsconfig).or_else(|| find_code(false, &without_aliases(&tsconfig)));
+        if let Some(code) = code {
+            resolution = Ok(code);
+        } else if watching() && !parent.is_some_and(in_node_modules) {
+            // Any of the files that were looked for would run once it exists.
+            for path in watch_candidates(&tried.missing_dependencies) {
+                report_watch_path(path);
+            }
         }
     }
 

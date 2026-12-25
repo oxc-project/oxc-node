@@ -1,14 +1,16 @@
 import { spawnSync } from "node:child_process";
+import { symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
 
 import { cleanEnv, project, removeProjects } from "./helpers/watch.js";
 
 afterAll(removeProjects);
 
-const run = (root: string, entry: string) => {
+const run = (root: string, entry: string, env: NodeJS.ProcessEnv = {}) => {
   const r = spawnSync(process.execPath, ["--import", "@oxc-node/core/register", entry], {
     cwd: root,
-    env: cleanEnv(),
+    env: { ...cleanEnv(), ...env },
     encoding: "utf8",
   });
   expect(r.status, r.stderr).toBe(0);
@@ -65,6 +67,287 @@ test.each([
   },
 );
 
+// The implementation can be the project's own (issue #1017). `installed` prints when a
+// package of the same name runs instead.
+test.each([
+  ["main.mts", "module"],
+  ["main.ts", "commonjs"],
+  ["main.cts", "commonjs"],
+  ["main.cjs", "commonjs"],
+])(
+  '%s in a "type": "%s" package loads the code `paths` or `baseUrl` finds after a .d.ts file',
+  (entry, type) => {
+    const types = "../types/api.d.ts";
+    const paths = {
+      second: [types, "./second.ts"],
+      // Without its extension, and by the name of its output.
+      extensionless: [types, "./second"],
+      output: [types, "./second.js"],
+      "wild/*": ["../types/*.d.ts", "./*"],
+      // Only the first target with code counts.
+      later: [types, "../types/other.d.ts", "./missing.ts", "./style.css", "./second.ts"],
+      data: [types, "./data.json"],
+      "base-url": [types],
+      "paths-first": [types, "./second.ts"],
+      // It runs what it compiled, as a package that is imported by its name does.
+      vendored: [types, "../node_modules/compiled/index"],
+      // The loader does not compile the source of a dependency.
+      "vendored-source": [types, "../node_modules/compiled/index.ts", "./second.ts"],
+      "no-code": [types, "./missing.ts", "./style.css"],
+    };
+    const names = Object.keys(paths).map((name) => name.replace("*", "api"));
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "nodenext", allowJs: true, baseUrl: "./lib", paths },
+      }),
+      "types/api.d.ts": DECLARATION,
+      "types/other.d.ts": DECLARATION,
+      "lib/second.ts": 'export const from: string = "second";\n',
+      "lib/api.ts": 'export const from: string = "api";\n',
+      "lib/base-url.ts": 'export const from: string = "baseUrl";\n',
+      "lib/paths-first.ts": 'export const from: string = "baseUrl";\n',
+      "lib/data.json": JSON.stringify({ from: "data" }),
+      "lib/style.css": "a { color: red }\n",
+      ...Object.fromEntries(
+        names.flatMap((name) => [
+          [`node_modules/${name}/package.json`, JSON.stringify({ name, main: "index.js" })],
+          [
+            `node_modules/${name}/index.js`,
+            `console.log("installed ${name}");\nexports.from = "installed";\n`,
+          ],
+        ]),
+      ),
+      "node_modules/compiled/package.json": JSON.stringify({ name: "compiled" }),
+      "node_modules/compiled/index.ts": 'export const from: string = "source";\n',
+      "node_modules/compiled/index.js": 'exports.from = "compiled";\n',
+      [entry]: names
+        .map((name, index) =>
+          entry.startsWith("main.c")
+            ? `console.log("${name}:", require("${name}").from);\n`
+            : `import * as m${index} from "${name}";\nconsole.log("${name}:", m${index}.from);\n`,
+        )
+        .join(""),
+    });
+    // CI also runs the tests with `OXC_TRANSFORM_ALL`, which compiles dependencies.
+    expect(run(root, entry, { OXC_TRANSFORM_ALL: "0" }).split("\n").sort()).toEqual(
+      [
+        "second: second",
+        "extensionless: second",
+        "output: second",
+        "wild/api: api",
+        "later: second",
+        "data: data",
+        "base-url: baseUrl",
+        "paths-first: second",
+        "vendored: compiled",
+        "vendored-source: second",
+        "installed no-code",
+        "no-code: installed",
+      ].sort(),
+    );
+  },
+);
+
+test("an import with a query or a fragment loads the code too", () => {
+  const names = ["exact?v=1", "exact#x", "wild/api?v=1", "wild/api#x", "base-url?v=1"];
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        baseUrl: "./lib",
+        paths: {
+          exact: ["../types/api.d.ts", "./api.ts"],
+          "wild/*": ["../types/*.d.ts", "./*"],
+          "base-url": ["../types/api.d.ts"],
+        },
+      },
+    }),
+    "types/api.d.ts": DECLARATION,
+    "lib/api.ts": "export const from: string = import.meta.url;\n",
+    "lib/base-url.ts": "export const from: string = import.meta.url;\n",
+    "main.mts": names
+      .map(
+        (name, index) =>
+          `import * as m${index} from "${name}";\nconsole.log(m${index}.from.replace(/.*[/]/, ""));\n`,
+      )
+      .join(""),
+  });
+  expect(run(root, "main.mts").split("\n")).toEqual([
+    "api.ts?v=1",
+    "api.ts#x",
+    "api.ts?v=1",
+    "api.ts#x",
+    "base-url.ts?v=1",
+  ]);
+});
+
+// The aliases of an explicitly named tsconfig apply to the files of the projects it
+// references. A project's own alias comes first, but its `baseUrl` alone does not.
+test.each(["main.mts", "main.cts"])("%s of a referenced project loads the code too", (entry) => {
+  const types = "./types/api.d.ts";
+  const compilerOptions = { module: "nodenext", composite: true };
+  const names = ["shared", "own"];
+  const main = names
+    .map((name, index) =>
+      entry.endsWith(".cts")
+        ? `console.log(require("${name}").from);\n`
+        : `import * as m${index} from "${name}";\nconsole.log(m${index}.from);\n`,
+    )
+    .join("");
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        paths: { shared: [types, "./lib/shared.ts"], own: [types, "./lib/shared.ts"] },
+      },
+      files: [],
+      references: [{ path: "./app" }],
+    }),
+    "app/tsconfig.json": JSON.stringify({
+      compilerOptions: { ...compilerOptions, baseUrl: "./src" },
+      references: [{ path: "./nested" }],
+    }),
+    "app/nested/tsconfig.json": JSON.stringify({
+      compilerOptions: { ...compilerOptions, paths: { own: [`../../${types}`, "./own.ts"] } },
+    }),
+    "types/api.d.ts": DECLARATION,
+    "lib/shared.ts": 'export const from: string = "shared";\n',
+    "app/nested/own.ts": 'export const from: string = "own";\n',
+    [`app/${entry}`]: main,
+    [`app/nested/${entry}`]: main,
+  });
+  const env = { OXC_TSCONFIG_PATH: "tsconfig.json" };
+  expect(run(root, `app/${entry}`, env).split("\n")).toEqual(["shared", "shared"]);
+  expect(run(root, `app/nested/${entry}`, env).split("\n")).toEqual(["shared", "own"]);
+});
+
+// Only what comes before the package changes: which file of which package loads does not.
+test.each(["main.mts", "main.cts", "main.cjs"])("%s loads the package it did before", (entry) => {
+  const names = ["installed", "#imports", "workspace"];
+  const types = ["./types/api.d.ts"];
+  const root = project({
+    "package.json": JSON.stringify({
+      private: true,
+      type: "module",
+      imports: { "#imports": ["installed", "./fallback.cjs"] },
+    }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        paths: Object.fromEntries(names.map((name) => [name, types])),
+      },
+    }),
+    "types/api.d.ts": DECLARATION,
+    "fallback.cjs": 'exports.from = "fallback";\n',
+    "node_modules/installed/package.json": JSON.stringify({ name: "installed" }),
+    "node_modules/installed/index.js": 'exports.from = "installed";\n',
+    // pnpm's `node_modules/.bin` scripts set `NODE_PATH` to a folder of other versions.
+    "hoisted/installed/index.js": 'exports.from = "hoisted";\n',
+    "hoisted/workspace/index.js": 'exports.from = "hoisted";\n',
+    // Compiled in place, and linked into `node_modules`.
+    "packages/workspace/package.json": JSON.stringify({ name: "workspace", main: "./index" }),
+    "packages/workspace/index.ts": 'export const from: string = "source";\n',
+    "packages/workspace/index.js": 'exports.from = "compiled";\n',
+    [entry]: names
+      .map((name, index) =>
+        entry.endsWith(".mts")
+          ? `import * as m${index} from "${name}";\nconsole.log(m${index}.from);\n`
+          : `console.log(require("${name}").from);\n`,
+      )
+      .join(""),
+  });
+  symlinkSync(
+    join(root, "packages", "workspace"),
+    join(root, "node_modules", "workspace"),
+    // The only link type Windows allows without elevated privileges.
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  expect(run(root, entry, { NODE_PATH: join(root, "hoisted") }).split("\n")).toEqual([
+    "installed",
+    "installed",
+    // Node.js picks the file for a JavaScript file that calls `require()`.
+    entry === "main.cjs" ? "compiled" : "source",
+  ]);
+});
+
+// The project's aliases are not a dependency's.
+test("a dependency keeps the package that has only types", () => {
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { module: "nodenext", baseUrl: "./lib", paths: { "*": ["./*"] } },
+    }),
+    "lib/typed.ts": 'console.log("project");\n',
+    "node_modules/typed/package.json": JSON.stringify({ name: "typed", main: "index.d.ts" }),
+    "node_modules/typed/index.d.ts": DECLARATION,
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep", type: "module" }),
+    "node_modules/dep/index.js": 'export * from "typed";\nexport const from = "dep";\n',
+    "main.mts": 'import * as dep from "dep/index.js";\nconsole.log(dep.from);\n',
+  });
+  const env = { OXC_TSCONFIG_PATH: "tsconfig.json", OXC_TRANSFORM_ALL: "1" };
+  expect(run(root, "main.mts", env)).toBe("dep");
+});
+
+// Node.js cannot `import` an addon by its file in `node_modules`.
+test.each(["main.mts", "main.cts", "main.cjs"])("%s finds a project's own addon", (entry) => {
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        paths: {
+          addon: ["./types/api.d.ts", "./build/addon.node"],
+          installed: ["./types/api.d.ts"],
+        },
+      },
+    }),
+    "types/api.d.ts": DECLARATION,
+    "build/addon.node": "",
+    "node_modules/installed/package.json": JSON.stringify({ name: "installed", main: "a.node" }),
+    "node_modules/installed/a.node": "",
+    [entry]: ["addon", "installed"]
+      .map((name) =>
+        entry.endsWith(".mts")
+          ? `console.log(import.meta.resolve("${name}"));\n`
+          : `console.log(require.resolve("${name}"));\n`,
+      )
+      .join(""),
+  });
+  expect(run(root, entry).replaceAll("\\", "/").split("\n")).toEqual([
+    expect.stringMatching(/[/]build[/]addon[.]node$/),
+    expect.stringMatching(/[/]types[/]api[.]d[.]ts$/),
+  ]);
+});
+
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s loads the package when a target's package.json does not parse",
+  (entry) => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          paths: { untyped: ["./types/api.d.ts", "./broken"] },
+        },
+      }),
+      "types/api.d.ts": DECLARATION,
+      "broken/package.json": "{",
+      "node_modules/untyped/package.json": JSON.stringify({ name: "untyped", main: "index.js" }),
+      "node_modules/untyped/index.js": 'exports.from = "untyped";\n',
+      [entry]: entry.endsWith(".mts")
+        ? 'import * as untyped from "untyped";\nconsole.log(untyped.from);\n'
+        : 'console.log(require("untyped").from);\n',
+    });
+    expect(run(root, entry)).toBe("untyped");
+  },
+);
+
 // `export *` stays in the compiled code, so shared types are loaded too. So are the types of
 // a stylesheet, which only a bundler can load.
 test.each(["main.mts", "main.cts", "main.cjs"])(
@@ -77,10 +360,17 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
         compilerOptions: {
           module: "nodenext",
           allowJs: true,
-          paths: Object.fromEntries(names.map((name) => [name, ["./types/api.d.ts"]])),
+          paths: Object.fromEntries(
+            names.map((name) => [
+              name,
+              ["./types/api.d.ts", "./types/other.d.ts", "./missing.ts", "./style.css"],
+            ]),
+          ),
         },
       }),
       "types/api.d.ts": "export interface User {\n  id: number;\n}\n",
+      "types/other.d.ts": DECLARATION,
+      "style.css": "a { color: red }\n",
       "node_modules/@app/types/package.json": JSON.stringify({
         name: "@app/types",
         exports: { ".": { types: "./index.d.ts" } },

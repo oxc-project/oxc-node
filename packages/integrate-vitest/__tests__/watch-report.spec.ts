@@ -332,6 +332,32 @@ describe("paths a failed resolve looked for", () => {
     );
   });
 
+  test.each(["main.mts", "main.cts"])(
+    "%s: the code an alias has besides its type declarations",
+    async (entry) => {
+      const root = project({
+        "package.json": ESM,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "nodenext",
+            baseUrl: "./src",
+            paths: { typed: ["../types/typed.d.ts", "../lib/typed.ts"] },
+          },
+        }),
+        "types/typed.d.ts": "export {};\n",
+        "lib/other.ts": "export {};\n",
+        "src/other.ts": "export {};\n",
+        [entry]: entry.endsWith(".mts")
+          ? 'export * from "typed";\nconsole.log("done");\n'
+          : 'require("typed");\nconsole.log("done");\n',
+      });
+      const { paths, stdout, code } = await spy(root, [...REGISTER, `./${entry}`]);
+      expect(code).toBe(0);
+      expect(stdout).toBe("done\n");
+      expect(paths).toEqual(expect.arrayContaining(["lib/typed.ts", "src/typed.ts"]));
+    },
+  );
+
   test("a missing JSON module imported with an import attribute", async () => {
     // Plain Node.js reports both. Under the hooks, data.json used to be lost:
     // a request with import attributes returned before the candidates were sent.

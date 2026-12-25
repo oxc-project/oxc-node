@@ -53,27 +53,36 @@ export function createResolveFilename(resolveFilename, binding) {
       if (watch) {
         flush(watch, takeWatchDependencies);
       }
+      // The first candidate that is a declaration file: an alias can map a request to the type
+      // declarations written for it (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so
+      // they are the answer only when nothing after them has any.
+      let declarations;
       for (const candidate of candidates) {
         let mapped;
         try {
           mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
         } catch (error) {
           // The next candidate, then the request itself, may still resolve.
-          if (error?.code !== "MODULE_NOT_FOUND") {
+          if (error?.code !== "MODULE_NOT_FOUND" && declarations === undefined) {
             throw error;
           }
           continue;
         }
-        if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
+        if (
+          declarations === undefined
+            ? !DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)
+            : canLoad(mapped, transformsDep)
+        ) {
           return mapped;
         }
-        // An alias can map a package to the type declarations written for it. They hold no
-        // code, so the package is loaded instead, when it has code.
+        declarations ??= mapped;
+      }
+      if (declarations !== undefined) {
         try {
           const found = resolveUnmapped.call(this, request, parent, isMain, options);
-          return canLoad(found, transformsDep) ? found : mapped;
+          return canLoad(found, transformsDep) ? found : declarations;
         } catch {
-          return mapped;
+          return declarations;
         }
       }
     }
@@ -278,8 +287,9 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
 
 /**
- * Whether the file is JavaScript, TypeScript or JSON that a `require()` can load
- * (`can_load` in `src/lib.rs`).
+ * Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
+ * A dependency's addon does not count, as Node.js cannot `import` it. The counterpart of
+ * `can_load` in `src/lib.rs`.
  *
  * @param {string} path
  * @param {(path: string) => boolean} transformsDep the binding's function
@@ -289,7 +299,10 @@ function canLoad(path, transformsDep) {
   if ([".ts", ".tsx", ".mts", ".cts", ".jsx"].includes(extension)) {
     return !DECLARATION_FILE.test(path) && (!inNodeModules(path) || transformsDep(path));
   }
-  return [".js", ".mjs", ".cjs", ".json"].includes(extension);
+  return (
+    [".js", ".mjs", ".cjs", ".json"].includes(extension) ||
+    (extension === ".node" && !inNodeModules(path))
+  );
 }
 
 /**
