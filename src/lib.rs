@@ -50,9 +50,10 @@ use oxc::{
     transformer_plugins::ModuleRunnerTransform,
 };
 use oxc_resolver::{
-    CompilerOptions, EnforceExtension, FileMetadata, FileSystem, FileSystemOs, ModuleType,
-    PackageType, Resolution, ResolveContext as ResolverContext, ResolveError, ResolveOptions,
-    ResolverGeneric, Restriction, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+    AliasValue, CompilerOptions, CompilerOptionsPathsMap, EnforceExtension, FileMetadata,
+    FileSystem, FileSystemOs, ModuleType, PackageType, Resolution,
+    ResolveContext as ResolverContext, ResolveError, ResolveOptions, ResolverGeneric, TsConfig,
+    TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use oxc_sourcemap::{SourceMap, Token};
 use phf::Set;
@@ -2624,25 +2625,31 @@ fn can_load(path: &Path) -> bool {
     }
 }
 
-/// A resolver that finds only code, and no package. With a tsconfig, it looks where a
-/// request is looked for before the packages: every target of its `paths` alias in order,
-/// then `baseUrl`.
-fn project_code_resolver(resolver: &Resolver) -> Resolver {
-    let symlinks = resolver.options().symlinks;
-    // Decided for the file a symlink leads to, which is the one that loads.
-    let is_code = move |path: &Path| {
-        let real_path = symlinks.then(|| FileSystemOs::canonicalize(path).ok()).flatten();
-        can_load(real_path.as_deref().unwrap_or(path))
-    };
-    resolver.clone_with_options(ResolveOptions {
-        modules: Vec::new(),
-        // Otherwise the folders of `NODE_PATH` are added to `modules`.
-        node_path: false,
-        // A package `imports` entry can name a package, and another file in case it is missing.
-        imports_fields: Vec::new(),
-        restrictions: vec![Restriction::Fn(Arc::new(is_code))],
-        ..resolver.options().clone()
-    })
+/// The files a config maps a bare request to, in the order to try them: the targets of its
+/// `paths` alias, then `baseUrl`. Not checked on disk.
+fn mapped_files(tsconfig: &TsConfig, specifier: &str) -> Vec<PathBuf> {
+    let mut files = tsconfig.resolve_path_alias_or_base_url(specifier);
+    // That adds `baseUrl` only when no alias matches. The resolver also tries it when
+    // an alias's files are all missing.
+    if let Some(base_url) = tsconfig.compiler_options.base_url.as_deref()
+        && base_url.is_absolute()
+    {
+        let file = base_url.join(specifier);
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// A copy of the config that maps `specifier` to `file` only. Its other options, such as
+/// `moduleSuffixes`, still apply.
+fn with_alias(tsconfig: &TsConfig, specifier: &str, file: PathBuf) -> TsConfig {
+    let mut copy = without_aliases(tsconfig);
+    copy.compiler_options = CompilerOptions::default();
+    let paths = CompilerOptionsPathsMap::from_iter([(specifier.to_owned(), vec![file])]);
+    copy.compiler_options.paths = Some(Arc::new(paths));
+    copy
 }
 
 /// A copy of the config that maps no request to a file. Its other options, such as
@@ -4806,7 +4813,7 @@ pub fn tsconfig_path_candidates(
 /// Whether the config maps the request to a type declaration file, which can be named
 /// without its extension (`./types/pkg.d`).
 fn maps_to_types(tsconfig: &TsConfig, specifier: &str) -> bool {
-    tsconfig.resolve_path_alias_or_base_url(specifier).into_iter().any(|path| {
+    mapped_files(tsconfig, specifier).into_iter().any(|path| {
         ["", ".ts", ".mts", ".cts"].iter().any(|extension| {
             let mut file = path.clone().into_os_string();
             file.push(extension);
@@ -4855,19 +4862,9 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
         }
     };
     let mut candidates = Vec::new();
-    for project in projects {
-        let mut paths = project.resolve_path_alias_or_base_url(specifier);
-        // That adds `baseUrl` only when no alias matches. The resolver also tries it when
-        // an alias's files are all missing.
-        if let Some(base_url) = project.compiler_options.base_url.as_deref()
-            && base_url.is_absolute()
-        {
-            paths.push(base_url.join(specifier));
-        }
-        for path in paths {
-            if !candidates.contains(&path) {
-                candidates.push(path);
-            }
+    for file in projects.into_iter().flat_map(|project| mapped_files(project, specifier)) {
+        if !candidates.contains(&file) {
+            candidates.push(file);
         }
     }
     candidates
@@ -5143,11 +5140,20 @@ pub fn create_resolve<'env>(
         && let Some((directory, resolver_specifier)) = &request
         && let Some(tsconfig) = importer_tsconfig()
     {
-        let mut tried = ResolverContext::default();
-        let mut find_code = |in_project: bool, tsconfig: &TsConfig| {
+        // A leading `#` starts no fragment.
+        let query = memchr::memchr2(b'?', b'#', &specifier.as_bytes()[1..]);
+        let alias = &specifier[..query.map_or(specifier.len(), |index| index + 1)];
+        let find_code = |in_packages: bool, tsconfig: &TsConfig| {
+            let mut tried = ResolverContext::default();
             let mut resolve = |resolver: &Resolver| {
-                let project_resolver = in_project.then(|| project_code_resolver(resolver));
-                project_resolver.as_ref().unwrap_or(resolver).resolve_with_context(
+                // Stops after the file that the config maps the request to.
+                let without_packages = (!in_packages).then(|| {
+                    resolver.clone_with_options(ResolveOptions {
+                        alias: vec![(format!("{alias}$"), vec![AliasValue::Ignore])],
+                        ..resolver.options().clone()
+                    })
+                });
+                without_packages.as_ref().unwrap_or(resolver).resolve_with_context(
                     directory,
                     resolver_specifier,
                     Some(tsconfig),
@@ -5158,29 +5164,24 @@ pub fn create_resolve<'env>(
             if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
                 found = resolve(&package_resolver());
             }
+            if watching() && !parent.is_some_and(in_node_modules) {
+                // Any of the files that were looked for would run instead of what comes after
+                // them once it exists.
+                for path in watch_candidates(&tried.missing_dependencies) {
+                    report_watch_path(path);
+                }
+            }
             found.ok().filter(|found| can_load(found.path()))
         };
-        // The `baseUrl` is the one of the project that has the alias. A leading `#` starts no
-        // fragment, and the other options stay those of the config that resolved the alias.
-        let query = memchr::memchr2(b'?', b'#', &specifier.as_bytes()[1..]);
-        let bare_specifier = &specifier[..query.map_or(specifier.len(), |index| index + 1)];
-        let mut project = TsConfig::clone(&tsconfig);
-        project.compiler_options = tsconfig_source
-            .alias_project(&tsconfig, directory, bare_specifier)
-            .compiler_options
-            .clone();
-        project.references_resolved.clear();
-        let code =
-            find_code(true, &project).or_else(|| find_code(false, &without_aliases(&tsconfig)));
+        // One file at a time, so that one that fails to resolve does not keep the next from
+        // being tried. The `baseUrl` is the one of the project that has the alias.
+        let project = tsconfig_source.alias_project(&tsconfig, directory, alias);
+        let code = mapped_files(project, alias)
+            .into_iter()
+            .find_map(|file| find_code(false, &with_alias(&tsconfig, alias, file)))
+            .or_else(|| find_code(true, &without_aliases(&tsconfig)));
         if let Some(code) = code {
             resolution = Ok(code);
-        }
-        if watching() && !parent.is_some_and(in_node_modules) {
-            // Any of the files that were looked for before the code was found would run
-            // instead of it once it exists.
-            for path in watch_candidates(&tried.missing_dependencies) {
-                report_watch_path(path);
-            }
         }
     }
 

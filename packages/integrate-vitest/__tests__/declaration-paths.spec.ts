@@ -422,26 +422,44 @@ test.each(["main.mts", "main.cts", "main.cjs"])("%s finds a project's own addon"
 });
 
 test.each(["main.mts", "main.cts", "main.cjs"])(
-  "%s loads the package when a target's package.json does not parse",
+  "%s goes on after a target with a package.json that does not parse",
   (entry) => {
+    const names = ["untyped", "next", "base-url"];
+    const types = "../types/api.d.ts";
     const root = project({
       "package.json": JSON.stringify({ private: true, type: "module" }),
       "tsconfig.json": JSON.stringify({
         compilerOptions: {
           module: "nodenext",
           allowJs: true,
-          paths: { untyped: ["./types/api.d.ts", "./broken"] },
+          baseUrl: "./lib",
+          paths: {
+            untyped: [types, "../broken"],
+            next: [types, "../broken", "./code.ts"],
+            "base-url": [types, "../broken"],
+          },
         },
       }),
       "types/api.d.ts": DECLARATION,
       "broken/package.json": "{",
-      "node_modules/untyped/package.json": JSON.stringify({ name: "untyped", main: "index.js" }),
-      "node_modules/untyped/index.js": 'exports.from = "untyped";\n',
-      [entry]: entry.endsWith(".mts")
-        ? 'import * as untyped from "untyped";\nconsole.log(untyped.from);\n'
-        : 'console.log(require("untyped").from);\n',
+      "lib/untyped/package.json": "{",
+      "lib/code.ts": 'export const from: string = "next";\n',
+      "lib/base-url.ts": 'export const from: string = "baseUrl";\n',
+      ...Object.fromEntries(
+        names.flatMap((name) => [
+          [`node_modules/${name}/package.json`, JSON.stringify({ name, main: "index.js" })],
+          [`node_modules/${name}/index.js`, 'exports.from = "installed";\n'],
+        ]),
+      ),
+      [entry]: names
+        .map((name, index) =>
+          entry.endsWith(".mts")
+            ? `import * as m${index} from "${name}";\nconsole.log(m${index}.from);\n`
+            : `console.log(require("${name}").from);\n`,
+        )
+        .join(""),
     });
-    expect(run(root, entry)).toBe("untyped");
+    expect(run(root, entry).split("\n")).toEqual(["installed", "next", "baseUrl"]);
   },
 );
 
