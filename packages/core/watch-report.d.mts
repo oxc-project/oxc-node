@@ -49,7 +49,7 @@ export type TakeWatchGlobs = () => WatchGlob[];
 /**
  * Where this thread sends its reports, or `null` when nobody is watching
  * (`WATCH_REPORT_DEPENDENCIES` is unset, or the main thread has no IPC channel).
- * Each thread has one: a second call returns the same.
+ * Each thread has one, which all copies of this package share: a second call returns the same.
  */
 export declare function watchSink(): WatchGlobSink | null;
 
@@ -78,9 +78,19 @@ export declare function withFlush<F extends (...args: any[]) => any>(
 ): F;
 
 /**
+ * `load`, a load hook, reporting each file to `sink` before it loads. Node.js can miss a file
+ * that fails to load, and one that a worker thread loads.
+ */
+export declare function reportLoads<F extends (url: string, ...args: any[]) => any>(
+  load: F,
+  sink: WatchSink,
+): F;
+
+/**
  * For `module.register()`: a port to pass to the hooks thread, whose reports the
  * calling thread forwards to `sink`. It also drains `take` and `takeGlobs` before the
- * process ends.
+ * process ends. In a worker thread it also reports the files the thread `require()`s, which
+ * the hooks do not see.
  */
 export declare function createRelay(sink: WatchSink, take: TakeWatchDependencies): MessagePort;
 export declare function createRelay(

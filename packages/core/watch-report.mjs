@@ -1,18 +1,21 @@
 // Watch mode (`node --watch`, `oxnode watch`) restarts on the files the child
 // reports over IPC as `{ "watch:import": [url] }`. Node.js reports the modules
-// it loads; this reports what only oxc-node knows: the tsconfig files it read
-// and the paths a failed resolve looked for (issue #450). A loader that expands
-// globs sends `{ "watch:glob": [...] }` through the same sink, for files that
-// appear later.
+// it loads, but can miss one that fails to load or that a worker thread loads.
+// This reports those (`reportLoads`), and what only oxc-node knows: the tsconfig
+// files it read and the paths a failed resolve looked for (issue #450). A loader
+// that expands globs sends `{ "watch:glob": [...] }` through the same sink, for
+// files that appear later.
 //
 // Public as `@oxc-node/core/watch-report`, for a loader of its own built on the
 // binding (issue #871). It loads no binding: `take` is the caller's
 // `takeWatchDependencies`, and `takeGlobs` its `takeWatchGlobs`. The protocol is
 // in the README, "Embedding the watcher".
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { Module } from "node:module";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
@@ -22,18 +25,30 @@ const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
 // longer message, and every report behind it.
 const MAX_GLOB_BYTES = 32 * 1024;
 
-let threadSink = null;
+// Copies of this file share it, also from different releases: Vite+ bundles its own. Version 1 is
+// a function that takes the messages of the protocol, sends each file once and forwards what the
+// workers report. Raise it when a copy could not use the sink of an older one, such as for a new
+// kind of message, which that sink would drop.
+const THREAD_SINK = Symbol.for("@oxc-node/core:watch-sink@1");
 
 /**
  * Where this thread sends its reports, or `null` when nobody is watching. With
- * `null` nothing is wrapped, opened or listened to. One per thread, which the
- * register hooks and the importer share: a second one on the main thread would
- * forward each worker's report again.
+ * `null` nothing is wrapped, opened, listened to or left on `globalThis`. One per
+ * thread, which the register hooks, the importer and other copies of the package
+ * share: a second one on the main thread would forward each worker's report again.
  *
  * @returns {((message: { "watch:import": string[] } | { "watch:glob": object[] }) => void) | null}
  */
 export function watchSink() {
-  return (threadSink ??= openSink());
+  const shared = globalThis[THREAD_SINK];
+  if (shared) {
+    return shared;
+  }
+  const sink = openSink();
+  if (sink) {
+    Object.defineProperty(globalThis, THREAD_SINK, { value: sink, enumerable: false });
+  }
+  return sink;
 }
 
 /**
@@ -62,6 +77,64 @@ function drop(file) {
   } catch {}
 }
 
+function isPath(entry) {
+  return typeof entry === "string" && isAbsolute(entry);
+}
+
+/** An entry of `watch:import` or `watch:require`, which may be a path, as a URL. */
+function toURL(entry) {
+  return isPath(entry) ? pathToFileURL(entry).href : entry;
+}
+
+/**
+ * Whether `seen` has `entry`, a path or a URL. If not, adds it, but a missing file only with
+ * `evenMissing`: Node.js' watcher may not take that one, so once the app has made the file, its
+ * next report has to go out.
+ */
+function isRepeat(seen, entry, evenMissing = false) {
+  try {
+    const url = toURL(entry);
+    if (seen.has(url)) {
+      return true;
+    }
+    // No watcher takes a `node:fs`, so one report of it is enough.
+    if (evenMissing || !url.startsWith("file:") || existsSync(fileURLToPath(url))) {
+      seen.add(url);
+    }
+  } catch {
+    // Not a string, or no path for this URL.
+  }
+  return false;
+}
+
+/**
+ * Makes `process.send` note the files Node.js reports in `seen`, and drop a report of a file in
+ * it: the pipe holds about 600 reports on macOS until the parent reads them. Only a report of one
+ * file and nothing else counts, in the form Node.js' own watcher takes: that one stops reading a
+ * message at the first entry it cannot use. Any other call goes out as it is.
+ */
+function sendOnce(seen) {
+  const send = process.send.bind(process);
+  process.send = (...args) => {
+    const [message] = args;
+    const imports = message?.["watch:import"];
+    const list = imports ?? message?.["watch:require"];
+    if (
+      args.length === 1 &&
+      // Before `Object.keys`, which takes time on a large message of the app.
+      Array.isArray(list) &&
+      list.length === 1 &&
+      Object.keys(message).length === 1 &&
+      // Node.js' watcher takes URLs in `watch:import` and paths in `watch:require`.
+      isPath(list[0]) === !imports &&
+      isRepeat(seen, list[0])
+    ) {
+      return true;
+    }
+    return send(...args);
+  };
+}
+
 function openSink() {
   if (!process.env.WATCH_REPORT_DEPENDENCIES) {
     return null;
@@ -76,25 +149,33 @@ function openSink() {
     // forks this process, which has its environment.
     const takesFiles = Number(process.env.OXNODE_REPORT_FILES) === process.ppid;
     const seen = new Set();
+    // Apart from `seen`: a config in `node_modules` counts only when oxc-node reports it.
+    const seenByOxcNode = new Set();
+    sendOnce(seen);
     const send = (message) => {
       if (!process.connected) {
         return;
       }
       const globs = message?.["watch:glob"];
-      // A glob report is never a repeat: the files it lists are those of this run.
-      if (!Array.isArray(globs)) {
-        const url = message?.["watch:import"]?.[0];
-        if (typeof url !== "string" || seen.has(url)) {
-          return;
-        }
-        seen.add(url);
-      }
+      const files = message?.["watch:import"];
+      // The callbacks keep a failed send from becoming an 'error' event.
       try {
-        const file = takesFiles && Array.isArray(globs) ? toFile(globs) : undefined;
-        // The callback keeps a failed send from becoming an 'error' event.
-        process.send(file ? { ...message, "watch:glob": file } : message, (error) => {
-          if (error && file) drop(file);
-        });
+        if (Array.isArray(globs)) {
+          // Never a repeat: the files it lists are those of this run.
+          const file = takesFiles ? toFile(globs) : undefined;
+          process.send(file ? { ...message, "watch:glob": file } : message, (error) => {
+            if (error && file) drop(file);
+          });
+        } else if (Array.isArray(files)) {
+          // oxc-node reports the paths a failed resolve tried, too. One report of each will do.
+          const byOxcNode = message["oxc-node"] === true;
+          const sent = byOxcNode ? seenByOxcNode : seen;
+          for (const entry of files) {
+            if (typeof entry === "string" && !isRepeat(sent, entry, byOxcNode)) {
+              process.send({ ...message, "watch:import": [toURL(entry)] }, () => {});
+            }
+          }
+        }
       } catch {
         // The parent went away; there is nobody left to tell.
       }
@@ -102,6 +183,15 @@ function openSink() {
     const channel = new BroadcastChannel(WATCH_CHANNEL);
     channel.onmessage = (event) => send(event.data);
     channel.unref();
+    // A worker's error or a `process.exit()` can end the process before the next message event.
+    const drain = () => {
+      let received;
+      while ((received = receiveMessageOnPort(channel))) {
+        send(received.message);
+      }
+    };
+    process.on("uncaughtExceptionMonitor", drain);
+    process.on("exit", drain);
     return send;
   }
   // A user's worker thread. Its `parentPort` belongs to the app, and Node.js
@@ -166,12 +256,41 @@ export function withFlush(fn, sink, take, takeGlobs) {
 }
 
 /**
+ * `load`, a load hook, reporting each file before it loads. Node.js reports a file only after
+ * that before nodejs/node#61232, and V8 rejects some files once the hook returned, so a `catch`
+ * here would miss them. From a worker thread it reports nothing before nodejs/node#62368, and
+ * since then in messages an error in the worker can outrun. Not tagged `oxc-node`: these files
+ * are imports like any other. `watchSink` sends each file once, whoever reports it first.
+ */
+export function reportLoads(load, sink) {
+  return function (url, ...rest) {
+    if (url.startsWith("file:")) {
+      sink({ "watch:import": [url] });
+    }
+    return load.call(this, url, ...rest);
+  };
+}
+
+/** The same for what this thread `require()`s, which `module.register()` hooks do not see. */
+function reportRequires(sink) {
+  const { load } = Module.prototype;
+  Module.prototype.load = function (filename) {
+    sink({ "watch:import": [pathToFileURL(filename).href] });
+    return load.apply(this, arguments);
+  };
+}
+
+/**
  * For `module.register()`: the hooks run on a thread of their own with no
  * `process.send`, so they post into the returned port and the thread that
  * registered them forwards to `sink`. `take` and `takeGlobs` are as for `flush`:
  * what this thread's binding recorded is drained here too, before the process ends.
+ * A worker thread also reports the files it `require()`s; Node.js does on the main thread.
  */
 export function createRelay(sink, take, takeGlobs) {
+  if (!isMainThread) {
+    reportRequires(sink);
+  }
   const { port1, port2 } = new MessageChannel();
   // Delivers what a failed `import()` the app catches recorded.
   port1.on("message", sink);

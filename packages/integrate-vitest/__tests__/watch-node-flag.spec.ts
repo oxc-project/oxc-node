@@ -70,4 +70,69 @@ ${KEEP}`,
       );
     },
   );
+
+  // Node.js' watcher cannot use these first reports: it stops at a path in `watch:import` and at
+  // a URL in `watch:require`. The report of the import that follows has to reach it.
+  test.each([
+    ["a path in watch:import", "process.send!({ 'watch:import': [import.meta.url, path] });"],
+    ["a URL in watch:require", "process.send!({ 'watch:require': [url] });"],
+    [
+      "a path before the URL, through the sink",
+      `import { watchSink } from "@oxc-node/core/watch-report";
+watchSink()!({ "watch:import": [path.replace("dep", "other"), url] });`,
+    ],
+  ])("an edit to an import the app reported before as %s restarts", async (_, report) => {
+    const root = project({
+      "package.json": ESM,
+      "main.mts": `import { fileURLToPath } from "node:url";
+const url = new URL("./dep.mjs", import.meta.url).href;
+const path = fileURLToPath(url);
+${report}
+const { v } = await import("./dep.mjs");
+console.log("RUN", v, process.pid);
+${KEEP}`,
+      "dep.mjs": "export const v = 1;\n",
+    });
+    const o = startOxnode(["--watch", "main.mts"], root);
+    await o.waitFor(/^RUN 1 \d+\n/m);
+    await o.editUntil(join(root, "dep.mjs"), () => "export const v = 2;\n", /^RUN 2 \d+\n/m);
+  });
+
+  // The first load reports a missing file. Node.js' watcher takes it only if the folder exists,
+  // and on Linux before Node.js 26 the file itself.
+  test.each([
+    [
+      "import()",
+      "main.mts",
+      "x.mjs",
+      "export const v = ",
+      (file: string) => `await import(${file})`,
+    ],
+    ["require()", "main.cts", "x.cjs", "exports.v = ", (file: string) => `require(${file})`],
+  ])(
+    "an edit to a file the app generates after %s missed it restarts",
+    async (_, entry, name, code, load) => {
+      const loaded = load(`"../gen/${name}"`);
+      const fs = load('"node:fs"');
+      const root = project({
+        "package.json": ESM,
+        [`app/${entry}`]: `const { mkdirSync, writeFileSync } = ${fs};
+let v: number;
+try {
+  ({ v } = ${loaded});
+} catch {
+  // The watcher reads the report before the folder exists.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  mkdirSync("../gen");
+  writeFileSync("../gen/${name}", "${code}1;\\n");
+  ({ v } = ${loaded});
+}
+console.log("RUN", v, process.pid);
+${KEEP}`,
+      });
+      const o = startOxnode(["--watch", entry], join(root, "app"));
+      await o.waitFor(/^RUN 1 \d+\n/m);
+      await o.editUntil(join(root, "gen", name), () => `${code}2;\n`, /^RUN 2 \d+\n/m);
+    },
+  );
 });

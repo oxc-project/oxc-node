@@ -21,7 +21,7 @@ import {
   tsconfigPathCandidates,
 } from "./index.js";
 import { installSignalAck } from "./signal-ack.mjs";
-import { createRelay, flush, watchSink, withFlush } from "./watch-report.mjs";
+import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
 
 // A no-op unless oxnode set OXNODE_SIGNAL_ACK for this process.
 if (isMainThread) {
@@ -381,7 +381,7 @@ if (canRegisterSyncHooks()) {
   registerHooks(
     watch
       ? {
-          load: withFlush(load, watch, takeWatchDependencies, takeWatchGlobs),
+          load: withFlush(reportLoads(load, watch), watch, takeWatchDependencies, takeWatchGlobs),
           resolve: withFlush(resolve, watch, takeWatchDependencies),
         }
       : { load, resolve },
