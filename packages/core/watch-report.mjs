@@ -25,6 +25,11 @@ const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
 // longer message, and every report behind it.
 const MAX_GLOB_BYTES = 32 * 1024;
 
+// The end of the name Vite gives a bundled config, `vite.config.ts.timestamp-<ms>-<hex>.mjs`. It
+// writes one next to the config or in `node_modules/.vite-temp`, imports it and deletes it. A
+// watcher that has the file takes that for an edit, on every run.
+const VITE_CONFIG_BUNDLE = /\.timestamp-\d{13}-[\da-f]*\.mjs$/;
+
 // Copies of this file share it, also from different releases: Vite+ bundles its own. Version 1 is
 // a function that takes the messages of the protocol, sends each file once and forwards what the
 // workers report. Raise it when a copy could not use the sink of an older one, such as for a new
@@ -87,14 +92,14 @@ function toURL(entry) {
 }
 
 /**
- * Whether `seen` has `entry`, a path or a URL. If not, adds it, but a missing file only with
- * `evenMissing`: Node.js' watcher may not take that one, so once the app has made the file, its
- * next report has to go out.
+ * Whether no report of `entry`, a path or a URL, has to go out: `seen` has it, or it is a config
+ * Vite bundled. If not, adds it to `seen`, but a missing file only with `evenMissing`: Node.js'
+ * watcher may not take that one, so once the app has made the file, its next report has to go out.
  */
-function isRepeat(seen, entry, evenMissing = false) {
+function isNoNews(seen, entry, evenMissing = false) {
   try {
     const url = toURL(entry);
-    if (seen.has(url)) {
+    if (seen.has(url) || VITE_CONFIG_BUNDLE.test(url)) {
       return true;
     }
     // No watcher takes a `node:fs`, so one report of it is enough.
@@ -108,8 +113,8 @@ function isRepeat(seen, entry, evenMissing = false) {
 }
 
 /**
- * Makes `process.send` note the files Node.js reports in `seen`, and drop a report of a file in
- * it: the pipe holds about 600 reports on macOS until the parent reads them. Only a report of one
+ * Makes `process.send` note the files Node.js reports in `seen`, and drop a report that is no news:
+ * the pipe holds about 600 reports on macOS until the parent reads them. Only a report of one
  * file and nothing else counts, in the form Node.js' own watcher takes: that one stops reading a
  * message at the first entry it cannot use. Any other call goes out as it is.
  */
@@ -127,7 +132,7 @@ function sendOnce(seen) {
       Object.keys(message).length === 1 &&
       // Node.js' watcher takes URLs in `watch:import` and paths in `watch:require`.
       isPath(list[0]) === !imports &&
-      isRepeat(seen, list[0])
+      isNoNews(seen, list[0])
     ) {
       return true;
     }
@@ -171,7 +176,7 @@ function openSink() {
           const byOxcNode = message["oxc-node"] === true;
           const sent = byOxcNode ? seenByOxcNode : seen;
           for (const entry of files) {
-            if (typeof entry === "string" && !isRepeat(sent, entry, byOxcNode)) {
+            if (typeof entry === "string" && !isNoNews(sent, entry, byOxcNode)) {
               process.send({ ...message, "watch:import": [toURL(entry)] }, () => {});
             }
           }

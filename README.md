@@ -201,6 +201,10 @@ watcher ignores `SIGHUP`.
   when a file event names the file. It misses the edit if the system drops the
   event, or if the edit comes while the app starts, before oxnode watches the
   folder. Touch the file, press Return, or use `--poll`, which needs no event.
+- **Files the app creates, imports and deletes.** The deletion counts as a change,
+  so each run starts another one. Name such a file with `oxnode watch
+  --exclude`. A config bundle of Vite (`vite.config.ts.timestamp-*.mjs`) does
+  not count as an import.
 - **Globs** need Node 22.5 or later.
 - **Return and stdin.** On a terminal, oxnode and the app both read stdin, so a
   line typed for the app can go to oxnode. If the app reads the terminal (a
