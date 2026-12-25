@@ -2608,8 +2608,8 @@ fn is_source(path: &Path) -> bool {
 
 /// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
 /// The TypeScript source of a dependency is only under [`deps_mode`], and a dependency's
-/// addon is left out, as Node.js cannot `import` it. The counterpart of `canLoad` in
-/// `packages/core/cjs-resolve.mjs`.
+/// addon is left out, as not every Node.js version can `import` it. The counterpart of
+/// `canLoad` in `packages/core/cjs-resolve.mjs`.
 fn can_load(path: &Path) -> bool {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if is_source(path) {
@@ -4810,9 +4810,11 @@ impl FromNapiValue for OxcResolveOptions {
 ///
 /// The config is the one [`create_resolve`] applies to `parent`
 /// ([`TsconfigSource::for_importer`]), or the first project it references whose directory
-/// `parent` is in when it was named explicitly. As there, nothing maps a request that is not
-/// bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
-/// read when this is the loader context's first resolution.
+/// `parent` is in when it was named explicitly. If [`create_resolve`] takes the alias from
+/// another project then, that project's files come after the first one that leads to type
+/// declarations. As there, nothing maps a request that is not bare ([`is_bare_specifier`])
+/// or a request from inside `node_modules`. `cwd` is only read when this is the loader
+/// context's first resolution.
 #[cfg_attr(feature = "napi", napi)]
 pub fn tsconfig_path_candidates(
     env: Env,
@@ -5196,11 +5198,11 @@ pub fn create_resolve<'env>(
             .into_iter()
             .find_map(|file| {
                 // A package is loaded by its `exports`, also when a target names its folder.
-                package_at(&file, alias, || package.as_ref()).cloned().or_else(|| {
+                package_at(&file, alias, || package.as_ref())
+                    .cloned()
+                    .or_else(|| find_code(false, &with_alias(&tsconfig, alias, file)))
                     // A file that wraps the package it is named after does not import itself.
-                    find_code(false, &with_alias(&tsconfig, alias, file))
-                        .filter(|found| Some(found.path()) != parent_file)
-                })
+                    .filter(|found| Some(found.path()) != parent_file)
             })
             .or_else(|| package.clone());
         if let Some(code) = code {

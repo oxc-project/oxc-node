@@ -53,51 +53,55 @@ export function createResolveFilename(resolveFilename, binding) {
       if (watch) {
         flush(watch, takeWatchDependencies);
       }
-      // The first candidate that is a declaration file: an alias can map a request to the type
-      // declarations written for it (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so
-      // they are the answer only when nothing after them has any.
+      // An alias can map a request to the type declarations written for it
+      // (`"pkg": ["./types/pkg.d.ts"]`).
       let declarations;
-      /** @type {string | undefined} */
-      let found;
-      // The file of the package that the request names, or `""` when it has no code.
-      const findPackage = () => {
-        if (found === undefined) {
-          try {
-            found = resolveUnmapped.call(this, request, parent, isMain, options);
-          } catch {
-            found = "";
-          }
-          found = canLoad(found, transformsDep) ? found : "";
-        }
-        return found;
-      };
       for (const candidate of candidates) {
-        // A package is loaded by its `exports`, also when a target names its folder.
-        const packaged = declarations && packageAt(candidate, request, findPackage);
-        if (packaged) {
-          return packaged;
-        }
-        let mapped;
         try {
-          mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
-        } catch (error) {
-          // The next candidate, then the request itself, may still resolve.
-          if (error?.code !== "MODULE_NOT_FOUND" && declarations === undefined) {
-            throw error;
-          }
-          continue;
-        }
-        if (declarations === undefined) {
+          const mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
           if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
             return mapped;
           }
           declarations = mapped;
-        } else if (canLoad(mapped, transformsDep) && mapped !== parent.filename) {
-          // A file that wraps the package it is named after does not require itself.
-          return mapped;
+          break;
+        } catch (error) {
+          // The next candidate, then the request itself, may still resolve.
+          if (error?.code !== "MODULE_NOT_FOUND") {
+            throw error;
+          }
         }
       }
+      // Declarations hold no code, so they are the answer only when no other candidate, nor
+      // the package that the request names, has any. `create_resolve` in `src/lib.rs` looks
+      // for the code the same way.
       if (declarations !== undefined) {
+        /** @type {string | undefined} */
+        let found;
+        const findPackage = () => {
+          if (found === undefined) {
+            try {
+              found = resolveUnmapped.call(this, request, parent, isMain, options);
+            } catch {
+              found = "";
+            }
+            found = canLoad(found, transformsDep) ? found : "";
+          }
+          return found;
+        };
+        for (const candidate of candidates) {
+          try {
+            // A package is loaded by its `exports`, also when a target names its folder.
+            const file =
+              packageAt(candidate, request, findPackage) ||
+              oxcResolveFilename.call(this, candidate, parent, isMain, options);
+            // A file that wraps the package it is named after does not require itself.
+            if (canLoad(file, transformsDep) && file !== parent.filename) {
+              return file;
+            }
+          } catch {
+            // The next candidate may still resolve.
+          }
+        }
         return findPackage() || declarations;
       }
     }
@@ -325,8 +329,8 @@ function packageAt(path, request, find) {
 
 /**
  * Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
- * A dependency's addon does not count, as Node.js cannot `import` it. The counterpart of
- * `can_load` in `src/lib.rs`.
+ * A dependency's addon does not count, as not every Node.js version can `import` it. The
+ * counterpart of `can_load` in `src/lib.rs`.
  *
  * @param {string} path
  * @param {(path: string) => boolean} transformsDep the binding's function

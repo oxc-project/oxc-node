@@ -270,9 +270,11 @@ export declare function transformsDep(path: string): boolean
  *
  * The config is the one [`create_resolve`] applies to `parent`
  * ([`TsconfigSource::for_importer`]), or the first project it references whose directory
- * `parent` is in when it was named explicitly. As there, nothing maps a request that is not
- * bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
- * read when this is the loader context's first resolution.
+ * `parent` is in when it was named explicitly. If [`create_resolve`] takes the alias from
+ * another project then, that project's files come after the first one that leads to type
+ * declarations. As there, nothing maps a request that is not bare ([`is_bare_specifier`])
+ * or a request from inside `node_modules`. `cwd` is only read when this is the loader
+ * context's first resolution.
  */
 export declare function tsconfigPathCandidates(cwd: string, parent: string, specifier: string): Array<string>
 

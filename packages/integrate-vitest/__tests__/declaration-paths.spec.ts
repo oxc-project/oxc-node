@@ -476,12 +476,21 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
   "%s finds a package where its folder is among the targets",
   (entry) => {
     const wrapper = entry.replace("main", "wrapped");
-    const names = ["config", "shimmed", "partial/hidden", "linked", "wrapped"];
-    const files = (name: string) => ({
+    const names = [
+      "config",
+      "shimmed",
+      "partial/hidden",
+      "linked",
+      "wrapped",
+      "deep/parser",
+      "first",
+      "dual",
+    ];
+    const files = (name: string, main?: string, path = ".") => ({
       [`${name}/package.json`]: JSON.stringify({
         name: name.replace("node_modules/", ""),
-        main: "./main.js",
-        exports: { import: "./import.mjs", require: "./require.js" },
+        main,
+        exports: { [path]: { import: "./import.mjs", require: "./require.js" } },
       }),
       [`${name}/main.js`]: 'exports.from = "main";\n',
       [`${name}/import.mjs`]: 'export const from = "package";\n',
@@ -508,20 +517,32 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
             linked: ["./types/api.d.ts"],
             // The file that loads the package cannot be what it asks for.
             wrapped: ["./types/api.d.ts", `./${wrapper}`],
+            // Only the package's `exports` name this one.
+            "deep/parser": ["./types/api.d.ts", "./node_modules/deep/parser"],
+            // The folder alone leads to no file, or to declarations.
+            first: ["./node_modules/first", "./types/api.d.ts"],
+            dual: ["./node_modules/dual"],
           },
         },
       }),
       "types/api.d.ts": DECLARATION,
       "config/index.ts": 'export const from: string = "local";\n',
+      "deep/parser.ts": 'export const from: string = "local";\n',
+      "first.ts": 'export const from: string = "local";\n',
+      "dual.ts": 'export const from: string = "local";\n',
       "shim.cjs": 'exports.from = "shim";\n',
       [wrapper]: entry.endsWith(".mts")
         ? 'export * from "wrapped";\n'
         : 'exports.from = require("wrapped").from;\n',
-      ...files("node_modules/config"),
-      ...files("node_modules/shimmed"),
-      ...files("node_modules/partial"),
-      ...files("node_modules/wrapped"),
-      ...files("linked"),
+      ...files("node_modules/config", "./main.js"),
+      ...files("node_modules/shimmed", "./main.js"),
+      ...files("node_modules/partial", "./main.js"),
+      ...files("node_modules/wrapped", "./main.js"),
+      ...files("node_modules/deep", undefined, "./parser"),
+      ...files("node_modules/first"),
+      ...files("node_modules/dual", "./index.d.ts"),
+      "node_modules/dual/index.d.ts": DECLARATION,
+      ...files("linked", "./main.js"),
       "node_modules/partial/hidden.js": 'exports.from = "hidden";\n',
       [entry]: names
         .map((name, index) => {
@@ -541,6 +562,9 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
       "partial/hidden: hidden",
       "linked: package",
       "wrapped: package",
+      "deep/parser: package",
+      "first: package",
+      "dual: package",
     ]);
   },
 );
@@ -613,7 +637,7 @@ test("a dependency keeps the package that has only types", () => {
   expect(run(root, "main.mts", env)).toBe("dep");
 });
 
-// Node.js cannot `import` an addon by its file in `node_modules`.
+// Not every Node.js version can `import` an addon of a package.
 test.each(["main.mts", "main.cts", "main.cjs"])("%s finds a project's own addon", (entry) => {
   const root = project({
     "package.json": JSON.stringify({ private: true, type: "module" }),
