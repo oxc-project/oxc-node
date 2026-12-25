@@ -569,6 +569,42 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
   },
 );
 
+// Node.js remembers what a `require()` led to for every file of the folder.
+test.each([
+  ["main.mts", ["wrapped", "./wrapped.mts"]],
+  ["main.cts", ["wrapped", "./wrapped.cts"]],
+  ["main.cjs", ["wrapped", "./wrapped.cjs"]],
+  ["main.mts", ["./wrapped.mts", "wrapped"]],
+  ["main.cts", ["./wrapped.cts", "wrapped"]],
+  ["main.cjs", ["./wrapped.cjs", "wrapped"]],
+])("%s loads a file that wraps the package it is named after: %j", (entry, requests) => {
+  const wrapper = entry.replace("main", "wrapped");
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        paths: { wrapped: ["./types/api.d.ts", `./${wrapper}`] },
+      },
+    }),
+    "types/api.d.ts": "export declare function greet(name: string): string;\n",
+    "node_modules/wrapped/package.json": JSON.stringify({ name: "wrapped", main: "index.js" }),
+    "node_modules/wrapped/index.js": "exports.greet = (name) => `hello ${name}`;\n",
+    [wrapper]: entry.endsWith(".mts")
+      ? 'import { greet as original } from "wrapped";\nexport const greet = (name: string) => original(`dear ${name}`);\n'
+      : 'const original = require("wrapped");\nexports.greet = (name) => original.greet(`dear ${name}`);\n',
+    [entry]: requests
+      .map((request, index) =>
+        entry.endsWith(".mts")
+          ? `import * as m${index} from "${request}";\nconsole.log(m${index}.greet("reader"));\n`
+          : `console.log(require("${request}").greet("reader"));\n`,
+      )
+      .join(""),
+  });
+  expect(run(root, entry).split("\n")).toEqual(["hello dear reader", "hello dear reader"]);
+});
+
 // Only what comes before the package changes: which file of which package loads does not.
 test.each(["main.mts", "main.cts", "main.cjs"])("%s loads the package it did before", (entry) => {
   const names = ["installed", "#imports", "workspace"];

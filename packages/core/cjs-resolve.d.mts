@@ -38,6 +38,9 @@ export type ResolveFilename = (
  * tsconfig `paths` and `baseUrl`, `./lib.js` that names `lib.ts`, and a TypeScript source
  * before the compiled output beside it. `resolveFilename` is the one it replaces, and
  * resolves everything else. The caller installs it, and compiles the files it finds.
+ *
+ * It wraps `Module._load` too, once a project has a file named after the package it wraps, as
+ * Node.js would give that file its own exports.
  */
 export declare function createResolveFilename(
   resolveFilename: ResolveFilename,

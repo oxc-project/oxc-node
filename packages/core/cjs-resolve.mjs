@@ -94,9 +94,14 @@ export function createResolveFilename(resolveFilename, binding) {
             const file =
               packageAt(candidate, request, findPackage) ||
               oxcResolveFilename.call(this, candidate, parent, isMain, options);
-            // A file that wraps the package it is named after does not require itself.
-            if (canLoad(file, transformsDep) && file !== parent.filename) {
-              return file;
+            if (canLoad(file, transformsDep)) {
+              if (dirname(file) === dirname(parent.filename)) {
+                keepFromItself(file, request);
+              }
+              // A file that wraps the package it is named after does not require itself.
+              if (file !== parent.filename) {
+                return file;
+              }
             }
           } catch {
             // The next candidate may still resolve.
@@ -304,6 +309,39 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 
 /** Type declarations only: `.d.ts`, `.d.mts`, `.d.cts`, or a form such as `.d.css.ts`. */
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
+
+/**
+ * The file that a request leads to from the files beside it, by folder and request.
+ *
+ * @type {Map<string, string>}
+ */
+const besideImporter = new Map();
+
+/**
+ * Makes `request` lead to `file` from the other files of its folder, and past it from the file
+ * itself, which can wrap the package it is named after. Node.js remembers what a request led to
+ * for a whole folder, without asking `_resolveFilename` again: the file would get its own
+ * unfinished exports, or the others the package. An absolute path is remembered on its own.
+ *
+ * @param {string} file
+ * @param {string} request
+ */
+function keepFromItself(file, request) {
+  if (besideImporter.size === 0) {
+    const load = Module._load;
+    Module._load = function (request, parent, isMain) {
+      const importer = parent?.filename;
+      if (typeof importer === "string") {
+        const beside = besideImporter.get(`${dirname(importer)}\0${request}`);
+        if (beside !== undefined) {
+          request = beside === importer ? Module._resolveFilename(request, parent, isMain) : beside;
+        }
+      }
+      return load.call(this, request, parent, isMain);
+    };
+  }
+  besideImporter.set(`${dirname(file)}\0${request}`, file);
+}
 
 /**
  * The file of the package that the request names, which `find` looks up, when a target of an
