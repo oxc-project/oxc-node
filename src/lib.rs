@@ -1,12 +1,13 @@
 use std::{
     borrow::Cow,
-    cell::{LazyCell, OnceCell, RefCell},
+    cell::{Cell, LazyCell, OnceCell, RefCell},
     cmp::Reverse,
     collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
     fs, io, iter, mem,
     path::{Component, Path, PathBuf},
+    ptr,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -237,11 +238,6 @@ impl AliasProjects {
         aliases.compiler_options.base_url = None;
         Some(Self { tsconfigs: vec![Arc::clone(tsconfig)], aliases, paths_base })
     }
-
-    /// The names of the `paths`, which stay the same when a project inherits them.
-    fn names(&self) -> impl Iterator<Item = &String> {
-        self.aliases.compiler_options.paths.iter().flat_map(|paths| paths.keys())
-    }
 }
 
 impl TsconfigSource {
@@ -348,28 +344,40 @@ impl TsconfigSource {
     /// `oxc_resolver` takes the alias of the nearest project the config references that has
     /// one, for the files the project's `paths` apply to, then the config's own. It does not
     /// say which project that was, so this repeats its search
-    /// (`TsConfig::resolve_references_then_self_paths`).
+    /// (`TsConfig::resolve_references_then_self_paths`). It looks only at the directory that
+    /// `paths` are relative to, though, which projects share when they inherit them. This one
+    /// prefers the project that the file is in, and leaves out one that the file is not in when
+    /// the alias leads to that project's own code.
     fn alias_project(&self, directory: &Path, specifier: &str) -> Option<&TsConfig> {
         let Self::Manual(Some(itself), projects) = self else {
             return None;
         };
-        let has_alias = |projects: &&AliasProjects| {
-            // The config's own `paths` apply to every file.
-            (directory.starts_with(&projects.paths_base)
-                || Arc::ptr_eq(&projects.tsconfigs[0], itself))
-                && !projects.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
-        };
-        let first = projects.iter().find(has_alias)?;
-        // With `${configDir}`, the `paths` that projects inherit apply to the files of all of
-        // them, but lead to other files in each. The file's own project counts then.
+        let is_itself = |tsconfig: &TsConfig| ptr::eq(tsconfig, itself.as_ref());
         projects
             .iter()
-            .filter(|projects| projects.paths_base == first.paths_base)
-            .filter(|projects| projects.names().eq(first.names()))
-            .filter(has_alias)
-            .flat_map(|projects| &projects.tsconfigs)
-            .min_by_key(|tsconfig| Reverse(depth_above(tsconfig, directory)))
-            .map(AsRef::as_ref)
+            .flat_map(|projects| {
+                // The config's own `paths` apply to every file.
+                let applies = directory.starts_with(&projects.paths_base)
+                    || is_itself(&projects.tsconfigs[0]);
+                let files = if applies {
+                    projects.aliases.resolve_path_alias_or_base_url(specifier)
+                } else {
+                    Vec::new()
+                };
+                projects.tsconfigs.iter().map(AsRef::as_ref).filter(move |tsconfig| {
+                    let own = tsconfig.directory();
+                    let is_own_code =
+                        |file: &PathBuf| file.starts_with(own) && !is_declaration_file(file);
+                    !files.is_empty()
+                        && (is_itself(tsconfig)
+                            || directory.starts_with(own)
+                            || !files.iter().any(is_own_code))
+                })
+            })
+            // The first of the ones that are equally near, and the config itself last.
+            .min_by_key(|tsconfig| {
+                Reverse(depth_above(tsconfig, directory).filter(|_| !is_itself(tsconfig)))
+            })
     }
 
     /// Ask the resolver which `tsconfig.json` claims `path`.
@@ -4839,6 +4847,9 @@ pub struct ResolveFnOutput {
     pub short_circuit: Option<bool>,
     pub url: String,
     pub import_attributes: Option<Either<HashMap<String, String>, Null>>,
+    /// Set by `createResolve` when another file of the importer's directory can get another
+    /// result for the same request: it leads to a file there that does not import itself.
+    pub per_importer: Option<bool>,
 }
 
 #[cfg_attr(not(target_family = "wasm"), napi(object, object_from_js = false, object_to_js = false))]
@@ -4958,6 +4969,34 @@ pub fn create_resolve<'env>(
         FnArgs<(String, Option<ResolveContext>)>,
         Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
     >,
+) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
+    let per_importer = Cell::new(false);
+    let mut output =
+        resolve_request(env, options, specifier, context, next_resolve, &per_importer)?;
+    // Only a `require()` reads it, and that is never asynchronous.
+    if per_importer.get()
+        && let Either::A(output) = &mut output
+    {
+        output.per_importer = Some(true);
+    }
+    Ok(output)
+}
+
+/// Does the work of [`create_resolve`]. Sets `per_importer` for the field of that name in
+/// [`ResolveFnOutput`].
+#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
+#[allow(clippy::type_complexity)]
+fn resolve_request<'env>(
+    env: &'env Env,
+    options: OxcResolveOptions,
+    specifier: String,
+    context: ResolveContext,
+    next_resolve: Function<
+        'env,
+        FnArgs<(String, Option<ResolveContext>)>,
+        Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
+    >,
+    per_importer: &Cell<bool>,
 ) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
     let _environment = LoaderEnvironmentGuard::from_env(env)?;
     tracing::debug!(specifier = ?specifier, context = ?context);
@@ -5242,11 +5281,14 @@ pub fn create_resolve<'env>(
             .into_iter()
             .find_map(|file| {
                 // A package is loaded by its `exports`, also when a target names its folder.
-                package_at(&file, alias, || package.as_ref())
+                let found = package_at(&file, alias, || package.as_ref())
                     .cloned()
-                    .or_else(|| find_code(&mapped_request, &mapped_to(&tsconfig, file)))
-                    // A file that wraps the package it is named after does not import itself.
-                    .filter(|found| Some(found.path()) != parent_file)
+                    .or_else(|| find_code(&mapped_request, &mapped_to(&tsconfig, file)))?;
+                if found.path().parent() == parent_file.and_then(Path::parent) {
+                    per_importer.set(true);
+                }
+                // A file that wraps the package it is named after does not import itself.
+                (Some(found.path()) != parent_file).then_some(found)
             })
             .or_else(|| package.clone());
         if let Some(code) = code {

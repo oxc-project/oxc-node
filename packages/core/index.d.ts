@@ -174,6 +174,11 @@ export interface ResolveFnOutput {
   shortCircuit?: boolean
   url: string
   importAttributes?: Record<string, string> | null
+  /**
+   * Set by `createResolve` when another file of the importer's directory can get another
+   * result for the same request: it leads to a file there that does not import itself.
+   */
+  perImporter?: boolean
 }
 
 /**

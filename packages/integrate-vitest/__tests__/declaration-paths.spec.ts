@@ -323,11 +323,11 @@ test.each(ENTRIES)(
   },
 );
 
-// These projects inherit the same `paths`, which lead to other files in each of them.
+// Most of these projects inherit the same `paths`, which lead to other files in each of them.
 test.each(
   ENTRIES.flatMap((entry) => [
-    [entry, ["./left", "./right", "./right/nested"]] as const,
-    [entry, ["./right/nested", "./right", "./left"]] as const,
+    [entry, ["./left", "./right", "./right/nested", "./left/nested"]] as const,
+    [entry, ["./left/nested", "./right/nested", "./right", "./left"]] as const,
   ]),
 )("%s uses the targets of its own project with `${configDir}` in %j", (entry, references) => {
   const names = ["everywhere", "right", "left"];
@@ -360,6 +360,19 @@ test.each(
     ...files("left", "../tsconfig.base.json", ["everywhere", "left"]),
     ...files("right", "../tsconfig.base.json", ["everywhere", "right"]),
     ...files("right/nested", "../../tsconfig.base.json", ["everywhere"]),
+    ...files("left/nested", "", ["everywhere"]),
+    // This one has `paths` of its own.
+    "left/nested/tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        composite: true,
+        paths: {
+          everywhere: ["./types/api.d.ts", "./src/everywhere.ts"],
+          left: ["./types/api.d.ts", "./src/left.ts"],
+        },
+      },
+    }),
     "tsconfig.json": JSON.stringify({
       extends: "./tsconfig.base.json",
       files: [],
@@ -380,7 +393,68 @@ test.each(
     "right: installed",
     "left: installed",
   ]);
+  expect(from("left/nested")).toEqual([
+    "everywhere: left/nested code",
+    "right: installed",
+    "left: installed",
+  ]);
   expect(from(".")).toEqual(["everywhere: installed", "right: installed", "left: installed"]);
+});
+
+// `oxc_resolver` applies the aliases of `left` and `right` to `tools` too, as they are relative
+// to the folder around all three.
+test.each(
+  ENTRIES.flatMap((entry): [entry: string, references: string[]][] => [
+    [entry, ["./tools", "./left", "./right"]],
+    [entry, ["./tools", "./right", "./left"]],
+    [entry, ["./left"]],
+  ]),
+)("%s of a project without the alias gets no code of a project in %j", (entry, references) => {
+  const names = ["api", "shared", "fallback"];
+  const sibling = (folder: string) => ({
+    [`${folder}/tsconfig.json`]: JSON.stringify({ extends: "../tsconfig.base.json" }),
+    [`${folder}/types/api.d.ts`]: DECLARATION,
+    [`${folder}/src/api.ts`]: `export const from: string = "${folder}";\n`,
+  });
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.base.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        composite: true,
+        paths: {
+          api: ["${configDir}/types/api.d.ts", "${configDir}/src/api.ts"],
+          shared: ["${configDir}/types/api.d.ts", "./shared.ts"],
+          fallback: ["${configDir}/types/api.d.ts", "${configDir}/src/api.ts"],
+        },
+      },
+    }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        paths: { fallback: ["./left/types/api.d.ts", "./shared.ts"] },
+      },
+      files: [],
+      references: references.map((path) => ({ path })),
+    }),
+    "shared.ts": 'export const from: string = "shared";\n',
+    ...sibling("left"),
+    ...sibling("right"),
+    "tools/tsconfig.json": JSON.stringify({ compilerOptions: { composite: true } }),
+    [`tools/${entry}`]: printFrom(entry, names),
+    ...Object.fromEntries(
+      names.map((name) => [`node_modules/${name}/index.js`, 'exports.from = "installed";\n']),
+    ),
+  });
+  // For a JavaScript file, an installed package comes before the aliases of another project.
+  // Without a project of its own, the root's are its own.
+  const js = entry === "main.cjs";
+  expect(run(root, `tools/${entry}`, { OXC_TSCONFIG_PATH: "tsconfig.json" }).split("\n")).toEqual([
+    "api: installed",
+    `shared: ${js ? "installed" : "shared"}`,
+    `fallback: ${js && references.includes("./tools") ? "installed" : "shared"}`,
+  ]);
 });
 
 // `paths` apply to the files in their `baseUrl`, but a `require()` has always used the ones of
@@ -557,6 +631,12 @@ test.each(ENTRIES)("%s finds a package where its folder is among the targets", (
   );
 });
 
+/** The code of a file beside `entry` that wraps the package `wrapped`. */
+const wrapperOf = (entry: string) =>
+  entry.endsWith(".mts")
+    ? 'import * as original from "wrapped";\nexport const from = `wrapped ${original.from}`;\n'
+    : 'exports.from = `wrapped ${require("wrapped").from}`;\n';
+
 // Node.js remembers what a `require()` led to for every file of the folder. The file that the
 // wrapper loads can be the next target, in the same folder.
 test.each(
@@ -579,13 +659,50 @@ test.each(
     {
       "impl.cjs": 'exports.from = "target";\n',
       "node_modules/wrapped/index.js": 'exports.from = "package";\n',
-      [wrapper]: entry.endsWith(".mts")
-        ? 'import * as original from "wrapped";\nexport const from = `wrapped ${original.from}`;\n'
-        : 'exports.from = `wrapped ${require("wrapped").from}`;\n',
+      [wrapper]: wrapperOf(entry),
       [entry]: printFrom(entry, requests),
     },
   );
   expect(run(root, entry).split("\n")).toEqual(
+    requests.map((request) => `${request}: wrapped ${code}`),
+  );
+});
+
+// Only the ES module resolver knows the root's aliases, and the wrapper's own request too.
+test.each(
+  ENTRIES.flatMap((entry): [entry: string, code: string, requests: string[]][] => {
+    const wrapper = `./${entry.replace("main", "wrapped")}`;
+    // For a JavaScript file, an installed package comes before the root's aliases.
+    const code = entry === "main.cjs" ? "target" : "package";
+    return [
+      [entry, code, ["wrapped", "wrapped"]],
+      [entry, code, ["wrapped", wrapper]],
+      [entry, code, [wrapper, "wrapped"]],
+    ];
+  }),
+)("%s loads a file that wraps the %s by an alias of the root: %j", (entry, code, requests) => {
+  const wrapper = entry.replace("main", "wrapped");
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        paths: { wrapped: ["./types/api.d.ts", `./app/${wrapper}`, "./app/impl.cjs"] },
+      },
+      files: [],
+      references: [{ path: "./app" }],
+    }),
+    "types/api.d.ts": DECLARATION,
+    "app/tsconfig.json": JSON.stringify({
+      compilerOptions: { module: "nodenext", allowJs: true, composite: true },
+    }),
+    [code === "target" ? "app/impl.cjs" : "node_modules/wrapped/index.js"]:
+      `exports.from = "${code}";\n`,
+    [`app/${wrapper}`]: wrapperOf(entry),
+    [`app/${entry}`]: printFrom(entry, requests),
+  });
+  expect(run(root, `app/${entry}`, { OXC_TSCONFIG_PATH: "tsconfig.json" }).split("\n")).toEqual(
     requests.map((request) => `${request}: wrapped ${code}`),
   );
 });

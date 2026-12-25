@@ -99,7 +99,7 @@ export function createResolveFilename(resolveFilename, binding) {
             continue;
           }
           if (dirname(file) === dirname(parent.filename)) {
-            rememberByFile(file, request);
+            rememberByFile(parent.filename, request);
           }
           // A file that wraps the package it is named after does not require itself.
           if (file !== parent.filename) {
@@ -317,15 +317,15 @@ const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
 const rememberedByFile = new Map();
 
 /**
- * Has Node.js remember what `request` leads to for each file beside `file`. It remembers that
- * for a whole folder, by `parent.path`, and does not ask `_resolveFilename` again. If `file`
- * wraps the package it is named after, it would get its own unfinished exports, or the others
- * the package.
+ * Has Node.js remember what `request` leads to for each file beside `importer`. It remembers
+ * that for a whole folder, by `parent.path`, and does not ask `_resolveFilename` again. If one
+ * of the files wraps the package it is named after, it would get its own unfinished exports, or
+ * the others the package.
  *
- * @param {string} file
+ * @param {string} importer
  * @param {string} request
  */
-function rememberByFile(file, request) {
+function rememberByFile(importer, request) {
   if (rememberedByFile.size === 0) {
     const load = Module._load;
     // Node.js passes itself more arguments, which differ between versions.
@@ -359,7 +359,7 @@ function rememberByFile(file, request) {
     };
   }
   const folders = rememberedByFile.get(request) ?? new Set();
-  rememberedByFile.set(request, folders.add(dirname(file)));
+  rememberedByFile.set(request, folders.add(dirname(importer)));
 }
 
 /**
@@ -915,7 +915,7 @@ function resolveNative(request, filename, conditions, binding) {
   }
   const { createResolve, takeWatchDependencies, watch } = binding;
   try {
-    const { url } = /** @type {{ url: string }} */ (
+    const { url, perImporter } = /** @type {{ url: string, perImporter?: boolean }} */ (
       createResolve(
         { getCurrentDirectory: () => process.cwd() },
         request,
@@ -928,6 +928,9 @@ function resolveNative(request, filename, conditions, binding) {
         (url) => ({ url }),
       )
     );
+    if (perImporter) {
+      rememberByFile(filename, request);
+    }
     return typeof url === "string" && url.startsWith("file:") ? fileURLToPath(url) : undefined;
   } catch {
     return undefined;
