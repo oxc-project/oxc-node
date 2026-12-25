@@ -12,7 +12,6 @@ import {
   createAnew,
   EMULATED,
   isGone,
-  MAJOR,
   overwrite,
   POSIX,
   project,
@@ -154,6 +153,36 @@ describe.skipIf(EMULATED)("restarts", () => {
     await o.editUntil(join(root, "dep.ts"), () => value("fixed"), runLine("fixed"));
     expect(o.stdout()).toMatch(reason("dep.ts", "rerunning"));
   });
+
+  const inWorker = (name: string) =>
+    `import { Worker } from "node:worker_threads";\nnew Worker(new URL("./${name}", import.meta.url));\n`;
+  test.each([
+    ["a worker imports", "main.ts", "dep.ts", { "main.ts": inWorker("app.mts") }],
+    ["a worker requires", "main.ts", "dep.cts", { "main.ts": inWorker("app.cts") }],
+    [
+      "a require()d ES module imports",
+      "main.cts",
+      "dep.ts",
+      { "main.cts": 'require("./app.mts");\n' } as Record<string, string>,
+    ],
+  ])(
+    "a syntax error in a file that %s waits for a fix, then runs",
+    async (_, entry, dep, files) => {
+      const root = project({
+        "package.json": ESM,
+        "app.mts": 'import { v } from "./dep.ts";\nconsole.log("RUN", v, process.pid);\n',
+        "app.cts": 'const { v } = require("./dep.cts");\nconsole.log("RUN", v, process.pid);\n',
+        ...files,
+        [dep]: "const v: = 1;\n",
+      });
+      const o = startOxnode(["watch", entry], root);
+      await o.waitFor(/\[oxnode\] exited with code 1 — waiting for changes/);
+      await o.watched(join(root, dep));
+      const fixed = dep === "dep.ts" ? value("fixed") : 'exports.v = "fixed" as string;\n';
+      await o.editUntil(join(root, dep), () => fixed, runLine("fixed"));
+      expect(o.stdout()).toMatch(reason(dep, "rerunning"));
+    },
+  );
 
   test("creating a missing import, also in a folder that does not exist yet", async () => {
     const root = project({
@@ -611,8 +640,7 @@ ${KEEP}`,
     await o.editUntil(cfg, () => JSON.stringify({ $schema: "three" }), runLine("three"));
   });
 
-  // Node.js 22 reports nothing from worker threads.
-  test.skipIf(MAJOR < 24)("an edit to a file a worker imports", async () => {
+  test("an edit to a file a worker imports", async () => {
     const root = project({
       "package.json": ESM,
       "main.ts": `import { Worker } from "node:worker_threads";

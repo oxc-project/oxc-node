@@ -15,7 +15,7 @@ import {
   takeWatchDependencies,
   takeWatchGlobs,
 } from "./index.js";
-import { withFlush } from "./watch-report.mjs";
+import { reportLoads, withFlush } from "./watch-report.mjs";
 
 initTracing();
 
@@ -170,7 +170,7 @@ function initialize(data) {
     // Only a load expands globs.
     watchHooks = {
       resolve: withFlush(resolve, sink, takeWatchDependencies),
-      load: withFlush(load, sink, takeWatchDependencies, takeWatchGlobs),
+      load: withFlush(reportLoads(load, sink), sink, takeWatchDependencies, takeWatchGlobs),
     };
     // A WASI copy has a recorder of its own; on native this repeats the main thread.
     enableWatchReport();

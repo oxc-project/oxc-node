@@ -16,6 +16,7 @@ import type { MessagePort } from "node:worker_threads";
 import {
   createRelay,
   flush,
+  reportLoads,
   watchSink,
   withFlush,
   type WatchGlob,
@@ -37,7 +38,6 @@ const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.met
 // By its real path, as in preserve-symlinks.spec.ts: the binding package (the
 // WASI one in CI) is found from there.
 const REGISTER = ["--import", pathToFileURL(join(CORE, "register.mjs")).href];
-const MAJOR = Number(process.versions.node.split(".")[0]);
 
 const ENV = cleanEnv();
 
@@ -280,6 +280,7 @@ export function sinkTypes(sink: (message: WatchMessage) => void, port: MessagePo
   flush(sink, take);
   createRelay(sink, take).close();
   withFlush(hook, sink, take)("x").toFixed();
+  reportLoads(hook, sink)("x").toFixed();
   flush(both, take, takeGlobs);
   createRelay(both, take, takeGlobs).close();
   withFlush(hook, both, take, takeGlobs)("x").toFixed();
@@ -429,15 +430,206 @@ describe("paths a failed resolve looked for", () => {
     const { paths, stdout, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
     expect(code, stderr).toBe(0);
     expect(paths).toContain("from-worker.ts");
-    // Node.js 24+ also relays the worker's own module reports (and hands them to
-    // the app as well); Node.js 22 reports nothing from workers.
-    if (MAJOR >= 24) {
-      expect(paths).toContain("worker.ts");
-    }
+    expect(paths).toContain("worker.ts");
     const appGot = stdout.split("\n").filter((line) => line.startsWith("app got "));
     expect(appGot).toContain('app got {"hello":"app"}');
     // Whatever Node.js itself relays, nothing of oxc-node's reaches the app.
     expect(appGot.filter((line) => line.includes("from-worker.ts"))).toEqual([]);
+  });
+});
+
+describe("files Node.js reports late or not at all", () => {
+  // Without nodejs/node#61232 Node.js reports a file only once it loaded and compiled. From a
+  // worker thread it reports nothing before 24.16.0 and 26.1.0, and since then in messages that
+  // an error in the worker can outrun.
+  const IMPORT_TS = 'import { v } from "./dep.ts";\nconsole.log(v);\n';
+  const IMPORT_JSON = 'import v from "./dep.json" with { type: "json" };\nconsole.log(v);\n';
+  const WORKER = [
+    'import { Worker } from "node:worker_threads";',
+    'const worker = new Worker(new URL("./app.mts", import.meta.url));',
+    "",
+  ].join("\n");
+
+  for (const [dep, contents, app] of [
+    ["dep.ts", "export const v: string = ;\n", IMPORT_TS],
+    // Node.js parses JSON after the load hook returned it.
+    ["dep.json", "{", IMPORT_JSON],
+  ]) {
+    test.each([
+      ["the entry imports", "app.mts", {}],
+      ["a worker imports", "main.mts", { "main.mts": WORKER }],
+      [
+        "a require()d ES module imports",
+        "main.cts",
+        { "main.cts": 'require("./app.mts");\n' } as Record<string, string>,
+      ],
+    ])(`a broken ${dep} that %s, in a process that ends at once`, async (_, entry, files) => {
+      const root = project({ "package.json": ESM, "app.mts": app, [dep]: contents, ...files });
+      const { paths, code, stderr } = await spy(root, [...REGISTER, `./${entry}`]);
+      expect(code, stderr).toBe(1);
+      expect(paths).toEqual([...new Set(["app.mts", entry, dep])].sort());
+    });
+  }
+
+  test("broken files in a process that goes on", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.mts": [
+        'import { createRequire } from "node:module";',
+        'import { Worker } from "node:worker_threads";',
+        'await import("./imported.ts").catch(() => {});',
+        'try { createRequire(import.meta.url)("./app.mts"); } catch {}',
+        'const worker = new Worker(new URL("./worker.mts", import.meta.url));',
+        'await new Promise((resolve) => worker.on("error", resolve));',
+        "await new Promise((resolve) => setTimeout(resolve, 200));",
+        'console.log("done");',
+        "",
+      ].join("\n"),
+      "app.mts": 'import "./required.ts";\n',
+      "worker.mts": 'import "./threaded.ts";\n',
+      "imported.ts": "const v: = 1;\n",
+      "required.ts": "const v: = 1;\n",
+      "threaded.ts": "const v: = 1;\n",
+    });
+    const { paths, stdout, code, stderr } = await spy(root, [...REGISTER, "./main.mts"]);
+    expect(code, stderr).toBe(0);
+    expect(stdout).toBe("done\n");
+    expect(paths).toEqual(
+      expect.arrayContaining(["imported.ts", "required.ts", "threaded.ts", "worker.mts"]),
+    );
+  });
+
+  test("what a worker imports and requires, and a worker it starts", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'import { Worker } from "node:worker_threads";',
+        'new Worker(new URL("./worker.ts", import.meta.url));',
+        "",
+      ].join("\n"),
+      "worker.ts": 'import "./dep.ts";\nimport "./lib.cts";\nimport "./nested.ts";\n',
+      "nested.ts": [
+        'import { Worker } from "node:worker_threads";',
+        'new Worker(new URL("./inner.ts", import.meta.url));',
+        "",
+      ].join("\n"),
+      "inner.ts": "export {};\n",
+      "dep.ts": "export {};\n",
+      "lib.cts": 'require("./lib-dep.cts");\nrequire("./lib-data.json");\n',
+      "lib-dep.cts": "const v: string = 'v';\n",
+      "lib-data.json": "{}",
+    });
+    const { paths, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    expect(code, stderr).toBe(0);
+    expect(paths).toEqual([
+      "dep.ts",
+      "inner.ts",
+      "lib-data.json",
+      "lib-dep.cts",
+      "lib.cts",
+      "main.ts",
+      "nested.ts",
+      "worker.ts",
+    ]);
+  });
+
+  test("what a worker loaded while the main thread was blocked until its exit", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'import { Worker } from "node:worker_threads";',
+        "const done = new Int32Array(new SharedArrayBuffer(4));",
+        'new Worker(new URL("./worker.ts", import.meta.url), { workerData: done });',
+        "Atomics.wait(done, 0, 0, 20_000);",
+        "process.exit(done[0]);",
+        "",
+      ].join("\n"),
+      "worker.ts": [
+        'import { workerData } from "node:worker_threads";',
+        'await import("./gone.js").catch(() => {});',
+        // A turn for its hooks thread's reports.
+        "setTimeout(() => {",
+        "  Atomics.store(workerData, 0, 7);",
+        "  Atomics.notify(workerData, 0);",
+        "}, 200);",
+        "",
+      ].join("\n"),
+    });
+    const { paths, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    expect(code, stderr).toBe(7);
+    expect(paths).toContain("gone.ts");
+  });
+
+  // The pipe to the parent holds about 600 reports on macOS, if the parent does not read them
+  // before the process ends: a second one for each file would halve that.
+  test("each file is reported once, whichever threads load it", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'import { createRequire } from "node:module";',
+        'import { Worker } from "node:worker_threads";',
+        'import "./a.ts";',
+        'import "./data.json" with { type: "json" };',
+        "const require = createRequire(import.meta.url);",
+        'require("./required.mts");',
+        'require("./required.cts");',
+        'await import("./later.ts");',
+        'const worker = new Worker(new URL("./worker.ts", import.meta.url));',
+        'await new Promise((resolve) => worker.on("exit", resolve));',
+        // The other threads' reports arrive while the process runs.
+        "await new Promise((resolve) => setTimeout(resolve, 200));",
+        "",
+      ].join("\n"),
+      "a.ts": 'import "./b.ts";\n',
+      "b.ts": "export {};\n",
+      "data.json": "{}",
+      "required.mts": 'import "./b.ts";\nimport "./c.ts";\n',
+      "c.ts": "export {};\n",
+      "required.cts": "exports.v = 1;\n",
+      "later.ts": "export {};\n",
+      "worker.ts": 'import "./a.ts";\nimport "./w.ts";\nimport "./worker-lib.cts";\n',
+      "w.ts": "export {};\n",
+      "worker-lib.cts": 'require("./required.cts");\nrequire("./worker-dep.cts");\n',
+      "worker-dep.cts": "exports.v = 1;\n",
+    });
+    const { messages, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    expect(code, stderr).toBe(0);
+    const reported = messages.flatMap((message) => inside(root, [message])).sort();
+    expect(reported).toEqual([
+      "a.ts",
+      "b.ts",
+      "c.ts",
+      "data.json",
+      "later.ts",
+      "main.ts",
+      "required.cts",
+      "required.mts",
+      "w.ts",
+      "worker-dep.cts",
+      "worker-lib.cts",
+      "worker.ts",
+    ]);
+  });
+
+  test("the app's own process.send() works as before", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        "const error = await new Promise((resolve) => {",
+        '  const more = process.send!({ hello: "app" }, undefined, undefined, resolve);',
+        '  if (typeof more !== "boolean") throw new Error(String(more));',
+        "});",
+        'process.send!("twice");',
+        'process.send!("twice");',
+        "console.log(error);",
+        "",
+      ].join("\n"),
+    });
+    const { messages, stdout, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    expect(code, stderr).toBe(0);
+    expect(stdout).toBe("null\n");
+    const own = messages.filter((m) => typeof m === "string" || "hello" in (m as object));
+    expect(own).toEqual([{ hello: "app" }, "twice", "twice"]);
   });
 });
 

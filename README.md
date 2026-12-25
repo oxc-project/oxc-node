@@ -105,7 +105,7 @@ on the next change.
 | a file the app imports or requires                   | yes                                         | yes                               |
 | `tsconfig.json` and every file it `extends`          | yes                                         | yes                               |
 | a file that did not exist yet (`x.ts` for `./x.js`)  | yes                                         | yes, except Linux with Node 22/24 |
-| a module loaded in a worker thread                   | Node 24+                                    | Node 24+                          |
+| a module loaded in a worker thread                   | yes                                         | yes                               |
 | an `--env-file` file                                 | yes                                         | yes                               |
 | a Node.js config file (`--experimental-config-file`) | yes                                         | no                                |
 | the `--tsconfig` file                                | yes                                         | (no such flag)                    |
@@ -184,8 +184,6 @@ watcher ignores `SIGHUP`.
 
 ### Limits
 
-- **Node 22 and worker threads.** Modules loaded only in a worker thread are
-  not tracked. Add them with `--include`.
 - **`oxnode --watch` on Linux with Node 22 or 24.** Node's watcher cannot watch
   a file that does not exist yet, so creating a missing import does not
   restart. Use `oxnode watch`, or Node 26.
@@ -278,7 +276,7 @@ load no binding of their own:
 ```js
 import { isMainThread } from "node:worker_threads";
 import { installSignalAck } from "@oxc-node/core/signal-ack";
-import { watchSink, withFlush } from "@oxc-node/core/watch-report";
+import { reportLoads, watchSink, withFlush } from "@oxc-node/core/watch-report";
 import { enableWatchReport, takeWatchDependencies, takeWatchGlobs } from "<your binding>";
 
 if (isMainThread) installSignalAck(); // first, before the app's code
@@ -287,7 +285,7 @@ if (sink) enableWatchReport(); // before the first resolve or transform
 const hooks = sink
   ? {
       resolve: withFlush(resolve, sink, takeWatchDependencies, takeWatchGlobs),
-      load: withFlush(load, sink, takeWatchDependencies, takeWatchGlobs),
+      load: withFlush(reportLoads(load, sink), sink, takeWatchDependencies, takeWatchGlobs),
     }
   : { resolve, load };
 ```
@@ -297,8 +295,16 @@ is not a hook (a CommonJS transform): each URL in a message of its own, then
 the expanded `import.meta.glob` calls in one `watch:glob` message.
 `takeGlobs` is optional, in all three functions; with it, a sink of your own gets
 `watch:glob` messages too. `sink({ "watch:glob": [glob] })` sends a glob
-report; the sink drops a repeated `watch:import` URL, never a glob report. `createRelay(sink, take, takeGlobs)` returns a port for hooks
-registered with `module.register()`, which run on a thread with no IPC.
+report; the sink drops a repeated `watch:import` URL, never a glob report.
+
+`reportLoads(load, sink)` reports each file before it loads. Node.js can miss a
+file that fails to load, and one that a worker thread loads. `watchSink()` wraps
+`process.send`, so that a file Node.js reports too is sent once.
+
+`createRelay(sink, take, takeGlobs)` returns a port for hooks registered with
+`module.register()`, which run on a thread with no IPC. In a worker thread it
+also reports the files the thread `require()`s, which those hooks do not see.
+
 From a CommonJS `--require` preload, `require()` of these two entries works on
 Node.js 22.12 and later, as for `@oxc-node/core/importer`.
 
