@@ -332,23 +332,18 @@ function rememberByFile(file, request) {
     // Node.js passes itself more arguments, which differ between versions.
     Module._load = function (request, parent, ...rest) {
       const importer = parent?.filename;
-      if (
-        typeof importer !== "string" ||
-        !rememberedByFile.has(`${dirname(importer)}\0${request}`)
-      ) {
+      const folder =
+        typeof importer === "string" && rememberedByFile.has(`${dirname(importer)}\0${request}`)
+          ? Object.getOwnPropertyDescriptor(parent, "path")
+          : undefined;
+      // Without a value, it is the getter below, of another registered copy of this file.
+      if (folder?.value === undefined) {
         return load.call(this, request, parent, ...rest);
       }
       // The request stays as it is, for the hooks of `module.registerHooks()`. Node.js reads
       // the path once, before it resolves or runs anything: a module it loads sees the folder,
       // as in `require.main.path`.
-      const { path } = parent;
-      const restore = () =>
-        Object.defineProperty(parent, "path", {
-          configurable: true,
-          enumerable: true,
-          value: path,
-          writable: true,
-        });
+      const restore = () => Object.defineProperty(parent, "path", folder);
       Object.defineProperty(parent, "path", {
         configurable: true,
         enumerable: true,
