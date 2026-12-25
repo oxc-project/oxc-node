@@ -641,7 +641,10 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
   },
 );
 
-test("CommonJS that a synchronous hook supplies still loads next to such a file", () => {
+test.each([
+  ["virtual:config", '(await import("virtual:config")).default.from'],
+  ["local", 'createRequire(import.meta.url)("local").from'],
+])("a synchronous hook still supplies %s next to such a file", (request, load) => {
   const root = project({
     "package.json": JSON.stringify({ private: true, type: "module" }),
     "tsconfig.json": JSON.stringify({
@@ -657,7 +660,7 @@ createRequire(import.meta.url).resolve("local");
 const url = new URL("./generated.cjs", import.meta.url).href;
 registerHooks({
   resolve: (specifier, context, next) =>
-    specifier === "virtual:config"
+    specifier === "${request}"
       ? { url, format: "commonjs", shortCircuit: true }
       : next(specifier, context),
   load: (loaded, context, next) =>
@@ -665,7 +668,7 @@ registerHooks({
       ? { format: "commonjs", source: 'exports.from = "hook";', shortCircuit: true }
       : next(loaded, context),
 });
-console.log((await import("virtual:config")).default.from);
+console.log(${load});
 `,
   });
   expect(run(root, "main.mts")).toBe("hook");

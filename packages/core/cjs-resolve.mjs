@@ -88,7 +88,6 @@ export function createResolveFilename(resolveFilename, binding) {
           }
           return found;
         };
-        let skipped = false;
         for (const candidate of candidates) {
           try {
             // A package is loaded by its `exports`, also when a target names its folder.
@@ -96,15 +95,13 @@ export function createResolveFilename(resolveFilename, binding) {
               packageAt(candidate, request, findPackage) ||
               oxcResolveFilename.call(this, candidate, parent, isMain, options);
             if (canLoad(file, transformsDep)) {
-              // What comes after the file itself is for this file only.
-              if (!skipped && dirname(file) === dirname(parent.filename)) {
-                keepFromItself(file, request);
+              if (dirname(file) === dirname(parent.filename)) {
+                rememberByFile(file, request);
               }
               // A file that wraps the package it is named after does not require itself.
               if (file !== parent.filename) {
                 return file;
               }
-              skipped = true;
             }
           } catch {
             // The next candidate may still resolve.
@@ -314,37 +311,44 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
 
 /**
- * The file that a request leads to from the files beside it, by folder and request.
+ * The requests that can lead each file of a folder to another one, with the folder before them.
  *
- * @type {Map<string, string>}
+ * @type {Set<string>}
  */
-const besideImporter = new Map();
+const rememberedByFile = new Set();
 
 /**
- * Makes `request` lead to `file` from the other files of its folder, and past it from the file
- * itself, which can wrap the package it is named after. Node.js remembers what a request led to
- * for a whole folder, without asking `_resolveFilename` again: the file would get its own
- * unfinished exports, or the others the package. An absolute path is remembered on its own.
+ * Has Node.js remember what `request` leads to for each file beside `file`. It remembers that
+ * for a whole folder, by `parent.path`, and does not ask `_resolveFilename` again. If `file`
+ * wraps the package it is named after, it would get its own unfinished exports, or the others
+ * the package.
  *
  * @param {string} file
  * @param {string} request
  */
-function keepFromItself(file, request) {
-  if (besideImporter.size === 0) {
+function rememberByFile(file, request) {
+  if (rememberedByFile.size === 0) {
     const load = Module._load;
     // Node.js passes itself more arguments, which differ between versions.
-    Module._load = function (request, parent, isMain, ...rest) {
+    Module._load = function (request, parent, ...rest) {
       const importer = parent?.filename;
-      if (typeof importer === "string") {
-        const beside = besideImporter.get(`${dirname(importer)}\0${request}`);
-        if (beside !== undefined) {
-          request = beside === importer ? Module._resolveFilename(request, parent, isMain) : beside;
-        }
+      if (
+        typeof importer !== "string" ||
+        !rememberedByFile.has(`${dirname(importer)}\0${request}`)
+      ) {
+        return load.call(this, request, parent, ...rest);
       }
-      return load.call(this, request, parent, isMain, ...rest);
+      // The request stays as it is, for the hooks of `module.registerHooks()`.
+      const { path } = parent;
+      parent.path = importer;
+      try {
+        return load.call(this, request, parent, ...rest);
+      } finally {
+        parent.path = path;
+      }
     };
   }
-  besideImporter.set(`${dirname(file)}\0${request}`, file);
+  rememberedByFile.add(`${dirname(file)}\0${request}`);
 }
 
 /**
