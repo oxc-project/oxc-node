@@ -161,7 +161,7 @@ enum TsconfigSource {
     /// somebody who names a config file explicitly does not want a different
     /// one silently substituted.
     ///
-    /// The projects are the ones it references that have aliases.
+    /// The projects are the ones it references that have aliases, and the config itself.
     Manual(Option<Arc<TsConfig>>, Vec<AliasProject>),
     /// No config was requested explicitly, so each file gets the nearest
     /// ancestor `tsconfig.json` that actually claims it.
@@ -188,7 +188,7 @@ enum Nearest {
     Unusable,
 }
 
-/// A referenced project with `paths`, for [`TsconfigSource::alias_project`].
+/// A project with `paths`, for [`TsconfigSource::alias_project`].
 struct AliasProject {
     tsconfig: Arc<TsConfig>,
     /// The config without its `baseUrl`, so that it maps a request only through an alias.
@@ -198,11 +198,11 @@ struct AliasProject {
 }
 
 impl AliasProject {
-    /// The projects a config references, directly or not, nearest first.
-    fn all(tsconfig: &TsConfig) -> Vec<Self> {
+    /// The projects a config references, directly or not, nearest first, then the config.
+    fn all(tsconfig: &Arc<TsConfig>) -> Vec<Self> {
         let mut seen = HashSet::from([tsconfig.path()]);
         let mut projects = Vec::<&Arc<TsConfig>>::new();
-        let mut next = Some(tsconfig);
+        let mut next = Some(tsconfig.as_ref());
         let mut visited = 0;
         while let Some(project) = next {
             let references = project.references_resolved.iter();
@@ -210,7 +210,10 @@ impl AliasProject {
             next = projects.get(visited).copied().map(AsRef::as_ref);
             visited += 1;
         }
-        projects.into_iter().filter_map(Self::new).collect()
+        // The config's own `paths` apply to every file.
+        let itself =
+            Self::new(tsconfig).map(|itself| Self { paths_base: PathBuf::new(), ..itself });
+        projects.into_iter().filter_map(Self::new).chain(itself).collect()
     }
 
     fn new(tsconfig: &Arc<TsConfig>) -> Option<Self> {
@@ -321,31 +324,23 @@ impl TsconfigSource {
         }
     }
 
-    /// The config whose `paths` alias maps a bare request from a file in `directory`, or else
-    /// `tsconfig`, the config of [`Self::for_importer`].
+    /// The project of an explicitly named config whose `paths` alias maps a bare request from
+    /// a file in `directory`, if any. A config found by discovery is already the project that
+    /// claims the file.
     ///
-    /// A config found by discovery is already the referenced project that claims the file.
-    /// For an explicitly named one, `oxc_resolver` takes the alias of the nearest project it
-    /// references that has one, for the files the project's `paths` apply to. It does not say
-    /// which project that was, so this repeats its search
+    /// `oxc_resolver` takes the alias of the nearest project the config references that has
+    /// one, for the files the project's `paths` apply to, then the config's own. It does not
+    /// say which project that was, so this repeats its search
     /// (`TsConfig::resolve_references_then_self_paths`).
-    fn alias_project<'a>(
-        &'a self,
-        tsconfig: &'a TsConfig,
-        directory: &Path,
-        specifier: &str,
-    ) -> &'a TsConfig {
-        let projects = match self {
-            Self::Manual(_, projects) => projects.as_slice(),
-            Self::Auto => &[],
+    fn alias_project(&self, directory: &Path, specifier: &str) -> Option<&TsConfig> {
+        let Self::Manual(_, projects) = self else {
+            return None;
         };
-        projects
-            .iter()
-            .find(|project| {
-                directory.starts_with(&project.paths_base)
-                    && !project.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
-            })
-            .map_or(tsconfig, |project| &project.tsconfig)
+        let project = projects.iter().find(|project| {
+            directory.starts_with(&project.paths_base)
+                && !project.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
+        })?;
+        Some(&project.tsconfig)
     }
 
     /// Ask the resolver which `tsconfig.json` claims `path`.
@@ -2630,16 +2625,23 @@ fn can_load(path: &Path) -> bool {
 fn mapped_files(tsconfig: &TsConfig, specifier: &str) -> Vec<PathBuf> {
     let mut files = tsconfig.resolve_path_alias_or_base_url(specifier);
     // That adds `baseUrl` only when no alias matches. The resolver also tries it when
-    // an alias's files are all missing.
-    if let Some(base_url) = tsconfig.compiler_options.base_url.as_deref()
-        && base_url.is_absolute()
-    {
+    // an alias's files are all missing. `.` never matches an alias, so it maps to the
+    // directory itself: `compiler_options.base_url` is relative to the wrong config when it
+    // is inherited through `extends`.
+    if let Some(base_url) = tsconfig.resolve_path_alias_or_base_url(".").pop() {
         let file = base_url.join(specifier);
         if !files.contains(&file) {
             files.push(file);
         }
     }
     files
+}
+
+/// Whether a target of an alias is the folder of the package that the request names
+/// (`"*": ["./types/*", "./node_modules/*"]`). After type declarations, the package is found
+/// as any other: last, and by its `exports`.
+fn is_package_directory(file: &Path, specifier: &str) -> bool {
+    file.ends_with(Path::new("node_modules").join(specifier))
 }
 
 /// A copy of the config that maps `specifier` to `file` only. Its other options, such as
@@ -4793,7 +4795,8 @@ impl FromNapiValue for OxcResolveOptions {
 /// aliases it resolved as an ES module (#905).
 ///
 /// The config is the one [`create_resolve`] applies to `parent`
-/// ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
+/// ([`TsconfigSource::for_importer`]), or the first project it references whose directory
+/// `parent` is in when it was named explicitly. As there, nothing maps a request that is not
 /// bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
 /// read when this is the loader context's first resolution.
 #[cfg_attr(feature = "napi", napi)]
@@ -4810,16 +4813,14 @@ pub fn tsconfig_path_candidates(
         .collect())
 }
 
-/// Whether the config maps the request to a type declaration file, which can be named
-/// without its extension (`./types/pkg.d`).
-fn maps_to_types(tsconfig: &TsConfig, specifier: &str) -> bool {
-    mapped_files(tsconfig, specifier).into_iter().any(|path| {
-        ["", ".ts", ".mts", ".cts"].iter().any(|extension| {
-            let mut file = path.clone().into_os_string();
-            file.push(extension);
-            let file = Path::new(&file);
-            is_declaration_file(file) && file.is_file()
-        })
+/// Whether one of the [`mapped_files`] is a type declaration file, which can be named without
+/// its extension (`./types/pkg.d`).
+fn is_types_target(path: &Path) -> bool {
+    ["", ".ts", ".mts", ".cts"].iter().any(|extension| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(extension);
+        let file = Path::new(&file);
+        is_declaration_file(file) && file.is_file()
     })
 }
 
@@ -4835,35 +4836,29 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
     let Some(tsconfig) = tsconfig_source.for_importer(resolver, parent, specifier) else {
         return Vec::new();
     };
-    let projects = match tsconfig_source {
+    let importer_project = match tsconfig_source {
+        TsconfigSource::Manual(..) => tsconfig
+            .references_resolved
+            .iter()
+            .find(|project| parent.starts_with(project.directory()))
+            .unwrap_or(&tsconfig),
         // A config found by discovery is already the referenced project that claims the file.
-        TsconfigSource::Auto => vec![tsconfig.as_ref()],
-        TsconfigSource::Manual(..) => {
-            let importer_project = tsconfig
-                .references_resolved
-                .iter()
-                .find(|project| parent.starts_with(project.directory()))
-                .unwrap_or(&tsconfig)
-                .as_ref();
-            // After an alias to type declarations, the code is looked for where
-            // [`create_resolve`] does: in the project it takes the alias from. The importer's
-            // own project follows, unless its alias leads to type declarations too.
-            let directory = parent.parent().unwrap_or(parent);
-            let alias_project = tsconfig_source.alias_project(&tsconfig, directory, specifier);
-            if std::ptr::eq(importer_project, alias_project) {
-                vec![importer_project]
-            } else if maps_to_types(importer_project, specifier) {
-                vec![alias_project]
-            } else if maps_to_types(alias_project, specifier) {
-                vec![alias_project, importer_project]
-            } else {
-                vec![importer_project]
-            }
-        }
+        TsconfigSource::Auto => &tsconfig,
     };
-    let mut candidates = Vec::new();
-    for file in projects.into_iter().flat_map(|project| mapped_files(project, specifier)) {
-        if !candidates.contains(&file) {
+    let mut candidates = mapped_files(importer_project, specifier);
+    let Some(types) = candidates.iter().position(|file| is_types_target(file)) else {
+        return candidates;
+    };
+    // After type declarations, the code is looked for where [`create_resolve`] does, in the
+    // project it takes the alias from, and then in the rest of the importer's own project.
+    let rest = candidates.split_off(types + 1);
+    let directory = parent.parent().unwrap_or(parent);
+    let others = tsconfig_source
+        .alias_project(directory, specifier)
+        .map(|project| mapped_files(project, specifier))
+        .unwrap_or_default();
+    for file in others.into_iter().chain(rest) {
+        if !candidates.contains(&file) && !is_package_directory(&file, specifier) {
             candidates.push(file);
         }
     }
@@ -5175,9 +5170,10 @@ pub fn create_resolve<'env>(
         };
         // One file at a time, so that one that fails to resolve does not keep the next from
         // being tried. The `baseUrl` is the one of the project that has the alias.
-        let project = tsconfig_source.alias_project(&tsconfig, directory, alias);
+        let project = tsconfig_source.alias_project(directory, alias).unwrap_or(&tsconfig);
         let code = mapped_files(project, alias)
             .into_iter()
+            .filter(|file| !is_package_directory(file, alias))
             .find_map(|file| find_code(false, &with_alias(&tsconfig, alias, file)))
             .or_else(|| find_code(true, &without_aliases(&tsconfig)));
         if let Some(code) = code {

@@ -283,11 +283,12 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
     const env = { OXC_TSCONFIG_PATH: "tsconfig.json" };
     const expected = (nested: string) => [
       ...Object.keys(own).map((name) => `${name.replace("*", "sub")}: app`),
-      "root: .",
-      `nested: ${nested}`,
+      // A `require()` has always tried the `baseUrl` of the first project whose directory the
+      // importer is in, and what it finds there still comes first.
+      `root: ${entry === "main.mts" ? "." : "app"}`,
+      `nested: ${entry === "main.mts" ? nested : "app"}`,
       // Not from the root's `baseUrl`, nor from the one of the project inside `app`.
       "package: installed",
-      // A `require()` has always tried the `baseUrl` of the importer's own project too.
       `other: ${entry === "main.mts" ? "installed" : "app"}`,
     ];
     expect(run(root, `app/${entry}`, env).split("\n")).toEqual(expected("."));
@@ -318,6 +319,121 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
         : 'console.log(require("api").from);\n',
     });
     expect(run(root, `app/${entry}`, { OXC_TSCONFIG_PATH: "tsconfig.json" })).toBe("app");
+  },
+);
+
+// `paths` apply to the files in their `baseUrl`, but a `require()` has always used the ones of
+// the first project whose directory the importer is in.
+test.each(["main.cts", "main.cjs"])(
+  "%s outside the `baseUrl` of its project keeps the project's aliases",
+  (entry) => {
+    const compilerOptions = { module: "nodenext", allowJs: true, composite: true };
+    const [code, types, missing] = ["./api.ts", "./types.d.ts", "./missing.ts"];
+    // What each alias of the project, and then of the root, leads to.
+    const aliases: Record<string, [own?: string[], root?: string[], from?: string]> = {
+      "@app/types": [[types], undefined, "types"],
+      "@app/source": [[code, types], undefined, "app"],
+      "@app/after": [[types, code], undefined, "app"],
+      "@app/root-missing": [[types], [missing], "types"],
+      "@app/root-types": [[code], [types, code], "app"],
+      "@app/root-code": [[code, types], [code], "app"],
+      "@app/missing-types": [["./missing.d.ts", code], [code], "app"],
+      // The root's alias is the one that an `import` uses.
+      "@app/both": [[types, code], [types, code], "root"],
+      "@app/only-root": [[missing], [types, code], "root"],
+      // The root has a file for this one in its `baseUrl`, but no alias.
+      "root-base-url": [[types, code], undefined, "app"],
+      // For a JavaScript file, an installed package comes before the root's aliases.
+      installed: [undefined, [types, code], entry === "main.cjs" ? "installed" : "root"],
+    };
+    const paths = (index: 0 | 1) =>
+      Object.fromEntries(Object.entries(aliases).map(([name, targets]) => [name, targets[index]]));
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...compilerOptions, baseUrl: ".", paths: paths(1) },
+        files: [],
+        references: [{ path: "./app" }],
+      }),
+      "app/tsconfig.json": JSON.stringify({
+        compilerOptions: { ...compilerOptions, baseUrl: "./src", paths: paths(0) },
+      }),
+      "api.ts": 'export const from: string = "root";\n',
+      "root-base-url.ts": 'export const from: string = "baseUrl";\n',
+      "types.d.ts": DECLARATION,
+      "app/src/api.ts": 'export const from: string = "app";\n',
+      "app/src/types.d.ts": DECLARATION,
+      "node_modules/installed/index.js": 'exports.from = "installed";\n',
+      [`app/test/${entry}`]: Object.keys(aliases)
+        .map((name) => `console.log("${name}:", require("${name}").from ?? "types");\n`)
+        .join(""),
+    });
+    const env = { OXC_TSCONFIG_PATH: "tsconfig.json" };
+    expect(run(root, `app/test/${entry}`, env).split("\n")).toEqual(
+      Object.entries(aliases).map(([name, [, , from]]) => `${name}: ${from}`),
+    );
+  },
+);
+
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s looks in a `baseUrl` that the project inherits",
+  (entry) => {
+    const names = ["shared", "installed"];
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.base.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          baseUrl: ".",
+          paths: Object.fromEntries(names.map((name) => [name, ["./types/api.d.ts"]])),
+        },
+      }),
+      "app/tsconfig.json": JSON.stringify({ extends: "../tsconfig.base.json" }),
+      "types/api.d.ts": DECLARATION,
+      "shared.ts": 'export const from: string = "shared";\n',
+      // Beside the config that inherits the `baseUrl`, so not in it.
+      "app/shared.ts": 'export const from: string = "app";\n',
+      "app/installed.ts": 'export const from: string = "app";\n',
+      "node_modules/installed/index.js": 'exports.from = "installed";\n',
+      [`app/${entry}`]: names
+        .map((name, index) =>
+          entry.endsWith(".mts")
+            ? `import * as m${index} from "${name}";\nconsole.log(m${index}.from);\n`
+            : `console.log(require("${name}").from);\n`,
+        )
+        .join(""),
+    });
+    expect(run(root, `app/${entry}`).split("\n")).toEqual(["shared", "installed"]);
+  },
+);
+
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s loads a package by its `exports` when an alias names its folder too",
+  (entry) => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          paths: { "*": ["./types/*.d.ts", "./node_modules/*"] },
+        },
+      }),
+      "types/untyped.d.ts": DECLARATION,
+      "node_modules/untyped/package.json": JSON.stringify({
+        name: "untyped",
+        main: "./main.js",
+        exports: { import: "./import.mjs", require: "./require.js" },
+      }),
+      "node_modules/untyped/main.js": 'exports.from = "main";\n',
+      "node_modules/untyped/import.mjs": 'export const from = "import";\n',
+      "node_modules/untyped/require.js": 'exports.from = "require";\n',
+      [entry]: entry.endsWith(".mts")
+        ? 'import * as untyped from "untyped";\nconsole.log(untyped.from);\n'
+        : 'console.log(require("untyped").from);\n',
+    });
+    expect(run(root, entry)).toBe(entry.endsWith(".mts") ? "import" : "require");
   },
 );
 
