@@ -121,6 +121,10 @@ function inside(root: string, messages: unknown[]): string[] {
 }
 
 const ESM = JSON.stringify({ private: true, type: "module" });
+const INSTALLED = {
+  "node_modules/typed/package.json": JSON.stringify({ name: "typed", main: "index.js" }),
+  "node_modules/typed/index.js": "",
+};
 
 describe("tsconfig files", () => {
   test("a discovered config, a two-level extends chain and a package extends", async () => {
@@ -332,14 +336,24 @@ describe("paths a failed resolve looked for", () => {
     );
   });
 
-  test.each(["main.mts", "main.cts"])(
-    "%s: the code an alias has besides its type declarations",
-    async (entry) => {
+  // Also when something after them has code, which they would replace.
+  test.each([
+    ["main.mts", "nothing", {}, ["lib/typed.ts", "src/typed.ts"]],
+    ["main.cts", "nothing", {}, ["lib/typed.ts", "src/typed.ts"]],
+    ["main.mts", "`baseUrl`", { "src/typed.ts": "export {};\n" }, ["lib/typed.ts"]],
+    ["main.cts", "`baseUrl`", { "src/typed.ts": "export {};\n" }, ["lib/typed.ts"]],
+    ["main.mts", "the package", INSTALLED, ["lib/typed.ts", "src/typed.ts"]],
+    ["main.cts", "the package", INSTALLED, ["lib/typed.ts", "src/typed.ts"]],
+    ["main.cjs", "the package", INSTALLED, ["lib/typed.ts", "src/typed.ts"]],
+  ])(
+    "%s: the code an alias has besides its type declarations, when %s has it instead",
+    async (entry, _found, files, expected) => {
       const root = project({
         "package.json": ESM,
         "tsconfig.json": JSON.stringify({
           compilerOptions: {
             module: "nodenext",
+            allowJs: true,
             baseUrl: "./src",
             paths: { typed: ["../types/typed.d.ts", "../lib/typed.ts"] },
           },
@@ -350,11 +364,12 @@ describe("paths a failed resolve looked for", () => {
         [entry]: entry.endsWith(".mts")
           ? 'export * from "typed";\nconsole.log("done");\n'
           : 'require("typed");\nconsole.log("done");\n',
+        ...files,
       });
       const { paths, stdout, code } = await spy(root, [...REGISTER, `./${entry}`]);
       expect(code).toBe(0);
       expect(stdout).toBe("done\n");
-      expect(paths).toEqual(expect.arrayContaining(["lib/typed.ts", "src/typed.ts"]));
+      expect(paths).toEqual(expect.arrayContaining(expected));
     },
   );
 

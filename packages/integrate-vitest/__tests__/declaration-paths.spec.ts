@@ -224,6 +224,103 @@ test.each(["main.mts", "main.cts"])("%s of a referenced project loads the code t
   expect(run(root, `app/nested/${entry}`, env).split("\n")).toEqual(["shared", "own"]);
 });
 
+// Each project has its own `baseUrl`, and the one of the project that has the alias counts.
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s of a referenced project looks in the `baseUrl` of the project that has the alias",
+  (entry) => {
+    const compilerOptions = { module: "nodenext", allowJs: true, composite: true, baseUrl: "." };
+    const types = ["./types/api.d.ts"];
+    const own = { own: types, "own/*": types, "#own": types, extensionless: ["./types/api.d"] };
+    const names = ["own", "own/sub", "#own", "extensionless", "root", "nested", "package", "other"];
+    const main = names
+      .map((name, index) =>
+        entry.endsWith(".mts")
+          ? `import * as m${index} from "${name}";\nconsole.log("${name}:", m${index}.from);\n`
+          : `console.log("${name}:", require("${name}").from);\n`,
+      )
+      .join("");
+    const files = (project: string, missing: string[]) =>
+      Object.fromEntries([
+        ...names
+          .filter((name) => !missing.includes(name))
+          .map((name) => [
+            join(project, `${name}.ts`),
+            `export const from: string = "${project}";\n`,
+          ]),
+        [join(project, "types/api.d.ts"), DECLARATION],
+      ]);
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          ...compilerOptions,
+          paths: { root: types, nested: types, other: types },
+        },
+        files: [],
+        // The first one is in the importer's directory too, and has none of the aliases.
+        references: [{ path: "./app/tsconfig.node.json" }, { path: "./app" }],
+      }),
+      "app/tsconfig.node.json": JSON.stringify({ compilerOptions, include: ["*.config.ts"] }),
+      "app/tsconfig.json": JSON.stringify({
+        compilerOptions: { ...compilerOptions, paths: { ...own, package: types } },
+        references: [{ path: "./nested" }],
+      }),
+      "app/nested/tsconfig.json": JSON.stringify({
+        compilerOptions: { ...compilerOptions, paths: { nested: types } },
+      }),
+      ...files(".", ["other"]),
+      ...files("app", ["package"]),
+      ...files("app/nested", []),
+      ...Object.fromEntries(
+        names.map((name) => [
+          `node_modules/${name === "own/sub" ? name : `${name}/index`}.js`,
+          'exports.from = "installed";\n',
+        ]),
+      ),
+      [`app/${entry}`]: main,
+      [`app/nested/${entry}`]: main,
+    });
+    const env = { OXC_TSCONFIG_PATH: "tsconfig.json" };
+    const expected = (nested: string) => [
+      ...Object.keys(own).map((name) => `${name.replace("*", "sub")}: app`),
+      "root: .",
+      `nested: ${nested}`,
+      // Not from the root's `baseUrl`, nor from the one of the project inside `app`.
+      "package: installed",
+      // A `require()` has always tried the `baseUrl` of the importer's own project too.
+      `other: ${entry === "main.mts" ? "installed" : "app"}`,
+    ];
+    expect(run(root, `app/${entry}`, env).split("\n")).toEqual(expected("."));
+    expect(run(root, `app/nested/${entry}`, env).split("\n")).toEqual(expected("app/nested"));
+  },
+);
+
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s of a project that is referenced indirectly loads the code its own alias names",
+  (entry) => {
+    const compilerOptions = { module: "nodenext", allowJs: true, composite: true };
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...compilerOptions, baseUrl: ".", paths: { api: ["./types/api.d.ts"] } },
+        files: [],
+        references: [{ path: "./lib" }],
+      }),
+      "lib/tsconfig.json": JSON.stringify({ compilerOptions, references: [{ path: "../app" }] }),
+      "app/tsconfig.json": JSON.stringify({
+        compilerOptions: { ...compilerOptions, paths: { api: ["./src/api.ts"] } },
+      }),
+      "types/api.d.ts": DECLARATION,
+      "api.ts": 'export const from: string = "root";\n',
+      "app/src/api.ts": 'export const from: string = "app";\n',
+      [`app/${entry}`]: entry.endsWith(".mts")
+        ? 'import * as api from "api";\nconsole.log(api.from);\n'
+        : 'console.log(require("api").from);\n',
+    });
+    expect(run(root, `app/${entry}`, { OXC_TSCONFIG_PATH: "tsconfig.json" })).toBe("app");
+  },
+);
+
 // Only what comes before the package changes: which file of which package loads does not.
 test.each(["main.mts", "main.cts", "main.cjs"])("%s loads the package it did before", (entry) => {
   const names = ["installed", "#imports", "workspace"];
