@@ -57,7 +57,26 @@ export function createResolveFilename(resolveFilename, binding) {
       // declarations written for it (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so
       // they are the answer only when nothing after them has any.
       let declarations;
+      /** @type {string | undefined} */
+      let found;
+      // The file of the package that the request names, or `""` when it has no code.
+      const findPackage = () => {
+        if (found === undefined) {
+          try {
+            found = resolveUnmapped.call(this, request, parent, isMain, options);
+          } catch {
+            found = "";
+          }
+          found = canLoad(found, transformsDep) ? found : "";
+        }
+        return found;
+      };
       for (const candidate of candidates) {
+        // A package is loaded by its `exports`, also when a target names its folder.
+        const packaged = declarations && packageAt(candidate, request, findPackage);
+        if (packaged) {
+          return packaged;
+        }
         let mapped;
         try {
           mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
@@ -68,22 +87,18 @@ export function createResolveFilename(resolveFilename, binding) {
           }
           continue;
         }
-        if (
-          declarations === undefined
-            ? !DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)
-            : canLoad(mapped, transformsDep)
-        ) {
+        if (declarations === undefined) {
+          if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
+            return mapped;
+          }
+          declarations = mapped;
+        } else if (canLoad(mapped, transformsDep) && mapped !== parent.filename) {
+          // A file that wraps the package it is named after does not require itself.
           return mapped;
         }
-        declarations ??= mapped;
       }
       if (declarations !== undefined) {
-        try {
-          const found = resolveUnmapped.call(this, request, parent, isMain, options);
-          return canLoad(found, transformsDep) ? found : declarations;
-        } catch {
-          return declarations;
-        }
+        return findPackage() || declarations;
       }
     }
     return resolveUnmapped.call(this, request, parent, isMain, options);
@@ -285,6 +300,28 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 
 /** Type declarations only: `.d.ts`, `.d.mts`, `.d.cts`, or a form such as `.d.css.ts`. */
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
+
+/**
+ * The file of the package that the request names, which `find` looks up, when a target of an
+ * alias is the folder of that package: the one in `node_modules`
+ * (`"*": ["./types/*", "./node_modules/*"]`), or the one that a link there leads to, as in a
+ * workspace. The counterpart of `package_at` in `src/lib.rs`.
+ *
+ * @param {string} path
+ * @param {string} request
+ * @param {() => string} find returns `""` when there is none
+ */
+function packageAt(path, request, find) {
+  // The `.` drops the slash at the end of a request such as `punycode/`.
+  if (resolvePath(path).endsWith(join(sep, "node_modules", request, "."))) {
+    return find();
+  }
+  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
+    return "";
+  }
+  const file = find();
+  return file && realpathSync(file).startsWith(join(realpathSync(path), sep)) ? file : "";
+}
 
 /**
  * Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.

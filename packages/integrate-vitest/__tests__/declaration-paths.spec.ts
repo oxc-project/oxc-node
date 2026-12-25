@@ -150,7 +150,14 @@ test.each([
 );
 
 test("an import with a query or a fragment loads the code too", () => {
-  const names = ["exact?v=1", "exact#x", "wild/api?v=1", "wild/api#x", "base-url?v=1"];
+  const names = [
+    "exact?v=1",
+    "exact#x",
+    "wild/api?v=1",
+    "wild/api#x",
+    "wild/named#x",
+    "base-url?v=1",
+  ];
   const root = project({
     "package.json": JSON.stringify({ private: true, type: "module" }),
     "tsconfig.json": JSON.stringify({
@@ -165,7 +172,11 @@ test("an import with a query or a fragment loads the code too", () => {
       },
     }),
     "types/api.d.ts": DECLARATION,
+    // Here the `#` is part of the name.
+    "types/named#x.d.ts": DECLARATION,
     "lib/api.ts": "export const from: string = import.meta.url;\n",
+    "lib/named.ts": "export const from: string = import.meta.url;\n",
+    "lib/named#x.ts": "export const from: string = import.meta.url;\n",
     "lib/base-url.ts": "export const from: string = import.meta.url;\n",
     "main.mts": names
       .map(
@@ -179,6 +190,7 @@ test("an import with a query or a fragment loads the code too", () => {
     "api.ts#x",
     "api.ts?v=1",
     "api.ts#x",
+    "named%23x.ts",
     "base-url.ts?v=1",
   ]);
 });
@@ -340,6 +352,7 @@ test.each(["main.cts", "main.cjs"])(
       "@app/missing-types": [["./missing.d.ts", code], [code], "app"],
       // The root's alias is the one that an `import` uses.
       "@app/both": [[types, code], [types, code], "root"],
+      "@app/both-folder": [["./folder", code], [types, code], "root"],
       "@app/only-root": [[missing], [types, code], "root"],
       // The root has a file for this one in its `baseUrl`, but no alias.
       "root-base-url": [[types, code], undefined, "app"],
@@ -363,6 +376,8 @@ test.each(["main.cts", "main.cjs"])(
       "types.d.ts": DECLARATION,
       "app/src/api.ts": 'export const from: string = "app";\n',
       "app/src/types.d.ts": DECLARATION,
+      "app/src/folder/package.json": JSON.stringify({ main: "./index.d.ts" }),
+      "app/src/folder/index.d.ts": DECLARATION,
       "node_modules/installed/index.js": 'exports.from = "installed";\n',
       [`app/test/${entry}`]: Object.keys(aliases)
         .map((name) => `console.log("${name}:", require("${name}").from ?? "types");\n`)
@@ -411,29 +426,122 @@ test.each(["main.mts", "main.cts", "main.cjs"])(
 test.each(["main.mts", "main.cts", "main.cjs"])(
   "%s loads a package by its `exports` when an alias names its folder too",
   (entry) => {
+    const names = ["untyped", "suffixed", "folder"];
     const root = project({
       "package.json": JSON.stringify({ private: true, type: "module" }),
       "tsconfig.json": JSON.stringify({
         compilerOptions: {
           module: "nodenext",
           allowJs: true,
-          paths: { "*": ["./types/*.d.ts", "./node_modules/*"] },
+          moduleSuffixes: [".native", ""],
+          paths: {
+            folder: ["./types/folder", "./node_modules/folder"],
+            "*": ["./types/*.d.ts", "./node_modules/*"],
+          },
         },
       }),
       "types/untyped.d.ts": DECLARATION,
-      "node_modules/untyped/package.json": JSON.stringify({
-        name: "untyped",
+      "types/suffixed.native.d.ts": DECLARATION,
+      "types/folder/package.json": JSON.stringify({ main: "./index.d.ts" }),
+      "types/folder/index.d.ts": DECLARATION,
+      ...Object.fromEntries(
+        names.flatMap((name) => [
+          [
+            `node_modules/${name}/package.json`,
+            JSON.stringify({
+              name,
+              main: "./main.js",
+              exports: { import: "./import.mjs", require: "./require.js" },
+            }),
+          ],
+          [`node_modules/${name}/main.js`, 'exports.from = "main";\n'],
+          [`node_modules/${name}/import.mjs`, 'export const from = "import";\n'],
+          [`node_modules/${name}/require.js`, 'exports.from = "require";\n'],
+        ]),
+      ),
+      [entry]: names
+        .map((name, index) =>
+          entry.endsWith(".mts")
+            ? `import * as m${index} from "${name}";\nconsole.log("${name}:", m${index}.from);\n`
+            : `console.log("${name}:", require("${name}").from);\n`,
+        )
+        .join(""),
+    });
+    const from = entry.endsWith(".mts") ? "import" : "require";
+    expect(run(root, entry).split("\n")).toEqual(names.map((name) => `${name}: ${from}`));
+  },
+);
+
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s finds a package where its folder is among the targets",
+  (entry) => {
+    const wrapper = entry.replace("main", "wrapped");
+    const names = ["config", "shimmed", "partial/hidden", "linked", "wrapped"];
+    const files = (name: string) => ({
+      [`${name}/package.json`]: JSON.stringify({
+        name: name.replace("node_modules/", ""),
         main: "./main.js",
         exports: { import: "./import.mjs", require: "./require.js" },
       }),
-      "node_modules/untyped/main.js": 'exports.from = "main";\n',
-      "node_modules/untyped/import.mjs": 'export const from = "import";\n',
-      "node_modules/untyped/require.js": 'exports.from = "require";\n',
-      [entry]: entry.endsWith(".mts")
-        ? 'import * as untyped from "untyped";\nconsole.log(untyped.from);\n'
-        : 'console.log(require("untyped").from);\n',
+      [`${name}/main.js`]: 'exports.from = "main";\n',
+      [`${name}/import.mjs`]: 'export const from = "package";\n',
+      [`${name}/require.js`]: 'exports.from = "package";\n',
     });
-    expect(run(root, entry)).toBe(entry.endsWith(".mts") ? "import" : "require");
+    const load = (request: string, index: number) =>
+      entry.endsWith(".mts")
+        ? `import * as m${index} from "${request}";\nconst from${index} = m${index}.from;\n`
+        : `const from${index} = require("${request}").from;\n`;
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          baseUrl: ".",
+          paths: {
+            // Before the `baseUrl`, which has a folder of the same name.
+            config: ["./types/api.d.ts", "./node_modules/config"],
+            shimmed: ["./types/api.d.ts", "./node_modules/shimmed", "./shim.cjs"],
+            // Not in the package's `exports`, so only the target leads to it.
+            "partial/hidden": ["./types/api.d.ts", "./node_modules/partial/hidden"],
+            // The `baseUrl` has the folder that `node_modules` links to.
+            linked: ["./types/api.d.ts"],
+            // The file that loads the package cannot be what it asks for.
+            wrapped: ["./types/api.d.ts", `./${wrapper}`],
+          },
+        },
+      }),
+      "types/api.d.ts": DECLARATION,
+      "config/index.ts": 'export const from: string = "local";\n',
+      "shim.cjs": 'exports.from = "shim";\n',
+      [wrapper]: entry.endsWith(".mts")
+        ? 'export * from "wrapped";\n'
+        : 'exports.from = require("wrapped").from;\n',
+      ...files("node_modules/config"),
+      ...files("node_modules/shimmed"),
+      ...files("node_modules/partial"),
+      ...files("node_modules/wrapped"),
+      ...files("linked"),
+      "node_modules/partial/hidden.js": 'exports.from = "hidden";\n',
+      [entry]: names
+        .map((name, index) => {
+          const request = name === "wrapped" ? `./${wrapper}` : name;
+          return `${load(request, index)}console.log("${name}:", from${index});\n`;
+        })
+        .join(""),
+    });
+    symlinkSync(
+      join(root, "linked"),
+      join(root, "node_modules", "linked"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(run(root, entry).split("\n")).toEqual([
+      "config: package",
+      "shimmed: package",
+      "partial/hidden: hidden",
+      "linked: package",
+      "wrapped: package",
+    ]);
   },
 );
 
