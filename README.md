@@ -519,7 +519,8 @@ it, `./lib.mjs` finds `lib.mts`, and `./config` finds `config.ts` before
 `paths` and `baseUrl` are tried before `node_modules`, and a package `imports`
 entry or a self-reference that names output finds its source the same way. The
 source is looked for beside the name a request reaches, before a symlink there is
-followed. The
+followed. A `paths` entry that maps a package to a `.d.ts` file only adds types:
+the package is still loaded. The
 `require()` calls of every TypeScript file outside `node_modules` resolve this
 way, and so do the extensionless ones of a `.js` file compiled from an ES module;
 a file a package ships keeps its compiled `.js`. `require.resolve()` with a
