@@ -11,11 +11,11 @@
 // `takeWatchDependencies`, and `takeGlobs` its `takeWatchGlobs`. The protocol is
 // in the README, "Embedding the watcher".
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { Module } from "node:module";
 import { tmpdir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
@@ -77,35 +77,57 @@ function drop(file) {
   } catch {}
 }
 
-/** An entry of `watch:import` or `watch:require`, which may be a path, as a URL. */
-function toURL(entry) {
-  return typeof entry === "string" && isAbsolute(entry) ? pathToFileURL(entry).href : entry;
+function isPath(entry) {
+  return typeof entry === "string" && isAbsolute(entry);
 }
 
-/** Whether `seen` had all of `urls`. It has them from now on. */
-function isRepeat(seen, urls) {
-  const { size } = seen;
-  for (const url of urls) seen.add(url);
-  return seen.size === size;
+/** An entry of `watch:import` or `watch:require`, which may be a path, as a URL. */
+function toURL(entry) {
+  return isPath(entry) ? pathToFileURL(entry).href : entry;
 }
 
 /**
- * Makes `process.send` note the files Node.js reports in `seen`, and drop a report that names
- * only files in it: the pipe holds about 600 reports on macOS until the parent reads them.
- * Node.js sends a report with one key and no other argument. Any other call may carry more than
- * files, so it goes out as it is.
+ * Whether `seen` has `entry`, a path or a URL. If not, adds it, but a missing file only with
+ * `evenMissing`: Node.js' watcher may not take that one, so once the app has made the file, its
+ * next report has to go out.
+ */
+function isRepeat(seen, entry, evenMissing = false) {
+  try {
+    const url = toURL(entry);
+    if (seen.has(url)) {
+      return true;
+    }
+    // No watcher takes a `node:fs`, so one report of it is enough.
+    if (evenMissing || !url.startsWith("file:") || existsSync(fileURLToPath(url))) {
+      seen.add(url);
+    }
+  } catch {
+    // Not a string, or no path for this URL.
+  }
+  return false;
+}
+
+/**
+ * Makes `process.send` note the files Node.js reports in `seen`, and drop a report of a file in
+ * it: the pipe holds about 600 reports on macOS until the parent reads them. Only a report of one
+ * file and nothing else counts, in the form Node.js' own watcher takes: that one stops reading a
+ * message at the first entry it cannot use. Any other call goes out as it is.
  */
 function sendOnce(seen) {
   const send = process.send.bind(process);
   process.send = (...args) => {
     const [message] = args;
-    const list = message?.["watch:import"] ?? message?.["watch:require"];
+    const imports = message?.["watch:import"];
+    const list = imports ?? message?.["watch:require"];
     if (
       args.length === 1 &&
       // Before `Object.keys`, which takes time on a large message of the app.
       Array.isArray(list) &&
+      list.length === 1 &&
       Object.keys(message).length === 1 &&
-      isRepeat(seen, list.map(toURL))
+      // Node.js' watcher takes URLs in `watch:import` and paths in `watch:require`.
+      isPath(list[0]) === !imports &&
+      isRepeat(seen, list[0])
     ) {
       return true;
     }
@@ -135,20 +157,25 @@ function openSink() {
         return;
       }
       const globs = message?.["watch:glob"];
-      // A glob report is never a repeat: the files it lists are those of this run.
-      if (!Array.isArray(globs)) {
-        const urls = message?.["watch:import"];
-        const sent = message?.["oxc-node"] === true ? seenByOxcNode : seen;
-        if (!Array.isArray(urls) || isRepeat(sent, urls)) {
-          return;
-        }
-      }
+      const files = message?.["watch:import"];
+      // The callbacks keep a failed send from becoming an 'error' event.
       try {
-        const file = takesFiles && Array.isArray(globs) ? toFile(globs) : undefined;
-        // The callback keeps a failed send from becoming an 'error' event.
-        process.send(file ? { ...message, "watch:glob": file } : message, (error) => {
-          if (error && file) drop(file);
-        });
+        if (Array.isArray(globs)) {
+          // Never a repeat: the files it lists are those of this run.
+          const file = takesFiles ? toFile(globs) : undefined;
+          process.send(file ? { ...message, "watch:glob": file } : message, (error) => {
+            if (error && file) drop(file);
+          });
+        } else if (Array.isArray(files)) {
+          // oxc-node reports the paths a failed resolve tried, too. One report of each will do.
+          const byOxcNode = message["oxc-node"] === true;
+          const sent = byOxcNode ? seenByOxcNode : seen;
+          for (const entry of files) {
+            if (typeof entry === "string" && !isRepeat(sent, entry, byOxcNode)) {
+              process.send({ ...message, "watch:import": [toURL(entry)] }, () => {});
+            }
+          }
+        }
       } catch {
         // The parent went away; there is nobody left to tell.
       }

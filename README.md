@@ -301,7 +301,10 @@ is not a hook (a CommonJS transform): each URL in a message of its own, then
 the expanded `import.meta.glob` calls in one `watch:glob` message.
 `takeGlobs` is optional, in all three functions; with it, a sink of your own gets
 `watch:glob` messages too. `sink({ "watch:glob": [glob] })` sends a glob
-report; the sink drops a repeated `watch:import` URL, never a glob report.
+report. The sink sends each file of a `watch:import` list in a message of its
+own, and drops a repeated file, never a glob report. Without `"oxc-node": true`,
+a file counts as sent only once it exists: the report after the app wrote it
+goes out too.
 
 `reportLoads(load, sink)` reports each file before it loads. Node.js can miss a
 file that fails to load, and one that a worker thread loads. `watchSink()` wraps

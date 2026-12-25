@@ -627,6 +627,20 @@ describe("files Node.js reports late or not at all", () => {
     },
   );
 
+  // Newer Node.js releases report a built-in for each module that imports it.
+  test("a built-in is reported once at most, whatever the number of its importers", async () => {
+    const names = ["a", "b", "c"];
+    const root = project({
+      "package.json": ESM,
+      "main.mjs": names.map((name) => `import "./${name}.mjs";\n`).join(""),
+      ...Object.fromEntries(names.map((name) => [`${name}.mjs`, 'import "node:zlib";\n'])),
+    });
+    const { messages, code, stderr } = await spy(root, [...REGISTER, "./main.mjs"]);
+    expect(code, stderr).toBe(0);
+    const reports = messages.filter((message) => JSON.stringify(message).includes("node:zlib"));
+    expect(reports.length).toBeLessThanOrEqual(1);
+  });
+
   test("a report with more than files sent before reaches the parent as it is", async () => {
     const root = project({
       "package.json": ESM,
@@ -654,23 +668,31 @@ describe("files Node.js reports late or not at all", () => {
     expect(messages).toEqual(expect.arrayContaining(reports));
   });
 
-  test("a report of several files through the sink is a repeat only if all were sent", async () => {
+  test("the sink sends each file of a list once, as a URL in a report of its own", async () => {
     const root = project({
       "package.json": ESM,
+      "a.json": "{}",
+      "b.json": "{}",
+      "c.json": "{}",
       "main.mjs": [
+        'import { resolve } from "node:path";',
         `import { watchSink } from ${JSON.stringify(pathToFileURL(join(CORE, "watch-report.mjs")).href)};`,
         "const url = (name) => new URL(name, import.meta.url).href;",
         "const sink = watchSink();",
         'sink({ "watch:import": [url("a.json")] });',
-        'sink({ "watch:import": [url("a.json"), url("b.json")] });',
-        'sink({ "watch:import": [url("a.json"), url("b.json")] });',
+        'sink({ "watch:import": [url("a.json"), url("b.json"), resolve("c.json")] });',
+        'sink({ "watch:import": [url("c.json"), url("b.json")] });',
         "",
       ].join("\n"),
     });
     const { messages, code, stderr } = await spy(root, ["./main.mjs"]);
     expect(code, stderr).toBe(0);
-    const sent = messages.map((message) => inside(root, [message]).filter((p) => p !== "main.mjs"));
-    expect(sent.filter((paths) => paths.length > 0)).toEqual([["a.json"], ["a.json", "b.json"]]);
+    const reports = ["a.json", "b.json", "c.json"].map((name) => ({
+      "watch:import": [pathToFileURL(join(root, name)).href],
+    }));
+    expect(messages.filter((message) => JSON.stringify(message).includes(".json"))).toEqual(
+      reports,
+    );
   });
 
   test("the app's own process.send() works as before", async () => {
@@ -707,6 +729,8 @@ describe("glob reports", () => {
   const url = (name: string) => `${APP}/${name}`;
 
   test("the main thread, a worker and a relay pass each one on, and do not drop a repeat", async () => {
+    // One that exists: the sink drops a repeat of it.
+    const file = pathToFileURL(join(CORE, "package.json")).href;
     const root = project({
       "main.mjs": [
         'import { Worker } from "node:worker_threads";',
@@ -716,8 +740,8 @@ describe("glob reports", () => {
         'sink({ "watch:glob": [glob] });',
         'sink({ "watch:glob": [{ ...glob, files: ["/app/src/routes/a.ts"] }] });',
         'sink({ "watch:glob": [glob] });',
-        `sink({ "watch:import": [${JSON.stringify(url("x.ts"))}] });`,
-        `sink({ "watch:import": [${JSON.stringify(url("x.ts"))}] });`,
+        `sink({ "watch:import": [${JSON.stringify(file)}] });`,
+        `sink({ "watch:import": [${JSON.stringify(file)}] });`,
         'const worker = new Worker(new URL("./worker.mjs", import.meta.url));',
         'await new Promise((resolve) => worker.on("exit", resolve));',
         // The reports travel on a channel of their own; give it a turn after the exit.
@@ -738,13 +762,13 @@ describe("glob reports", () => {
     // Node.js reports the modules it loads too.
     const sent = messages.filter((m) => {
       const record = m as Record<string, unknown[]>;
-      return "watch:glob" in record || record["watch:import"]?.[0] === url("x.ts");
+      return "watch:glob" in record || record["watch:import"]?.[0] === file;
     });
     expect(sent).toEqual([
       { "watch:glob": [GLOB] },
       { "watch:glob": [{ ...GLOB, files: ["/app/src/routes/a.ts"] }] },
       { "watch:glob": [GLOB] },
-      { "watch:import": [url("x.ts")] },
+      { "watch:import": [file] },
       { "watch:glob": [{ ...GLOB, include: ["/app/src/worker/*.ts"] }] },
       { "watch:glob": [{ ...GLOB, include: ["/app/src/relay/*.ts"] }] },
     ]);
