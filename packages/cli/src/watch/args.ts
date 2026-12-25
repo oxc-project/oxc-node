@@ -257,6 +257,7 @@ export function parseWatchArgs(
         if (!glob) return { error: `${name} needs a glob` };
         // `!x` excludes x, but `!(x)` is a glob.
         const negated = glob.startsWith("!") && !glob.startsWith("!(");
+        if (negated && glob.length === 1) return { error: `${name} needs a glob` };
         if (nodeName === "--include" && !negated) out.include.push(glob);
         else out.exclude.push(nodeName === "--include" ? glob.slice(1) : glob);
         continue;

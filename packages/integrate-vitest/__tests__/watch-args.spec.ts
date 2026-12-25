@@ -86,6 +86,11 @@ describe("parseWatchArgs", () => {
     expect(a.exclude).toEqual(["src/gen/**"]);
   });
 
+  test("--include ! is rejected instead of excluding everything", () => {
+    expect(err(["--include", "!", "app.ts"])).toMatch(/--include needs a glob/);
+    expect(err(["--include=!", "app.ts"])).toMatch(/--include needs a glob/);
+  });
+
   test("--tsconfig maps to OXC_TSCONFIG_PATH and drops TS_NODE_PROJECT", () => {
     const a = ok(["--tsconfig", "tsconfig.dev.json", "app.ts"]);
     expect(a.tsconfig).toBe("tsconfig.dev.json");
