@@ -605,6 +605,72 @@ test.each([
   expect(run(root, entry).split("\n")).toEqual(["hello dear reader", "hello dear reader"]);
 });
 
+// The wrapper's own code can be the next target, in the same folder.
+test.each(["main.mts", "main.cts", "main.cjs"])(
+  "%s gets the wrapper each time when a target after it has the code",
+  (entry) => {
+    const extension = entry.slice("main".length);
+    const from = (file: string, value: string) =>
+      extension === ".mts"
+        ? { [file + extension]: `export const from: string = ${value};\n` }
+        : { [file + extension]: `exports.from = ${value};\n` };
+    const wrapper = Object.values(from("wrapped", "`wrapped ${original.from}`"))[0];
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          paths: {
+            wrapped: ["./types/api.d.ts", `./wrapped${extension}`, `./impl${extension}`],
+          },
+        },
+      }),
+      "types/api.d.ts": DECLARATION,
+      ...from("impl", '"code"'),
+      [`wrapped${extension}`]:
+        extension === ".mts"
+          ? `import * as original from "wrapped";\n${wrapper}`
+          : `const original = require("wrapped");\n${wrapper}`,
+      [entry]:
+        extension === ".mts"
+          ? 'for (let i = 0; i < 2; i++) console.log((await import("wrapped")).from);\n'
+          : 'for (let i = 0; i < 2; i++) console.log(require("wrapped").from);\n',
+    });
+    expect(run(root, entry).split("\n")).toEqual(["wrapped code", "wrapped code"]);
+  },
+);
+
+test("CommonJS that a synchronous hook supplies still loads next to such a file", () => {
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        paths: { local: ["./types/api.d.ts", "./local.cts"] },
+      },
+    }),
+    "types/api.d.ts": DECLARATION,
+    "local.cts": 'exports.from = "local";\n',
+    "main.mts": `import { createRequire, registerHooks } from "node:module";
+createRequire(import.meta.url).resolve("local");
+const url = new URL("./generated.cjs", import.meta.url).href;
+registerHooks({
+  resolve: (specifier, context, next) =>
+    specifier === "virtual:config"
+      ? { url, format: "commonjs", shortCircuit: true }
+      : next(specifier, context),
+  load: (loaded, context, next) =>
+    loaded === url
+      ? { format: "commonjs", source: 'exports.from = "hook";', shortCircuit: true }
+      : next(loaded, context),
+});
+console.log((await import("virtual:config")).default.from);
+`,
+  });
+  expect(run(root, "main.mts")).toBe("hook");
+});
+
 // Only what comes before the package changes: which file of which package loads does not.
 test.each(["main.mts", "main.cts", "main.cjs"])("%s loads the package it did before", (entry) => {
   const names = ["installed", "#imports", "workspace"];

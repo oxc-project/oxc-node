@@ -88,6 +88,7 @@ export function createResolveFilename(resolveFilename, binding) {
           }
           return found;
         };
+        let skipped = false;
         for (const candidate of candidates) {
           try {
             // A package is loaded by its `exports`, also when a target names its folder.
@@ -95,13 +96,15 @@ export function createResolveFilename(resolveFilename, binding) {
               packageAt(candidate, request, findPackage) ||
               oxcResolveFilename.call(this, candidate, parent, isMain, options);
             if (canLoad(file, transformsDep)) {
-              if (dirname(file) === dirname(parent.filename)) {
+              // What comes after the file itself is for this file only.
+              if (!skipped && dirname(file) === dirname(parent.filename)) {
                 keepFromItself(file, request);
               }
               // A file that wraps the package it is named after does not require itself.
               if (file !== parent.filename) {
                 return file;
               }
+              skipped = true;
             }
           } catch {
             // The next candidate may still resolve.
@@ -329,7 +332,8 @@ const besideImporter = new Map();
 function keepFromItself(file, request) {
   if (besideImporter.size === 0) {
     const load = Module._load;
-    Module._load = function (request, parent, isMain) {
+    // Node.js passes itself more arguments, which differ between versions.
+    Module._load = function (request, parent, isMain, ...rest) {
       const importer = parent?.filename;
       if (typeof importer === "string") {
         const beside = besideImporter.get(`${dirname(importer)}\0${request}`);
@@ -337,7 +341,7 @@ function keepFromItself(file, request) {
           request = beside === importer ? Module._resolveFilename(request, parent, isMain) : beside;
         }
       }
-      return load.call(this, request, parent, isMain);
+      return load.call(this, request, parent, isMain, ...rest);
     };
   }
   besideImporter.set(`${dirname(file)}\0${request}`, file);
