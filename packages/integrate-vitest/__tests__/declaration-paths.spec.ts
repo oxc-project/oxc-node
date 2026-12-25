@@ -674,6 +674,27 @@ console.log(${load});
   expect(run(root, "main.mts")).toBe("hook");
 });
 
+test.each(["main.cts", "main.cjs"])("%s keeps its folder while it loads such a file", (entry) => {
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        allowJs: true,
+        paths: { config: ["./types/api.d.ts", "./config.cts"] },
+      },
+    }),
+    "types/api.d.ts": DECLARATION,
+    "config.cts": "exports.from = require.main.path === __dirname;\n",
+    [entry]: `const file = require.resolve("config");
+console.log(require("config").from);
+delete require.cache[file];
+console.log(require("config").from, module.path === __dirname);
+`,
+  });
+  expect(run(root, entry).split("\n")).toEqual(["true", "true true"]);
+});
+
 // Only what comes before the package changes: which file of which package loads does not.
 test.each(["main.mts", "main.cts", "main.cjs"])("%s loads the package it did before", (entry) => {
   const names = ["installed", "#imports", "workspace"];

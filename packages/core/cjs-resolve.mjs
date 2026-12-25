@@ -338,13 +338,29 @@ function rememberByFile(file, request) {
       ) {
         return load.call(this, request, parent, ...rest);
       }
-      // The request stays as it is, for the hooks of `module.registerHooks()`.
+      // The request stays as it is, for the hooks of `module.registerHooks()`. Node.js reads
+      // the path once, before it resolves or runs anything: a module it loads sees the folder,
+      // as in `require.main.path`.
       const { path } = parent;
-      parent.path = importer;
+      const restore = () =>
+        Object.defineProperty(parent, "path", {
+          configurable: true,
+          enumerable: true,
+          value: path,
+          writable: true,
+        });
+      Object.defineProperty(parent, "path", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          restore();
+          return importer;
+        },
+      });
       try {
         return load.call(this, request, parent, ...rest);
       } finally {
-        parent.path = path;
+        restore();
       }
     };
   }
