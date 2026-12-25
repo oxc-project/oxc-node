@@ -105,7 +105,7 @@ on the next change.
 | a file the app imports or requires                   | yes                                         | yes                               |
 | `tsconfig.json` and every file it `extends`          | yes                                         | yes                               |
 | a file that did not exist yet (`x.ts` for `./x.js`)  | yes                                         | yes, except Linux with Node 22/24 |
-| a module loaded in a worker thread                   | yes                                         | yes                               |
+| a module loaded in a worker thread                   | yes, see [Limits](#limits)                  | yes, see [Limits](#limits)        |
 | an `--env-file` file                                 | yes                                         | yes                               |
 | a Node.js config file (`--experimental-config-file`) | yes                                         | no                                |
 | the `--tsconfig` file                                | yes                                         | (no such flag)                    |
@@ -184,6 +184,12 @@ watcher ignores `SIGHUP`.
 
 ### Limits
 
+- **Worker threads with their own `execArgv` or `env`.** Before Node 24.16, and
+  on Node 25 and 26.0, only the oxc-node hooks in a worker report what it loads,
+  and `new Worker(file, { execArgv: [] })` starts one without them. On any
+  version, a worker reports nothing if its `env` leaves out
+  `WATCH_REPORT_DEPENDENCIES`; spread `process.env` into it. If you cannot
+  change the worker, add its files with `oxnode watch --include`.
 - **`oxnode --watch` on Linux with Node 22 or 24.** Node's watcher cannot watch
   a file that does not exist yet, so creating a missing import does not
   restart. Use `oxnode watch`, or Node 26.

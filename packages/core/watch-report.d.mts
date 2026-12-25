@@ -49,7 +49,7 @@ export type TakeWatchGlobs = () => WatchGlob[];
 /**
  * Where this thread sends its reports, or `null` when nobody is watching
  * (`WATCH_REPORT_DEPENDENCIES` is unset, or the main thread has no IPC channel).
- * Each thread has one: a second call returns the same.
+ * Each thread has one, which all copies of this package share: a second call returns the same.
  */
 export declare function watchSink(): WatchGlobSink | null;
 

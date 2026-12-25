@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -562,7 +563,7 @@ describe("files Node.js reports late or not at all", () => {
 
   // The pipe to the parent holds about 600 reports on macOS, if the parent does not read them
   // before the process ends: a second one for each file would halve that.
-  test("each file is reported once, whichever threads load it", async () => {
+  const reportsOnce = async (register: string[]) => {
     const root = project({
       "package.json": ESM,
       "main.ts": [
@@ -592,7 +593,7 @@ describe("files Node.js reports late or not at all", () => {
       "worker-lib.cts": 'require("./required.cts");\nrequire("./worker-dep.cts");\n',
       "worker-dep.cts": "exports.v = 1;\n",
     });
-    const { messages, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    const { messages, code, stderr } = await spy(root, [...register, "./main.ts"]);
     expect(code, stderr).toBe(0);
     const reported = messages.flatMap((message) => inside(root, [message])).sort();
     expect(reported).toEqual([
@@ -609,6 +610,67 @@ describe("files Node.js reports late or not at all", () => {
       "worker-lib.cts",
       "worker.ts",
     ]);
+  };
+
+  test("each file is reported once, whichever threads load it", () => reportsOnce(REGISTER));
+
+  // `NODE_OPTIONS` can preload one copy while a global `oxnode` adds another. A copy finds only
+  // a binding in its own folder, which the WASI job does not have.
+  test.skipIf(!readdirSync(CORE).some((name) => name.endsWith(".node")))(
+    "each file is reported once with two copies of the loader",
+    async () => {
+      const copy = join(project({}), "core");
+      // The links pnpm makes for the package's own dependencies are relative.
+      cpSync(CORE, copy, { recursive: true, dereference: true });
+      const second = pathToFileURL(join(copy, "register.mjs")).href;
+      await reportsOnce([...REGISTER, "--import", second]);
+    },
+  );
+
+  test("a report with more than files sent before reaches the parent as it is", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": [
+        'import { readFileSync } from "node:fs";',
+        'for (const report of JSON.parse(readFileSync("reports.json", "utf8"))) process.send!(report);',
+        "",
+      ].join("\n"),
+    });
+    // Node.js reported the entry before it runs.
+    const known = [pathToFileURL(join(root, "main.ts")).href];
+    const fresh = (name: string) => [join(root, name)];
+    const glob = { roots: [{ base: join(root, "routes") }], include: ["/app/routes/*.ts"] };
+    const reports = [
+      { "watch:import": known, "watch:require": fresh("a.json") },
+      { "watch:import": [], "watch:require": fresh("b.json") },
+      { "watch:import": fresh("c.json"), "watch:require": known },
+      { "watch:import": known, "watch:glob": [glob] },
+      { "watch:import": known, app: "data" },
+      { "watch:import": [...known, ...fresh("d.json")] },
+    ];
+    writeFileSync(join(root, "reports.json"), JSON.stringify(reports));
+    const { messages, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    expect(code, stderr).toBe(0);
+    expect(messages).toEqual(expect.arrayContaining(reports));
+  });
+
+  test("a report of several files through the sink is a repeat only if all were sent", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.mjs": [
+        `import { watchSink } from ${JSON.stringify(pathToFileURL(join(CORE, "watch-report.mjs")).href)};`,
+        "const url = (name) => new URL(name, import.meta.url).href;",
+        "const sink = watchSink();",
+        'sink({ "watch:import": [url("a.json")] });',
+        'sink({ "watch:import": [url("a.json"), url("b.json")] });',
+        'sink({ "watch:import": [url("a.json"), url("b.json")] });',
+        "",
+      ].join("\n"),
+    });
+    const { messages, code, stderr } = await spy(root, ["./main.mjs"]);
+    expect(code, stderr).toBe(0);
+    const sent = messages.map((message) => inside(root, [message]).filter((p) => p !== "main.mjs"));
+    expect(sent.filter((paths) => paths.length > 0)).toEqual([["a.json"], ["a.json", "b.json"]]);
   });
 
   test("the app's own process.send() works as before", async () => {

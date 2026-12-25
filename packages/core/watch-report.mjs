@@ -25,18 +25,30 @@ const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
 // longer message, and every report behind it.
 const MAX_GLOB_BYTES = 32 * 1024;
 
-let threadSink = null;
+// Copies of this file share it, also from different releases: Vite+ bundles its own. Version 1 is
+// a function that takes the messages of the protocol, sends each file once and forwards what the
+// workers report. Raise it when a copy could not use the sink of an older one, such as for a new
+// kind of message, which that sink would drop.
+const THREAD_SINK = Symbol.for("@oxc-node/core:watch-sink@1");
 
 /**
  * Where this thread sends its reports, or `null` when nobody is watching. With
- * `null` nothing is wrapped, opened or listened to. One per thread, which the
- * register hooks and the importer share: a second one on the main thread would
- * forward each worker's report again.
+ * `null` nothing is wrapped, opened, listened to or left on `globalThis`. One per
+ * thread, which the register hooks, the importer and other copies of the package
+ * share: a second one on the main thread would forward each worker's report again.
  *
  * @returns {((message: { "watch:import": string[] } | { "watch:glob": object[] }) => void) | null}
  */
 export function watchSink() {
-  return (threadSink ??= openSink());
+  const shared = globalThis[THREAD_SINK];
+  if (shared) {
+    return shared;
+  }
+  const sink = openSink();
+  if (sink) {
+    Object.defineProperty(globalThis, THREAD_SINK, { value: sink, enumerable: false });
+  }
+  return sink;
 }
 
 /**
@@ -70,24 +82,32 @@ function toURL(entry) {
   return typeof entry === "string" && isAbsolute(entry) ? pathToFileURL(entry).href : entry;
 }
 
+/** Whether `seen` had all of `urls`. It has them from now on. */
+function isRepeat(seen, urls) {
+  const { size } = seen;
+  for (const url of urls) seen.add(url);
+  return seen.size === size;
+}
+
 /**
  * Makes `process.send` note the files Node.js reports in `seen`, and drop a report that names
  * only files in it: the pipe holds about 600 reports on macOS until the parent reads them.
+ * Node.js sends a report with one key and no other argument. Any other call may carry more than
+ * files, so it goes out as it is.
  */
 function sendOnce(seen) {
   const send = process.send.bind(process);
   process.send = (...args) => {
     const [message] = args;
-    // Node.js sends its reports with no other argument.
-    if (args.length === 1 && message?.["oxc-node"] !== true) {
-      const list = message?.["watch:import"] ?? message?.["watch:require"];
-      if (Array.isArray(list)) {
-        const urls = list.map(toURL);
-        if (urls.every((url) => seen.has(url))) {
-          return true;
-        }
-        for (const url of urls) seen.add(url);
-      }
+    const list = message?.["watch:import"] ?? message?.["watch:require"];
+    if (
+      args.length === 1 &&
+      // Before `Object.keys`, which takes time on a large message of the app.
+      Array.isArray(list) &&
+      Object.keys(message).length === 1 &&
+      isRepeat(seen, list.map(toURL))
+    ) {
+      return true;
     }
     return send(...args);
   };
@@ -117,12 +137,11 @@ function openSink() {
       const globs = message?.["watch:glob"];
       // A glob report is never a repeat: the files it lists are those of this run.
       if (!Array.isArray(globs)) {
-        const url = message?.["watch:import"]?.[0];
+        const urls = message?.["watch:import"];
         const sent = message?.["oxc-node"] === true ? seenByOxcNode : seen;
-        if (typeof url !== "string" || sent.has(url)) {
+        if (!Array.isArray(urls) || isRepeat(sent, urls)) {
           return;
         }
-        sent.add(url);
       }
       try {
         const file = takesFiles && Array.isArray(globs) ? toFile(globs) : undefined;
