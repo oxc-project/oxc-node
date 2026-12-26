@@ -25,7 +25,6 @@ export function installSignalAck() {
   }
 
   let socket = null;
-  let installed = false;
   const ack = () => {
     socket?.write("I");
   };
@@ -36,6 +35,12 @@ export function installSignalAck() {
   // others get one more listener before Node.js warns.
   const getMaxListeners = process.getMaxListeners.bind(process);
   const setMaxListeners = process.setMaxListeners.bind(process);
+  const listeners = process.listeners.bind(process);
+  const rawListeners = process.rawListeners.bind(process);
+  const listenerCount = process.listenerCount.bind(process);
+  // Looked up, not tracked: `removeAllListeners("removeListener")` takes the hook below away,
+  // and then nothing reports that the ack is gone (issue #1001).
+  const installed = () => rawListeners("SIGINT").includes(ack);
   // The limit set for the ack, while it is in and the limit is a finite one.
   let raised = null;
   const raise = () => {
@@ -53,7 +58,8 @@ export function installSignalAck() {
   };
 
   const install = () => {
-    installed = true;
+    // Still raised when the ack went away unreported.
+    lower();
     raise();
     if (!socket) {
       socket = connect(path);
@@ -65,15 +71,12 @@ export function installSignalAck() {
     process.prependListener("SIGINT", ack);
   };
 
-  const listeners = process.listeners.bind(process);
-  const rawListeners = process.rawListeners.bind(process);
-  const listenerCount = process.listenerCount.bind(process);
   // A `--require` preload may have listened before this ran.
   if (listenerCount("SIGINT") > 0) {
     install();
   }
   process.on("newListener", (event, listener) => {
-    if (event === "SIGINT" && listener !== ack && !installed) {
+    if (event === "SIGINT" && listener !== ack && !installed()) {
       install();
     }
   });
@@ -82,14 +85,13 @@ export function installSignalAck() {
       return;
     }
     if (listener === ack) {
-      installed = false;
       lower();
       return;
     }
     // Once only the ack is left, remove it too, so Node.js restores the default
     // and the next SIGINT ends the process again.
     const left = rawListeners("SIGINT");
-    if (installed && left.length === 1 && left[0] === ack) {
+    if (left.length === 1 && left[0] === ack) {
       process.removeListener("SIGINT", ack);
     }
   });
@@ -107,7 +109,7 @@ export function installSignalAck() {
   };
   process.listenerCount = (event, ...rest) => {
     const count = listenerCount(event, ...rest);
-    if (event !== "SIGINT" || !installed || rest.length > 0) {
+    if (event !== "SIGINT" || rest.length > 0 || !installed()) {
       return count;
     }
     return count - 1;
@@ -118,7 +120,8 @@ export function installSignalAck() {
   };
   process.setMaxListeners = (n) => {
     setMaxListeners(n);
-    if (installed) {
+    raised = null;
+    if (installed()) {
       raise();
     }
     return process;

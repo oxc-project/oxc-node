@@ -273,6 +273,42 @@ describe.skipIf(process.platform === "win32")("the SIGINT ack", () => {
     }
   });
 
+  test("the listener count stays right when the app removes `removeListener` hooks", async () => {
+    const acks = await listen();
+    try {
+      const root = app(
+        [
+          "const counts = [];",
+          'const count = () => counts.push(process.listenerCount("SIGINT"));',
+          'process.on("newListener", (event) => event === "SIGINT" && count());',
+          'process.on("SIGINT", () => {});',
+          'process.removeAllListeners("removeListener");',
+          'process.removeAllListeners("SIGINT");',
+          "count();",
+          'process.on("SIGINT", () => {',
+          '  console.log("got it");',
+          "  process.exit(0);",
+          "});",
+          "count();",
+          'console.log("ready " + counts.join(" ") + " " + process.getMaxListeners());',
+          "setInterval(() => {}, 1000);",
+          "",
+        ].join("\n"),
+      );
+      const run = start(root, { OXNODE_SIGNAL_ACK: acks.path });
+      await run.waitFor(/ready/);
+      // Two events for each listener added: the ack's comes first.
+      expect(run.stdout()).toBe("ready 0 0 0 0 0 1 10\n");
+      await acks.connected();
+      run.child.kill("SIGINT");
+      expect(await run.exited).toEqual({ code: 0, signal: null });
+      await acks.closed();
+      expect(acks.received()).toBe("I");
+    } finally {
+      acks.server.close();
+    }
+  });
+
   test("without OXNODE_SIGNAL_ACK nothing changes", async () => {
     const root = app(
       [

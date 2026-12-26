@@ -1,7 +1,7 @@
 import { constants } from "node:os";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
-import { exitPlan, SignalGate, usesNodeWatch } from "../../cli/src/run.js";
+import { createSignalAck, exitPlan, SignalGate, usesNodeWatch } from "../../cli/src/run.js";
 
 const gate = (o: { nodeWatch?: boolean; platform?: NodeJS.Platform; terminal?: boolean } = {}) =>
   new SignalGate({
@@ -77,6 +77,19 @@ describe("SignalGate", () => {
     g.onSignal("SIGINT", 0);
     expect(g.onWaitExpired()).toEqual({ action: "forward", as: "SIGINT" });
     expect(g.onWaitExpired()).toEqual({ action: "skip" });
+  });
+});
+
+describe("createSignalAck", () => {
+  test("without a socket, the app does not get the one oxnode was given", () => {
+    // Too long for a socket path. Windows never has a socket.
+    vi.stubEnv("TMPDIR", `/tmp/${"x".repeat(100)}`);
+    try {
+      // The key has to be there, to override the one in `process.env`.
+      expect(Object.entries(createSignalAck().env)).toEqual([["OXNODE_SIGNAL_ACK", undefined]]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

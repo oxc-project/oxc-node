@@ -5,6 +5,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -241,6 +242,21 @@ describe.skipIf(!posix)("signals", () => {
     expect(run.out()).toContain("COUNT 1");
     process.kill(-run.child.pid!, "SIGINT");
     expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
+  });
+
+  test("only the user can write to the ack socket", async () => {
+    // Its own TMPDIR, short enough for a socket path.
+    const tmp = mkdtempSync(join(tmpdir(), "oxq-"));
+    try {
+      const run = oxnode(["no-listener.ts"], { TMPDIR: tmp });
+      await run.waitFor(/READY/);
+      const [socket] = readdirSync(tmp).filter((name) => name.endsWith(".sock"));
+      expect(statSync(join(tmp, socket)).mode & 0o777).toBe(0o600);
+      run.child.kill("SIGTERM");
+      await run.exited;
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   test("Ctrl+\\ leaves no ack socket behind", async () => {

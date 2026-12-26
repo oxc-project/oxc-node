@@ -226,19 +226,32 @@ export function makeMatcher(opts: {
       // this one named by a part. A part names it when it matches it but not just any name:
       // `.storybook`, `{node_modules,src}`, `@(node_modules|src)` do; `*` and `**` never walk
       // into every node_modules.
-      const fits = (dirs: string[], parts: string[], i = 0, j = 0): boolean => {
+      // `failed` holds the pairs of `i` and `j` that did not fit: with several `**`, each is
+      // reached in many ways.
+      const fits = (
+        dirs: string[],
+        parts: string[],
+        i = 0,
+        j = 0,
+        failed = new Set<number>(),
+      ): boolean => {
         if (i === dirs.length) return true;
         const part = parts[j];
         // The last part is for files, unless it is `**`.
         if (part === undefined || (j === parts.length - 1 && part !== "**")) return false;
         const last = i === dirs.length - 1;
         if (part === "**") {
-          return fits(dirs, parts, i, j + 1) || (!last && fits(dirs, parts, i + 1, j));
+          const pair = i * parts.length + j;
+          if (failed.has(pair)) return false;
+          const ok =
+            fits(dirs, parts, i, j + 1, failed) || (!last && fits(dirs, parts, i + 1, j, failed));
+          if (!ok) failed.add(pair);
+          return ok;
         }
         const ok = GLOB_CHARS.test(part)
           ? matchesGlob!(dirs[i], part) && !(last && matchesGlob!("oxnode-any-name", part))
           : part === dirs[i];
-        return ok && fits(dirs, parts, i + 1, j + 1);
+        return ok && fits(dirs, parts, i + 1, j + 1, failed);
       };
       const skipped =
         (name === "node_modules" || name.startsWith(".")) &&
