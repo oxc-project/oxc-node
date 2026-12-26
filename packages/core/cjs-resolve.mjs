@@ -364,9 +364,9 @@ function rememberByFile(importer, request) {
 
 /**
  * The file of the package that the request names, which `find` looks up, when a target of an
- * alias is the folder of that package: the one in `node_modules`
- * (`"*": ["./types/*", "./node_modules/*"]`), or the one that a link there leads to, as in a
- * workspace. The counterpart of `package_at` in `src/lib.rs`.
+ * alias is where the package has that request: in `node_modules`
+ * (`"*": ["./types/*", "./node_modules/*"]`), or in the folder that a link there leads to, as in
+ * a workspace. The counterpart of `package_at` in `src/lib.rs`.
  *
  * @param {string} path
  * @param {string} request
@@ -377,11 +377,30 @@ function packageAt(path, request, find) {
   if (resolvePath(path).endsWith(join(sep, "node_modules", request, "."))) {
     return find();
   }
-  if (!isDirectory(path)) {
+  const folder = packageFolder(path, request) ?? path;
+  if (!isDirectory(folder)) {
     return "";
   }
   const file = find();
-  return file && realpathSync(file).startsWith(join(realpathSync(path), sep)) ? file : "";
+  return file && realpathSync(file).startsWith(join(realpathSync(folder), sep)) ? file : "";
+}
+
+/**
+ * The folder of the package that the request names, if `path` is the request's subpath in it:
+ * `packages/api` for `packages/api/feature` and `api/feature`. The counterpart of
+ * `package_folder` in `src/lib.rs`.
+ *
+ * @param {string} path
+ * @param {string} request
+ * @returns {string | undefined}
+ */
+function packageFolder(path, request) {
+  const subpath = request.split("/").filter(Boolean);
+  const name = subpath.splice(0, request.startsWith("@") ? 2 : 1).join("/");
+  const folder = resolvePath(path, ...subpath.map(() => ".."));
+  return join(folder, ...subpath) === resolvePath(path) && readPackage(folder)?.name === name
+    ? folder
+    : undefined;
 }
 
 /**
@@ -756,19 +775,28 @@ function throughDirectory(request, filename, resolved) {
 }
 
 /**
+ * The contents of a directory's `package.json`, unless there is none, or one that Node.js
+ * rejects.
+ *
+ * @param {string} directory
+ * @returns {{ name?: unknown, main?: unknown } | null | undefined}
+ */
+function readPackage(directory) {
+  try {
+    return JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The file a directory's `package.json` names as its `main`, if it names one.
  *
  * @param {string} directory
  * @returns {string | undefined}
  */
 function directoryMain(directory) {
-  let main;
-  try {
-    main = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")).main;
-  } catch {
-    // No `package.json` there, or one Node.js would have rejected already.
-    return undefined;
-  }
+  const main = readPackage(directory)?.main;
   return typeof main === "string" && main !== "" ? resolvePath(directory, main) : undefined;
 }
 

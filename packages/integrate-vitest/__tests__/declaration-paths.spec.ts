@@ -457,6 +457,53 @@ test.each(
   ]);
 });
 
+// A project's `baseUrl` leads to its own code too, and `web` inherits both.
+test.each(
+  ENTRIES.flatMap((entry): [entry: string, targets: string[]][] => [
+    [entry, ["./api/types/api.d.ts"]],
+    [entry, ["./api/types/api.d.ts", "./api"]],
+  ]),
+)(
+  "%s outside of a project gets none of its code from the targets %j and `baseUrl`",
+  (entry, api) => {
+    const names = ["api", "api/shared"];
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "nodenext" },
+        files: [],
+        references: [{ path: "./tools" }, { path: "./api" }, { path: "./web" }],
+      }),
+      "tools/tsconfig.json": JSON.stringify({ compilerOptions: { composite: true } }),
+      "api/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          composite: true,
+          baseUrl: "..",
+          paths: {
+            api,
+            // Code outside of every project, before the project's own.
+            "api/shared": ["./api/types/api.d.ts", "./shared.ts"],
+          },
+        },
+      }),
+      "web/tsconfig.json": JSON.stringify({ extends: "../api/tsconfig.json" }),
+      "api/types/api.d.ts": DECLARATION,
+      "api/index.ts": 'export const from: string = "api";\n',
+      "api/shared.ts": 'export const from: string = "api";\n',
+      "shared.ts": 'export const from: string = "shared";\n',
+      "node_modules/api/index.js": 'exports.from = "installed";\n',
+      [`tools/${entry}`]: printFrom(entry, names),
+      [`api/${entry}`]: printFrom(entry, names),
+    });
+    const from = (folder: string) =>
+      run(root, join(folder, entry), { OXC_TSCONFIG_PATH: "tsconfig.json" }).split("\n");
+    expect(from("tools")).toEqual(["api: installed", "api/shared: shared"]);
+    expect(from("api")).toEqual(["api: api", "api/shared: shared"]);
+  },
+);
+
 // `paths` apply to the files in their `baseUrl`, but a `require()` has always used the ones of
 // the first project whose directory the importer is in.
 test.each(["main.cts", "main.cjs"])(
@@ -629,6 +676,52 @@ test.each(ENTRIES)("%s finds a package where its folder is among the targets", (
   expect(run(root, entry).split("\n")).toEqual(
     names.map((name) => `${name}: ${name === "partial/hidden" ? "hidden" : "package"}`),
   );
+});
+
+test.each(
+  ENTRIES.flatMap((entry): [entry: string, flags: string][] => [
+    [entry, ""],
+    [entry, "--preserve-symlinks"],
+  ]),
+)("%s loads a subpath of a workspace package by its `exports` %s", (entry, flags) => {
+  const names = ["api/feature", "api/file", "api/local"];
+  const output = { import: "./dist/feature.mjs", require: "./dist/feature.cjs" };
+  const root = esmProject(
+    {
+      paths: {
+        // Not the package's folder, although that is in the same folder.
+        "api/local": ["./types/api.d.ts", "./local"],
+        "*": ["./types/*.d.ts", "./packages/*"],
+      },
+    },
+    {
+      "types/api/feature.d.ts": DECLARATION,
+      "types/api/file.d.ts": DECLARATION,
+      "local/index.ts": 'export const from: string = "local";\n',
+      "packages/api/package.json": JSON.stringify({
+        name: "api",
+        type: "commonjs",
+        exports: Object.fromEntries(names.map((name) => [name.replace("api", "."), output])),
+      }),
+      "packages/api/feature/index.js": 'exports.from = "folder";\n',
+      "packages/api/file.js": 'exports.from = "file";\n',
+      "packages/api/dist/package.json": JSON.stringify({ type: "commonjs" }),
+      "packages/api/dist/feature.mjs": 'export const from = "import";\n',
+      "packages/api/dist/feature.cjs": 'exports.from = "require";\n',
+      [`packages/api/test/${entry}`]: printFrom(entry, names),
+      [entry]: printFrom(entry, names),
+    },
+  );
+  linkFolder(join(root, "packages", "api"), join(root, "node_modules", "api"));
+  const from = entry.endsWith(".mts") ? "import" : "require";
+  // The package finds itself without the link.
+  for (const importer of [entry, `packages/api/test/${entry}`]) {
+    expect(run(root, importer, { NODE_OPTIONS: flags }).split("\n")).toEqual([
+      `api/feature: ${from}`,
+      `api/file: ${from}`,
+      "api/local: local",
+    ]);
+  }
 });
 
 /** The code of a file beside `entry` that wraps the package `wrapped`. */

@@ -163,7 +163,7 @@ enum TsconfigSource {
     /// somebody who names a config file explicitly does not want a different
     /// one silently substituted.
     ///
-    /// The projects are the ones it references that have aliases, and the config itself.
+    /// The projects are the ones it references, and the config itself.
     Manual(Option<Arc<TsConfig>>, Vec<AliasProjects>),
     /// No config was requested explicitly, so each file gets the nearest
     /// ancestor `tsconfig.json` that actually claims it.
@@ -190,7 +190,7 @@ enum Nearest {
     Unusable,
 }
 
-/// The projects that share their `paths`, for [`TsconfigSource::alias_project`].
+/// The projects that share their `paths`, or have none, for [`TsconfigSource::alias_project`].
 struct AliasProjects {
     /// Never empty.
     tsconfigs: Vec<Arc<TsConfig>>,
@@ -228,7 +228,6 @@ impl AliasProjects {
     }
 
     fn new(tsconfig: &Arc<TsConfig>) -> Option<Self> {
-        tsconfig.compiler_options.paths.as_ref()?;
         // Mapping a request reads nothing else.
         let mut aliases = TsConfig::default();
         aliases.compiler_options = tsconfig.compiler_options.clone();
@@ -338,46 +337,73 @@ impl TsconfigSource {
     }
 
     /// The project of an explicitly named config whose `paths` alias maps a bare request from
-    /// a file in `directory`, if any. A config found by discovery is already the project that
-    /// claims the file.
+    /// a file in `directory`, if any, with the [`mapped_files`] that are for that file. A
+    /// config found by discovery is already the project that claims the file.
     ///
     /// `oxc_resolver` takes the alias of the nearest project the config references that has
     /// one, for the files the project's `paths` apply to, then the config's own. It does not
     /// say which project that was, so this repeats its search
     /// (`TsConfig::resolve_references_then_self_paths`). It looks only at the directory that
     /// `paths` are relative to, though, which projects share when they inherit them. This one
-    /// prefers the project that the file is in, and leaves out one that the file is not in when
-    /// the alias leads to that project's own code.
-    fn alias_project(&self, directory: &Path, specifier: &str) -> Option<&TsConfig> {
+    /// prefers the project that the file is in. The files of any other project end before the
+    /// first one that is [foreign](Self::is_foreign), and such a project is left out if it has
+    /// no code before that.
+    fn alias_project(
+        &self,
+        resolver: &Resolver,
+        directory: &Path,
+        specifier: &str,
+    ) -> Option<(&TsConfig, Vec<PathBuf>)> {
         let Self::Manual(Some(itself), projects) = self else {
             return None;
         };
         let is_itself = |tsconfig: &TsConfig| ptr::eq(tsconfig, itself.as_ref());
-        projects
+        let mut with_alias = projects
             .iter()
-            .flat_map(|projects| {
+            .filter(|projects| {
                 // The config's own `paths` apply to every file.
-                let applies = directory.starts_with(&projects.paths_base)
-                    || is_itself(&projects.tsconfigs[0]);
-                let files = if applies {
-                    projects.aliases.resolve_path_alias_or_base_url(specifier)
-                } else {
-                    Vec::new()
-                };
-                projects.tsconfigs.iter().map(AsRef::as_ref).filter(move |tsconfig| {
-                    let own = tsconfig.directory();
-                    let is_own_code =
-                        |file: &PathBuf| file.starts_with(own) && !is_declaration_file(file);
-                    !files.is_empty()
-                        && (is_itself(tsconfig)
-                            || directory.starts_with(own)
-                            || !files.iter().any(is_own_code))
-                })
+                (directory.starts_with(&projects.paths_base) || is_itself(&projects.tsconfigs[0]))
+                    && !projects.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
             })
-            // The first of the ones that are equally near, and the config itself last.
-            .min_by_key(|tsconfig| {
-                Reverse(depth_above(tsconfig, directory).filter(|_| !is_itself(tsconfig)))
-            })
+            .flat_map(|projects| projects.tsconfigs.iter().map(AsRef::as_ref))
+            .collect::<Vec<&TsConfig>>();
+        // The nearest one first, and the config itself last.
+        with_alias.sort_by_key(|tsconfig| {
+            Reverse(depth_above(tsconfig, directory).filter(|_| !is_itself(tsconfig)))
+        });
+        let mut tried = ResolverContext::default();
+        let found = with_alias.into_iter().find_map(|project| {
+            let mut files = mapped_files(project, specifier);
+            if is_itself(project) || depth_above(project, directory).is_some() {
+                return Some((project, files));
+            }
+            let mut has_code = false;
+            let foreign = files.iter().position(|file| {
+                let code = resolve_mapped(resolver, itself, directory, file, &mut tried)
+                    .filter(|found| can_load(found.path()));
+                // A package in `node_modules` can be a link to a project.
+                let is_foreign = !in_node_modules(file)
+                    && code.as_ref().is_some_and(|code| self.is_foreign(code.path(), directory));
+                has_code |= code.is_some() && !is_foreign;
+                is_foreign
+            });
+            if let Some(foreign) = foreign {
+                files.truncate(foreign);
+            }
+            (foreign.is_none() || has_code).then_some((project, files))
+        });
+        report_missing(&tried);
+        found
+    }
+
+    /// Whether the file is in the folder of a project that `directory` is not in.
+    fn is_foreign(&self, file: &Path, directory: &Path) -> bool {
+        let Self::Manual(_, projects) = self else {
+            return false;
+        };
+        projects.iter().flat_map(|projects| &projects.tsconfigs).any(|project| {
+            file.starts_with(project.directory()) && !directory.starts_with(project.directory())
+        })
     }
 
     /// Ask the resolver which `tsconfig.json` claims `path`.
@@ -2698,24 +2724,43 @@ fn mapped_files(tsconfig: &TsConfig, specifier: &str) -> Vec<PathBuf> {
 }
 
 /// The package that the request names, which `find` looks up, when one of the [`mapped_files`]
-/// is its folder: the one in `node_modules` (`"*": ["./types/*", "./node_modules/*"]`), or the
-/// one that a link there leads to, as in a workspace. The counterpart of `packageAt` in
-/// `packages/core/cjs-resolve.mjs`.
+/// is where it has that request: in `node_modules` (`"*": ["./types/*", "./node_modules/*"]`),
+/// or in the folder that a link there leads to, as in a workspace. The counterpart of
+/// `packageAt` in `packages/core/cjs-resolve.mjs`.
 fn package_at<'a>(
     file: &Path,
     specifier: &str,
     find: impl FnOnce() -> Option<&'a Resolution>,
 ) -> Option<&'a Resolution> {
-    let in_node_modules = file.ends_with(Path::new("node_modules").join(specifier));
-    if !in_node_modules && !file.is_dir() {
+    if file.ends_with(Path::new("node_modules").join(specifier)) {
+        return find();
+    }
+    let folder = package_folder(file, specifier).unwrap_or(file);
+    if !folder.is_dir() {
         return None;
     }
     find().filter(|package| {
-        in_node_modules
-            || file.canonicalize().is_ok_and(|directory| {
-                package.path().canonicalize().is_ok_and(|file| file.starts_with(directory))
-            })
+        folder.canonicalize().is_ok_and(|folder| {
+            package.path().canonicalize().is_ok_and(|file| file.starts_with(folder))
+        })
     })
+}
+
+/// The folder of the package that the request names, if `file` is the request's subpath in it:
+/// `packages/api` for `packages/api/feature` and `api/feature`. The package's `exports` can lead
+/// to any file in there. Its `package.json` has to have the name, as `./feature` in the folder
+/// around the packages is not in one.
+fn package_folder<'a>(file: &'a Path, specifier: &str) -> Option<&'a Path> {
+    let name_length = if specifier.starts_with('@') { 2 } else { 1 };
+    let mut subpath = Path::new(specifier).components();
+    let name = subpath.by_ref().take(name_length).collect::<PathBuf>();
+    let folder = file.ancestors().nth(subpath.clone().count())?;
+    if folder.join(subpath.as_path()) != file {
+        return None;
+    }
+    let json = fs::read(folder.join("package.json")).ok()?;
+    let json = serde_json::from_slice::<serde_json::Value>(&json).ok()?;
+    (json.get("name")?.as_str().map(Path::new) == Some(&name)).then_some(folder)
 }
 
 /// The request that [`mapped_to`] maps to a file. No package has such a name, so the resolver
@@ -2729,6 +2774,18 @@ fn mapped_to(tsconfig: &TsConfig, file: PathBuf) -> TsConfig {
     let paths = CompilerOptionsPathsMap::from_iter([(MAPPED_FILE.to_owned(), vec![file])]);
     copy.compiler_options.paths = Some(Arc::new(paths));
     copy
+}
+
+/// What the resolver finds for a mapped file.
+fn resolve_mapped(
+    resolver: &Resolver,
+    tsconfig: &TsConfig,
+    directory: &Path,
+    file: &Path,
+    tried: &mut ResolverContext,
+) -> Option<Resolution> {
+    let tsconfig = mapped_to(tsconfig, file.to_path_buf());
+    resolver.resolve_with_context(directory, MAPPED_FILE, Some(&tsconfig), tried).ok()
 }
 
 /// A copy of the config that maps no request to a file. The resolver keeps `customConditions`
@@ -4922,10 +4979,11 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
         return candidates;
     }
     let directory = parent.parent().unwrap_or(parent);
-    let Some(alias_project) = tsconfig_source.alias_project(directory, specifier) else {
+    let Some((alias_project, others)) =
+        tsconfig_source.alias_project(resolver, directory, specifier)
+    else {
         return candidates;
     };
-    let others = mapped_files(alias_project, specifier);
     // The same project, or one that inherits the same `paths`, has nothing to add.
     if others == candidates {
         return candidates;
@@ -4936,11 +4994,8 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
     // Only the resolver can tell which target leads to them: with `moduleSuffixes`,
     // `./types/pkg.d.ts` can be `pkg.native.d.ts`, and a folder can name them as its `main`.
     let types = candidates.iter().position(|file| {
-        let tsconfig = mapped_to(&tsconfig, file.clone());
-        let context = &mut ResolverContext::default();
-        resolver
-            .resolve_with_context(directory, MAPPED_FILE, Some(&tsconfig), context)
-            .is_ok_and(|found| is_declaration_file(found.path()))
+        resolve_mapped(resolver, &tsconfig, directory, file, &mut ResolverContext::default())
+            .is_some_and(|found| is_declaration_file(found.path()))
     });
     if let Some(types) = types {
         let mut rest = candidates.split_off(types + 1);
@@ -5276,8 +5331,10 @@ fn resolve_request<'env>(
         let package = LazyCell::new(|| find_code(resolver_specifier, &without_aliases(&tsconfig)));
         // One file at a time, so that one that fails to resolve does not keep the next from
         // being tried. The `baseUrl` is the one of the project that has the alias.
-        let project = tsconfig_source.alias_project(directory, alias).unwrap_or(&tsconfig);
-        let code = mapped_files(project, alias)
+        let files = tsconfig_source
+            .alias_project(resolver, directory, alias)
+            .map_or_else(|| mapped_files(&tsconfig, alias), |(_, files)| files);
+        let code = files
             .into_iter()
             .find_map(|file| {
                 // A package is loaded by its `exports`, also when a target names its folder.
