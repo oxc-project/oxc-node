@@ -38,14 +38,9 @@ const LOWERS =
       : MAJOR >= 25;
 
 // The releases where a compiled file starts with `src/linking_require.js`.
-const CANNOT_LINK =
-  LOWERS && (MAJOR === 22 || (MAJOR === 24 && MINOR < 12) || (MAJOR === 25 && MINOR < 2));
-// Node.js 24.12 to 24.17 and 25.2 to 26.1 can link an ES module there, but run the text on the
-// disk of a CommonJS file that a compiled file requires, with its type syntax.
-const RUNS_TYPES =
-  (MAJOR === 24 && MINOR >= 12 && MINOR < 18) ||
-  (MAJOR === 25 && MINOR >= 2) ||
-  (MAJOR === 26 && MINOR < 2);
+const WRAPS_REQUIRE =
+  LOWERS &&
+  (MAJOR < 24 || (MAJOR === 24 && MINOR < 18) || MAJOR === 25 || (MAJOR === 26 && MINOR < 2));
 
 function fixture(
   files: Record<string, string>,
@@ -606,7 +601,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   // The load hook leaves these to the CommonJS loader, so their type syntax is still there.
-  test.skipIf(RUNS_TYPES).each(["./main.ts", "./main.mts"])(
+  test.each(["./main.ts", "./main.mts"])(
     "compiles a TypeScript file without ES module syntax from %s",
     (entry) => {
       const root = fixture({
@@ -627,7 +622,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     },
   );
 
-  test.skipIf(RUNS_TYPES)("lets a hook replace a TypeScript file without ES module syntax", () => {
+  test("lets a hook replace a TypeScript file without ES module syntax", () => {
     const root = fixture({
       "hooks.mjs":
         'import { register } from "node:module";\nregister("./hooks-impl.mjs", import.meta.url);\n',
@@ -698,7 +693,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   // Elsewhere, Node.js keeps the module job of such a file.
-  test.skipIf(!CANNOT_LINK)("loads such a file again after an error and after a delete", () => {
+  test.skipIf(!WRAPS_REQUIRE)("loads such a file again after an error and after a delete", () => {
     const root = fixture({
       ...LOG_LOADS,
       "shared.ts":
@@ -717,41 +712,34 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     );
   });
 
-  test.skipIf(RUNS_TYPES)(
-    "runs a synchronous load hook once for a TypeScript file without ES module syntax",
-    () => {
-      const root = fixture({
-        "hooks.cjs":
-          'require("node:module").registerHooks({\n  load(url, context, nextLoad) {\n' +
-          '    if (/\\/(?:shared|dep)\\.c?ts$/.test(url)) console.log("load", url.split("/").pop());\n' +
-          "    return nextLoad(url, context);\n  },\n});\n",
-        "dep.cts": 'const dep: string = "dep";\nmodule.exports = { dep };\n',
-        "shared.ts":
-          'const { dep } = require("./dep.cts");\nconst name: string = `shared ${dep}`;\nmodule.exports = { name };\n',
-        "app.ts": 'import shared from "./shared";\nexport const app = (shared as any).name;\n',
-        "main.ts":
-          'import "./hooks.cjs";\nimport { app } from "./app";\nconsole.log("app:", app);\n',
-      });
-      expect(run(root, "./main.ts")).toContain("load shared.ts\nload dep.cts\napp: shared dep\n");
-    },
-  );
+  test("runs a synchronous load hook once for a TypeScript file without ES module syntax", () => {
+    const root = fixture({
+      "hooks.cjs":
+        'require("node:module").registerHooks({\n  load(url, context, nextLoad) {\n' +
+        '    if (/\\/(?:shared|dep)\\.c?ts$/.test(url)) console.log("load", url.split("/").pop());\n' +
+        "    return nextLoad(url, context);\n  },\n});\n",
+      "dep.cts": 'const dep: string = "dep";\nmodule.exports = { dep };\n',
+      "shared.ts":
+        'const { dep } = require("./dep.cts");\nconst name: string = `shared ${dep}`;\nmodule.exports = { name };\n',
+      "app.ts": 'import shared from "./shared";\nexport const app = (shared as any).name;\n',
+      "main.ts": 'import "./hooks.cjs";\nimport { app } from "./app";\nconsole.log("app:", app);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("load shared.ts\nload dep.cts\napp: shared dep\n");
+  });
 
-  test.skipIf(RUNS_TYPES)(
-    "keeps a TypeScript file without ES module syntax for a later `import()`",
-    () => {
-      const root = fixture({
-        "shared.ts":
-          'const name: string = "shared";\nconsole.log("run shared");\nmodule.exports = { name };\n',
-        "main.ts":
-          'import { registerHooks } from "node:module";\nimport shared from "./shared";\n' +
-          "const hook = registerHooks({ load: (url, context, nextLoad) => nextLoad(url, context) });\n" +
-          'import("./shared.ts")\n' +
-          '  .then((ns: any) => console.log("same:", ns.default === shared, ns.name))\n' +
-          "  .finally(() => hook.deregister());\n",
-      });
-      expect(run(root, "./main.ts")).toContain("run shared\nsame: true shared\n");
-    },
-  );
+  test("keeps a TypeScript file without ES module syntax for a later `import()`", () => {
+    const root = fixture({
+      "shared.ts":
+        'const name: string = "shared";\nconsole.log("run shared");\nmodule.exports = { name };\n',
+      "main.ts":
+        'import { registerHooks } from "node:module";\nimport shared from "./shared";\n' +
+        "const hook = registerHooks({ load: (url, context, nextLoad) => nextLoad(url, context) });\n" +
+        'import("./shared.ts")\n' +
+        '  .then((ns: any) => console.log("same:", ns.default === shared, ns.name))\n' +
+        "  .finally(() => hook.deregister());\n",
+    });
+    expect(run(root, "./main.ts")).toContain("run shared\nsame: true shared\n");
+  });
 
   test("lets a patched `Module._resolveFilename` load a file for the importer", () => {
     const root = fixture({
@@ -772,7 +760,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--require", "./patch.cjs"])).toContain("app: 2,one,two\n");
   });
 
-  test.skipIf(RUNS_TYPES)("gives a patched `Module._load` the modules that it asks for", () => {
+  test("gives a patched `Module._load` the modules that it asks for", () => {
     const root = fixture({
       "patch.cjs":
         'const Module = require("node:module");\nconst { _load } = Module;\n' +
@@ -788,7 +776,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--require", "./patch.cjs"])).toContain("app: shared,fx\n");
   });
 
-  test.skipIf(RUNS_TYPES)("reads a file that replaces `fs.readFileSync` before it runs", () => {
+  test("reads a file that replaces `fs.readFileSync` before it runs", () => {
     const root = fixture({
       "setup.ts":
         'const fs = require("node:fs");\nconst original: any = fs.readFileSync;\n' +
@@ -827,23 +815,20 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toContain("name: client\n");
   });
 
-  test.skipIf(RUNS_TYPES)(
-    "leaves the prototype of `module.exports` alone in an import cycle",
-    () => {
-      const root = fixture({
-        "app.ts":
-          'import { sep } from "node:path";\nmodule.exports = { name: `app${sep.length}` };\n' +
-          'module.exports.legacy = require("./legacy.cjs").text;\n',
-        "legacy.cts":
-          'import app = require("./app");\nconst text: string = `legacy ${app.name}`;\nexport = { text };\n',
-        "main.ts":
-          'import app from "./app";\n' +
-          'console.log("plain:", Object.getPrototypeOf(app) === Object.prototype, JSON.stringify(app));\n',
-      });
-      // Some Node.js releases run `app.ts` twice here, so its `legacy` differs.
-      expect(run(root, "./main.ts")).toContain('plain: true {"name":"app1"');
-    },
-  );
+  test("leaves the prototype of `module.exports` alone in an import cycle", () => {
+    const root = fixture({
+      "app.ts":
+        'import { sep } from "node:path";\nmodule.exports = { name: `app${sep.length}` };\n' +
+        'module.exports.legacy = require("./legacy.cjs").text;\n',
+      "legacy.cts":
+        'import app = require("./app");\nconst text: string = `legacy ${app.name}`;\nexport = { text };\n',
+      "main.ts":
+        'import app from "./app";\n' +
+        'console.log("plain:", Object.getPrototypeOf(app) === Object.prototype, JSON.stringify(app));\n',
+    });
+    // Some Node.js releases run `app.ts` twice here, so its `legacy` differs.
+    expect(run(root, "./main.ts")).toContain('plain: true {"name":"app1"');
+  });
 
   test("runs a JavaScript file once in a cycle through a file without ES module syntax", () => {
     const root = fixture({
@@ -901,18 +886,15 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toMatch(/^first: no key\nlater: (?:no key|version 1\.0)\n$/);
   });
 
-  test.skipIf(RUNS_TYPES)(
-    "loads a file without ES module syntax in a file that declares global names",
-    () => {
-      const root = fixture({
-        "plain.ts": "const value: number = 1;\nmodule.exports = { value };\n",
-        "main.ts":
-          'import plain from "./plain";\nclass Set {}\nclass Error {}\nconst Infinity = 2;\n' +
-          'console.log("main:", plain.value, new Set() instanceof Set, new Error() instanceof Error, Infinity);\n',
-      });
-      expect(run(root, "./main.ts")).toBe("main: 1 true true 2\n");
-    },
-  );
+  test("loads a file without ES module syntax in a file that declares global names", () => {
+    const root = fixture({
+      "plain.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+      "main.ts":
+        'import plain from "./plain";\nclass Set {}\nclass Error {}\nconst Infinity = 2;\n' +
+        'console.log("main:", plain.value, new Set() instanceof Set, new Error() instanceof Error, Infinity);\n',
+    });
+    expect(run(root, "./main.ts")).toBe("main: 1 true true 2\n");
+  });
 
   test("reports a cycle of ES modules to the file that closes it", () => {
     const root = fixture({

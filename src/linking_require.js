@@ -1,19 +1,22 @@
 // `lower_runner_to_commonjs` puts this at the start of a file that the load hook compiles to
-// CommonJS, where Node.js gives the file a `require()` that cannot link an ES module that has
-// imports (`REQUIRE_CANNOT_LINK`). It is the only `require()` without a `cache`.
+// CommonJS, where Node.js gives the file a `require()` of its own (`REQUIRE_READS_DISK`). It is
+// the only `require()` without a `cache`.
 //
-// That `require()` keeps a module that it failed to link, so nothing can load the module
-// afterwards. A hook therefore reads each ES module first, and stops the load of one that has a
-// static import. The CommonJS loader can link: it runs an ES module whose only import is the
-// stopped one, by its URL. This `require()` then finds it linked.
+// It runs the text on the disk of a file that the load hook leaves to the CommonJS loader, so
+// the CommonJS loader gets the TypeScript ones. This is only for the requests of the file itself.
+// Node.js still runs that text for a JavaScript file or an ES module that it loads and that
+// requires a TypeScript one.
 //
-// It also runs the text on the disk of a file that the load hook leaves to the CommonJS loader,
-// so the CommonJS loader gets the TypeScript ones.
+// On some of these releases it also cannot link an ES module that has imports (`CANNOT_LINK`),
+// and it keeps a module that it failed to link, so nothing can load the module afterwards. There,
+// a hook reads each ES module first, and stops the load of one that has a static import. The
+// CommonJS loader can link: it runs an ES module whose only import is the stopped one, by its
+// URL. This `require()` then finds it linked.
 //
 // The code of the file can declare any name but those in `COMMONJS_RESERVED`, so this uses
 // another global only in a `try`.
 if (!require.cache) {
-  require = ((load, Module) => {
+  require = ((load, Module, cannotLink) => {
     // For all files. The first file gets the built-in modules, before the program can replace
     // `process`, and not in a hook, which a request for one would call again.
     const key = Symbol.for("@oxc-node/core:linking-require");
@@ -288,7 +291,7 @@ if (!require.cache) {
               if (cached?.loaded) {
                 throw hooks;
               }
-            } else if (/^module\b/.test(result.format) && mayImport(result.source)) {
+            } else if (cannotLink && /^module\b/.test(result.format) && mayImport(result.source)) {
               loaded = () => result;
               throw hooks;
             } else if (
@@ -360,5 +363,5 @@ if (!require.cache) {
       }
     };
     return Object.assign(linkingRequire, load);
-  })(require, module.constructor);
+  })(require, module.constructor, CANNOT_LINK);
 }
