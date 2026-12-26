@@ -89,10 +89,17 @@ test("require() of an ES module with top-level await is ERR_REQUIRE_ASYNC_MODULE
   );
 });
 
-test("a CommonJS file's top-level await is not reported as an ES module's", () => {
+test.each([
+  ["no module syntax", ""],
+  [
+    "import = and a type-only import",
+    'import type { T } from "./types";\nimport fs = require("node:fs");\nfs.existsSync("." as T);\n',
+  ],
+])("top-level await in a CommonJS file with %s is not reported as an ES module's", (_, code) => {
   const root = fixture({
     "package.json": JSON.stringify({ private: true, type: "commonjs" }),
-    "dep.ts": "await Promise.resolve();\nconst v: string = 'cjs';\n",
+    "types.ts": "export type T = string;\n",
+    "dep.ts": `${code}await Promise.resolve();\nconst v: string = "cjs";\n`,
     "main.cts":
       "try { require('./dep.ts'); } catch (error) { console.log((error as { code: string }).code); }\n",
   });

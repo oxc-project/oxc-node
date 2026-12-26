@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -171,6 +171,381 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         'console.log("format:", typeof require === "undefined" ? "module" : "commonjs", url);\n',
     });
     expect(run(root, "./main.ts")).toContain("format: commonjs meta.ts\n");
+  });
+
+  // Node.js 22.22.3 and later, and 24.8 to 24.11, give source from a load hook a
+  // `require()` that cannot link an ES module with imports.
+  const ESM_WITH_IMPORTS = {
+    "lib.mjs": 'import { dep } from "./dep.mjs";\nexport const lib = `lib ${dep}`;\n',
+    "dep.mjs": 'export const dep = "dep";\n',
+    "node_modules/esm-pkg/package.json": JSON.stringify({
+      name: "esm-pkg",
+      type: "module",
+      exports: "./index.js",
+    }),
+    "node_modules/esm-pkg/index.js":
+      'import { name } from "./lib/name.js";\nexport { name };\nexport default "default";\n',
+    "node_modules/esm-pkg/lib/name.js": 'export const name = "esm-pkg";\n',
+  };
+  // For a test that compares all of the output: the WASI binding prints a warning.
+  const NO_WARNINGS = ["--no-warnings"];
+
+  test("loads one that has imports of its own", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "helper.ts":
+        'import fallback, { name } from "esm-pkg";\n' +
+        "export const helper = `${name} ${fallback}`;\n",
+      "main.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        'import { helper } from "./helper";\n' +
+        'console.log("loaded:", lib, helper, require.main === module);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("loaded: lib dep esm-pkg default true\n");
+  });
+
+  test("keeps its named exports for an ES module that imports it", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "compiled.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        "export const value: string = lib;\n" +
+        "export function twice(): string {\n  return value + value;\n}\n",
+      "main.mts":
+        'import { twice, value } from "./compiled.ts";\n' +
+        'console.log("loaded:", value, twice());\n',
+    });
+    expect(run(root, "./main.mts")).toContain("loaded: lib dep lib deplib dep\n");
+  });
+
+  test.each(["./a.ts", "./main.mts"])("runs once in an import cycle from %s", (entry) => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "a.ts":
+        'import { b } from "./b";\n' +
+        'import { lib } from "./lib.mjs";\n' +
+        'console.log("run a");\n' +
+        "export function a(): string {\n  return lib;\n}\n" +
+        "export const start = (): string => b();\n" +
+        "setImmediate(() => console.log(`started: ${start()}`));\n",
+      "b.ts":
+        'import { a } from "./a";\n' +
+        'import { name } from "esm-pkg";\n' +
+        'console.log("run b");\n' +
+        "export function b(): string {\n  return `${name} ${a()}`;\n}\n",
+      "main.mts": 'import "./a.ts";\nimport "./b.ts";\n',
+    });
+    expect(run(root, entry, NO_WARNINGS)).toBe("run b\nrun a\nstarted: esm-pkg lib dep\n");
+  });
+
+  test("keeps its source positions for an ES module that imports it", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "compiled.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        "type Options = { name: string };\n" +
+        "export function where(o: Options, p: Record<string, number> = {}): string {\n" +
+        "  const name: string = o.name; return `${lib} ${name} ${new Error(String(p)).stack}`;\n" +
+        "}\n",
+      "main.mts": 'import { where } from "./compiled.ts";\nconsole.log(where({ name: "at" }));\n',
+    });
+    const output = run(root, "./main.mts");
+    expect(output).toContain("lib dep at Error");
+    // The synchronous hooks compile it twice, and the second time loses the column.
+    expect(output).toContain(SYNC_HOOKS ? "compiled.ts:4:" : "compiled.ts:4:57)");
+  });
+
+  test("runs again after it failed, as Node.js runs a CommonJS module", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "compiled.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        "export const before = lib;\n" +
+        'if (!process.env.READY) throw new Error("not ready");\n' +
+        "export const after = lib;\n",
+      "main.cts":
+        'import("./compiled.ts").catch((error: Error) => {\n' +
+        '  console.log("failed:", error.message);\n' +
+        '  process.env.READY = "1";\n' +
+        '  console.log("after:", require("./compiled").after);\n' +
+        "});\n",
+    });
+    expect(run(root, "./main.cts", NO_WARNINGS)).toBe("failed: not ready\nafter: lib dep\n");
+  });
+
+  test("gives each file that imports it the same namespace", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "helper.ts": 'import * as pkg from "esm-pkg";\nexport const helper = pkg;\n',
+      "main.ts":
+        'import * as pkg from "esm-pkg";\n' +
+        'import { helper } from "./helper";\n' +
+        'console.log("same:", pkg === helper, pkg.default);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("same: true default\n");
+  });
+
+  test.each([
+    ["without imports", "export const value = 'mock';"],
+    ["with an import", "import { dep } from './dep.mjs'; export const value = `mock ${dep}`;"],
+  ])("takes the source %s that an earlier `module.register()` hook returns", (_, source) => {
+    const root = fixture({
+      "value.mjs": 'import "./dep.mjs";\nexport const value = "disk";\n',
+      "dep.mjs": 'export const dep = "dep";\n',
+      "value.cjs": 'exports.value = "CommonJS";\n',
+      "hook.mjs":
+        "export async function load(url, context, nextLoad) {\n" +
+        '  if (url.endsWith("/value.mjs")) {\n' +
+        `    return { format: "module", source: ${JSON.stringify(source)}, shortCircuit: true };\n` +
+        "  }\n" +
+        "  return nextLoad(url, context);\n" +
+        "}\n",
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
+      "main.ts":
+        'import { value } from "./value.mjs";\n' +
+        'import * as commonjs from "./value.cjs";\n' +
+        'console.log("values:", value, commonjs.value);\n',
+    });
+    expect(run(root, "./main.ts", ["--import", "./setup.mjs"])).toMatch(
+      /^values: mock( dep)? CommonJS$/m,
+    );
+  });
+
+  // As a mock or a cache buster does. The word "from" alone does not make it import.
+  test.each([
+    ["without imports", ""],
+    ["with an import", "import './child.mjs';"],
+  ])("keeps the URL that a hook gives a module %s", (_, imports) => {
+    const root = fixture({
+      "dep.mjs": 'export const value = "disk";\n',
+      "child.mjs": "globalThis.child = true;\n",
+      "hook.mjs":
+        "export async function resolve(specifier, context, nextResolve) {\n" +
+        "  const resolved = await nextResolve(specifier, context);\n" +
+        '  if (!specifier.endsWith("/dep.mjs")) return resolved;\n' +
+        '  const importer = context.parentURL.endsWith("/main.ts") ? "main" : "helper";\n' +
+        "  return { ...resolved, url: `${resolved.url}?for=${importer}` };\n" +
+        "}\n" +
+        "export async function load(url, context, nextLoad) {\n" +
+        '  if (!url.includes("/dep.mjs?for=")) return nextLoad(url, context);\n' +
+        "  const source =\n" +
+        `    ${JSON.stringify(imports)} +\n` +
+        '    "export const value = Array.from([import.meta.url.split(`/`).pop()]);" +\n' +
+        '    "globalThis.runs = (globalThis.runs ?? 0) + 1;";\n' +
+        '  return { format: "module", source, shortCircuit: true };\n' +
+        "}\n",
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
+      "helper.ts": 'import { value } from "./dep.mjs";\nexport const other = value;\n',
+      "main.ts":
+        'import { value } from "./dep.mjs";\n' +
+        'import { other } from "./helper";\n' +
+        'console.log("urls:", ...value, ...other);\n' +
+        'import("./dep.mjs").then((dep) =>\n' +
+        '  console.log("import():", dep.value === value, (globalThis as any).runs),\n' +
+        ");\n",
+    });
+    const output = run(root, "./main.ts", ["--import", "./setup.mjs"]);
+    expect(output).toContain("urls: dep.mjs?for=main dep.mjs?for=helper\n");
+    expect(output).toContain("import(): true 2\n");
+  });
+
+  test("runs each file once, after one call of an earlier `module.register()` hook", () => {
+    const files = ["lib.mjs", "dep.mjs", "leaf.mjs", "file.cjs", "pkg.js"];
+    const ran = (file: string) => `(globalThis.runs ??= []).push("${file}");\n`;
+    const root = fixture({
+      "lib.mjs": `import { dep } from "./dep.mjs";\nexport const lib = dep;\n${ran("lib.mjs")}`,
+      "dep.mjs": `export const dep = "dep";\n${ran("dep.mjs")}`,
+      "leaf.mjs": `export const leaf = "leaf";\n${ran("leaf.mjs")}`,
+      "file.cjs": `exports.file = "file";\n${ran("file.cjs")}`,
+      "node_modules/pkg/package.json": '{ "name": "pkg", "main": "pkg.js" }',
+      "node_modules/pkg/pkg.js": `exports.pkg = "pkg";\n${ran("pkg.js")}`,
+      "hook.mjs":
+        'import { appendFileSync } from "node:fs";\n' +
+        "export async function load(url, context, nextLoad) {\n" +
+        '  appendFileSync("events.log", `${url}\\n`);\n' +
+        "  return nextLoad(url, context);\n" +
+        "}\n",
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
+      "main.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        'import { leaf } from "./leaf.mjs";\n' +
+        'import { file } from "./file.cjs";\n' +
+        'import { pkg } from "pkg";\n' +
+        'console.log("loaded:", lib, leaf, file, pkg);\n' +
+        'console.log("ran:", (globalThis as any).runs.join(" "));\n',
+    });
+    const output = run(root, "./main.ts", ["--import", "./setup.mjs"]);
+    expect(output).toContain("loaded: dep leaf file pkg\n");
+    expect(output).toContain("ran: dep.mjs lib.mjs leaf.mjs file.cjs pkg.js\n");
+    const loads = readFileSync(join(root, "events.log"), "utf8").split("\n");
+    expect(
+      files.map((file) => [file, loads.filter((url) => url.endsWith(`/${file}`)).length]),
+    ).toEqual(files.map((file) => [file, 1]));
+  });
+
+  // Node.js has the CommonJS file linked before the compiled file asks for it, and runs it
+  // in that `require()`.
+  test("runs a CommonJS file that an ES module linked and that loads more files", () => {
+    const root = fixture({
+      "package.cjs": 'exports.value = "CommonJS";\n',
+      "module.mjs": 'import pkg from "./package.cjs";\nexport const value = pkg.value;\n',
+      "linked.cjs": 'exports.value = require("./module.mjs").value;\n',
+      "compiled.ts": 'import { value } from "./linked.cjs";\nexport const compiled = value;\n',
+      "main.mts":
+        'import { compiled } from "./compiled.ts";\n' +
+        'import { value } from "./linked.cjs";\n' +
+        'console.log("values:", compiled, value);\n',
+    });
+    expect(run(root, "./main.mts")).toContain("values: CommonJS CommonJS\n");
+  });
+
+  // The CommonJS loader runs `inner.ts`, because it links the ES module.
+  test("gets a JSON file that a compiled file below an ES module read first", () => {
+    const root = fixture({
+      "config.json": '{ "name": "config" }',
+      "inner.ts": 'import config from "./config.json";\nexport const inner = config;\n',
+      "lib.mjs": 'export { inner } from "./inner.ts";\n',
+      "main.ts":
+        'import { inner } from "./lib.mjs";\n' +
+        'import config from "./config.json";\n' +
+        'console.log("JSON:", config.name, config === inner);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("JSON: config true\n");
+  });
+
+  test("gets the module that it asks for when a hook loads another one", () => {
+    const root = fixture({
+      "value.mjs": 'import { sep } from "node:path";\nexport const name = `value ${typeof sep}`;\n',
+      "helper.mjs":
+        'import { sep } from "node:path";\nexport const name = `helper ${typeof sep}`;\n',
+      "setup.mjs":
+        'import { createRequire, registerHooks } from "node:module";\n' +
+        "const require = createRequire(import.meta.url);\n" +
+        "let helper;\n" +
+        "registerHooks({\n" +
+        "  resolve(specifier, context, nextResolve) {\n" +
+        '    if (specifier.endsWith("/value.mjs")) helper ??= require("./helper.mjs");\n' +
+        "    return nextResolve(specifier, context);\n" +
+        "  },\n" +
+        "});\n" +
+        'process.on("exit", () => console.log("helper:", helper.name));\n',
+      "main.ts": 'import { name } from "./value.mjs";\nconsole.log("name:", name);\n',
+    });
+    const output = run(root, "./main.ts", ["--import", "./setup.mjs"]);
+    expect(output).toContain("name: value string\nhelper: helper string\n");
+  });
+
+  // The process ends with a fatal error if the `require()` runs the module a second time.
+  test("throws for a require() of an ES module that still runs", () => {
+    const root = fixture({
+      "registry.ts":
+        'const load = () => require("./plugin.mjs");\n' +
+        "export const add = () => {\n" +
+        "  try {\n    load();\n  } catch (error) {\n" +
+        "    return (error as { code: string }).code;\n  }\n};\n",
+      "plugin.mjs": 'import { add } from "./registry.ts";\nexport const plugin = add();\n',
+      "main.ts":
+        'import { add } from "./registry";\n' +
+        'import { plugin } from "./plugin.mjs";\n' +
+        'console.log("plugin:", typeof add, plugin ?? "loaded");\n',
+    });
+    expect(run(root, "./main.ts")).toMatch(
+      /plugin: function (?:ERR_REQUIRE_CYCLE_MODULE|loaded)\n/,
+    );
+  });
+
+  test("leaves an ES module to Node.js if only its comments and strings have imports", () => {
+    const root = fixture({
+      "lib.mjs":
+        '/**\n * import { lib } from "./lib.mjs";\n */\n' +
+        "export const lib = \"import x from 'y'\";\n" +
+        "globalThis.callback();\n",
+      "main.ts":
+        "export {};\n" +
+        "(globalThis as any).callback = () => {\n" +
+        "  try {\n" +
+        '    console.log("running:", Object.keys(require("./lib.mjs")).join());\n' +
+        '  } catch (error) {\n    console.log("running:", (error as { code: string }).code);\n  }\n' +
+        "};\n" +
+        'console.log("lib:", require("./lib.mjs").lib);\n',
+    });
+    const output = run(root, "./main.ts");
+    expect(output).toMatch(/running: (?:lib|ERR_REQUIRE_CYCLE_MODULE)\n/);
+    expect(output).toContain("lib: import x from 'y'\n");
+  });
+
+  // Node.js has `first.ts` linked before `second.ts` asks for it.
+  test("gets a file that an `import()` in a linked file loads at the same time", () => {
+    const root = fixture({
+      "shared.ts": 'export const shared = "shared";\n',
+      "first.ts": 'export const pending = import("./shared");\n',
+      "second.ts":
+        'import { pending } from "./first";\nimport { shared } from "./shared";\n' +
+        "export { pending, shared };\n",
+      "main.mts":
+        'import { pending, shared } from "./second.ts";\nimport "./first.ts";\n' +
+        'console.log("files:", shared, (await pending).shared);\n',
+    });
+    expect(run(root, "./main.mts")).toContain("files: shared shared\n");
+  });
+
+  test("runs a JSON file that a hook makes an ES module once", () => {
+    const root = fixture({
+      "data.json": '{ "exports": { "import": "./x.mjs" } }',
+      "hook.mjs":
+        "export async function load(url, context, nextLoad) {\n" +
+        '  if (!url.endsWith("/data.json")) return nextLoad(url, context);\n' +
+        "  const { source } = await nextLoad(url, context);\n" +
+        "  const code =\n" +
+        '    "export const run = (globalThis.runs = (globalThis.runs ?? 0) + 1);" +\n' +
+        "    `\\nexport default ${source};`;\n" +
+        '  return { format: "module", source: code, shortCircuit: true };\n' +
+        "}\n",
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
+      "main.ts":
+        'const { run } = require("./data.json");\nexport {};\nconsole.log("runs:", run);\n',
+    });
+    expect(run(root, "./main.ts", ["--import", "./setup.mjs"])).toContain("runs: 1\n");
+  });
+
+  // The extension alone makes it an ES module.
+  test.each(["./main.ts", "./main.cts"])("runs one without module syntax once from %s", (entry) => {
+    const load =
+      'import("./setup.mjs").then(() => console.log("runs:", (globalThis as any).runs));\n';
+    const root = fixture({
+      "setup.mjs": "globalThis.runs = (globalThis.runs ?? 0) + 1;\n",
+      "main.ts": `import "./setup.mjs";\n${load}`,
+      "main.cts": `require("./setup.mjs");\n${load}`,
+    });
+    expect(run(root, entry)).toContain("runs: 1\n");
+  });
+
+  test.each([
+    ["an export", 'export const value = await Promise.resolve("ready");\n'],
+    ["an import", 'import { dep } from "./dep.mjs";\nglobalThis.value = await dep;\n'],
+    ["`import.meta`", "globalThis.value = await Promise.resolve(import.meta.url && 'ready');\n"],
+  ])("reports top-level await in a TypeScript file with %s", (_, source) => {
+    const main =
+      "try {\n" +
+      '  require("./async.ts");\n' +
+      "} catch (error: any) {\n" +
+      '  import("./async.ts").then((m) =>\n' +
+      "    console.log(error.code, m.value ?? (globalThis as any).value),\n" +
+      "  );\n" +
+      "}\n";
+    const root = fixture({
+      "async.ts": source,
+      "dep.mjs": 'export const dep = Promise.resolve("ready");\n',
+      "main.ts": `export {};\n${main}`,
+      "main.cts": main,
+    });
+    for (const entry of ["./main.ts", "./main.cts"]) {
+      expect(run(root, entry)).toContain("ERR_REQUIRE_ASYNC_MODULE ready\n");
+    }
   });
 });
 

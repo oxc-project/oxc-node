@@ -953,6 +953,8 @@ struct LoaderContext {
     /// compiled to CommonJS may import: too old, or `--no-require-module`, which a
     /// Worker can set apart from its parent. Off by default, so an embedder compiles.
     keeps_es_modules: AtomicBool,
+    /// Whether this environment's `require()` loads an ES module. Off by default.
+    requires_es_modules: AtomicBool,
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
@@ -2013,28 +2015,46 @@ fn loader_requires_esm(major: u32, minor: u32, patch: u32) -> bool {
     }
 }
 
+/// Whether the `require()` that Node.js gives to source from a load hook cannot link an ES
+/// module that has imports. Set, as above, once `detect_runtime_syntax` runs.
+static REQUIRE_CANNOT_LINK: AtomicBool = AtomicBool::new(false);
+
+/// Whether a Node.js version sets [`REQUIRE_CANNOT_LINK`], among those that
+/// [`loader_requires_esm`] accepts. nodejs/node#60380 fixed it in 24.12.0 and 25.2.0.
+fn loader_cannot_link(major: u32, minor: u32) -> bool {
+    match major {
+        24 => minor < 12,
+        25 => minor < 2,
+        major => major < 24,
+    }
+}
+
 /// With `napi` off nothing invokes this: an embedder that wants native
 /// `using` support must call it from its own `napi(module_exports)` hook,
 /// or `NATIVE_EXPLICIT_RESOURCE_MANAGEMENT` stays `false` and `using` is
 /// lowered even on Node.js >= 24.
 #[cfg_attr(feature = "napi", napi(module_exports))]
 pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
+    // `--no-require-module` turns `require()` of an ES module off.
+    let require_module = env
+        .get_global()
+        .and_then(|global| global.get_named_property::<Object>("process"))
+        .and_then(|process| process.get_named_property::<Object>("features"))
+        .and_then(|features| features.get_named_property::<Option<bool>>("require_module"))
+        .ok()
+        .flatten()
+        == Some(true);
+    // Each Worker loads the addon in its own environment, with its own context.
+    let context = loader_context();
+    context.requires_es_modules.store(require_module, Ordering::Relaxed);
     // An unknown version (an older runtime, or a WASI host without the call) leaves the
-    // flag off and `using` lowered.
+    // flags off and `using` lowered.
     if let Ok(version) = env.get_node_version() {
         NATIVE_EXPLICIT_RESOURCE_MANAGEMENT
             .store(version.major >= NATIVE_EXPLICIT_RESOURCE_MANAGEMENT_SINCE, Ordering::Relaxed);
-        // `--no-require-module` turns `require()` of an ES module off.
-        let require_module = env
-            .get_global()
-            .and_then(|global| global.get_named_property::<Object>("process"))
-            .and_then(|process| process.get_named_property::<Object>("features"))
-            .and_then(|features| features.get_named_property::<Option<bool>>("require_module"))
-            .ok()
-            .flatten()
-            == Some(true);
-        // Each Worker loads the addon in its own environment, with its own context.
-        loader_context().keeps_es_modules.store(
+        REQUIRE_CANNOT_LINK
+            .store(loader_cannot_link(version.major, version.minor), Ordering::Relaxed);
+        context.keeps_es_modules.store(
             !(require_module && loader_requires_esm(version.major, version.minor, version.patch)),
             Ordering::Relaxed,
         );
@@ -2130,7 +2150,7 @@ pub fn transform_module_runner(
     let mut runner = ModuleRunner { sync: sync.unwrap_or(false), ..Default::default() };
     // The load hook's arguments: a file reported as CommonJS flips to an ES module when
     // its syntax says so.
-    let (output, _) = oxc_transform(
+    let Transformed { output, .. } = oxc_transform(
         src_path,
         Some(&cwd),
         &source,
@@ -2224,7 +2244,7 @@ impl Task for TransformTask {
                 self.helper_module_name.as_deref(),
                 None,
             )
-            .map(|(output, _)| output)
+            .map(|transformed| transformed.output)
         })
     }
 
@@ -2284,7 +2304,7 @@ impl OxcTransformer {
         let (resolver, tsconfig_source) =
             context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd));
         let resolved_tsconfig = tsconfig_source.for_path(resolver, &lookup_path);
-        oxc_transform(
+        let Transformed { mut output, module_by_extension, .. } = oxc_transform(
             src_path,
             Some(Path::new(&self.cwd)),
             &source,
@@ -2294,8 +2314,17 @@ impl OxcTransformer {
             false,
             self.helper_module_name.as_deref(),
             None,
-        )
-        .map(|(output, _)| output)
+        )?;
+        // `pirates` gives Node.js the code without the format of the file, and Node.js then
+        // runs code without module syntax as CommonJS. An `import()` of the same file runs it
+        // again, as an ES module. Only the loaders name a helper module.
+        if module_by_extension
+            && self.helper_module_name.is_some()
+            && context.requires_es_modules.load(Ordering::Relaxed)
+        {
+            output.code.push_str("\nexport {};\n");
+        }
+        Ok(output)
     }
 
     #[cfg(feature = "napi")]
@@ -2654,6 +2683,13 @@ fn is_commonjs_file(path: &Path) -> bool {
     }
 }
 
+/// Whether the file has the `.mts` or `.mjs` extension of an ES module.
+fn has_module_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mts") || ext.eq_ignore_ascii_case("mjs"))
+}
+
 /// Whether Node.js runs the file as an ES module whatever its syntax: a `.mts`/`.mjs`
 /// extension, or an ambiguous one inside a `"type": "module"` package.
 fn is_module_file(path: &Path) -> bool {
@@ -2752,6 +2788,15 @@ fn parse_source<'a>(
     }
 }
 
+/// What [`oxc_transform`] returns.
+struct Transformed {
+    output: Output,
+    /// A file reported as CommonJS is an ES module, and is compiled as one.
+    flipped_to_module: bool,
+    /// Only its `.mjs` or `.mts` extension makes the file an ES module: its syntax does not.
+    module_by_extension: bool,
+}
+
 // The callers pass a grab-bag of parse and transform decisions; grouping them into a
 // struct would shuffle more code than it clarifies. `cwd` is the transformer's working
 // directory, which a relative `src_path` is relative to; the load hook passes a URL.
@@ -2766,7 +2811,7 @@ fn oxc_transform<S: TryAsStr>(
     is_es_module: bool,
     helper_module_name: Option<&str>,
     module_runner: Option<&mut ModuleRunner>,
-) -> Result<(Output, bool)> {
+) -> Result<Transformed> {
     let allocator = Allocator::default();
     // `.js`, `.jsx`, `.ts`, `.tsx` and extensionless files are ambiguous: oxc decides
     // between a script and an ES module by looking for `import`/`export` syntax, so a
@@ -2841,6 +2886,13 @@ fn oxc_transform<S: TryAsStr>(
         && parsed_as_esm(&program, &module_record)
         && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
     let flip_to_module = flip_to_module && !lower_to_commonjs;
+    let module_by_extension = has_module_extension(src_path)
+        && !is_es_module
+        && !has_esm_syntax(&program, &module_record)
+        && parsed_as_esm(&program, &module_record);
+
+    let has_module_syntax =
+        source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
 
     // `Module::Esm` and `Module::Preserve` emit identically for ES module input; the only
     // difference is that `Esm` makes the `import =` / `export =` lowerings report a
@@ -2866,11 +2918,12 @@ fn oxc_transform<S: TryAsStr>(
         compiler_options,
         effective_module,
         enable_top_level_await && !flip_to_module,
+        has_module_syntax,
         helper_module_name,
         module_runner,
         glob_importer(&module_record, src_path, cwd),
     )?;
-    Ok((output, flip_to_module))
+    Ok(Transformed { output, flipped_to_module: flip_to_module, module_by_extension })
 }
 
 /// The importer for the `import.meta.glob` pass of [`transform_program`], or `None` where it
@@ -3119,6 +3172,8 @@ fn transform_program<'a>(
     compiler_options: Option<&CompilerOptions>,
     module_target: Option<Module>,
     enable_top_level_await: bool,
+    // The load hook runs the file as an ES module for its syntax, in a CommonJS package too.
+    has_module_syntax: bool,
     helper_module_name: Option<&str>,
     mut module_runner: Option<&mut ModuleRunner>,
     glob_importer: Option<String>,
@@ -3277,12 +3332,12 @@ fn transform_program<'a>(
     if !diagnostics.is_empty() {
         // An ES module with top-level await cannot become CommonJS. `require()` of
         // one is Node.js' `ERR_REQUIRE_ASYNC_MODULE`, which code catches to fall back
-        // to `import()` (issue #842); a CommonJS file's top-level await is a syntax
+        // to `import()` (issue #842); a CommonJS script's top-level await is a syntax
         // error to Node.js instead.
         if matches!(module_target, Some(Module::CommonJS))
             && enable_top_level_await
             && has_top_level_await(program)
-            && !is_commonjs_file(src_path)
+            && (has_module_syntax || !is_commonjs_file(src_path))
         {
             return Err(require_async_module_error(src_path));
         }
@@ -3329,7 +3384,7 @@ fn transform_program<'a>(
             drop_import_awaits(allocator, program);
         }
         if runner.commonjs {
-            lower_runner_to_commonjs(allocator, program);
+            lower_runner_to_commonjs(allocator, program, runner.load_hook);
         }
     }
 
@@ -3397,6 +3452,8 @@ struct ModuleRunner {
     /// Compile the runner's output on to CommonJS (see [`lower_runner_to_commonjs`]).
     /// Needs `sync`.
     commonjs: bool,
+    /// The load hook returns the CommonJS (see [`LINKING_REQUIRE`]).
+    load_hook: bool,
 }
 
 impl ModuleRunner {
@@ -3481,7 +3538,7 @@ const SSR_DYNAMIC_IMPORT: &str = "__vite_ssr_dynamic_import__";
 /// them at its top level; as CommonJS that would redeclare a parameter or a helper, or
 /// hand the helpers the module's own `Object` or `Symbol` before it is initialized, so
 /// such a module stays an ES module.
-const COMMONJS_RESERVED: [&str; 10] = [
+const COMMONJS_RESERVED: [&str; 11] = [
     "exports",
     "require",
     "module",
@@ -3492,6 +3549,7 @@ const COMMONJS_RESERVED: [&str; 10] = [
     "__exportStar",
     "Object",
     "Symbol",
+    "globalThis",
 ];
 
 /// `tsc`'s helpers, as it emits them without `importHelpers`. A module is taken as-is
@@ -3512,6 +3570,12 @@ const IMPORT_STAR_HELPER: &str = "var __importStar = function (mod) { if (mod &&
 const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for (const p in m) \
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
+
+/// Lets a file that the load hook compiles to CommonJS load an ES module that has imports,
+/// where [`REQUIRE_CANNOT_LINK`] says that its `require()` cannot. The hook has to return
+/// the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs that
+/// source with a `require()` of its own.
+const LINKING_REQUIRE: &str = include_str!("linking_require.js");
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -3767,7 +3831,11 @@ fn top_level_bindings<'s>(statement: &'s Statement<'_>) -> (Vec<&'s str>, bool) 
 ///
 /// Runs after the runner transform has hoisted the imports and exports and dropped the
 /// imports' awaits. The caller has ruled out `import.meta` and top-level await.
-fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+fn lower_runner_to_commonjs<'a>(
+    allocator: &'a Allocator,
+    program: &mut Program<'a>,
+    load_hook: bool,
+) {
     struct Rewrite<'b, 'a> {
         ast: &'b AstBuilder<'a>,
     }
@@ -3983,6 +4051,9 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
     }
 
     let mut prelude = String::from("\"use strict\";\n");
+    if load_hook && REQUIRE_CANNOT_LINK.load(Ordering::Relaxed) {
+        prelude.push_str(LINKING_REQUIRE);
+    }
     prelude.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
     let mut cleared = Vec::new();
     let mut assigned_after: HashMap<usize, String> = HashMap::new();
@@ -5548,8 +5619,9 @@ fn load_commonjs_esm(
             resolved_compiler_options,
             Some(Module::CommonJS),
             false,
+            true,
             helper_module_name.as_deref(),
-            Some(&mut ModuleRunner::commonjs()),
+            Some(&mut ModuleRunner { load_hook: true, ..ModuleRunner::commonjs() }),
             glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
@@ -5571,6 +5643,7 @@ fn load_commonjs_esm(
         resolved_compiler_options,
         Some(Module::Esm),
         false,
+        true,
         helper_module_name.as_deref(),
         None,
         glob_importer(&module_record, &path, None),
@@ -5629,6 +5702,7 @@ fn reject_cts_module_syntax(
         resolved_compiler_options,
         Some(Module::CommonJS),
         true,
+        false,
         None,
         None,
         // Only the verdict on the module syntax is kept.
@@ -5842,7 +5916,7 @@ fn transform_output(
             // would parse it in script mode and enable the top-level-await rewrite for
             // code Node.js runs as a module.
             let is_es_module = matches!(output.format.as_str(), "module" | "module-typescript");
-            let (transform_output, flipped_to_module) = oxc_transform(
+            let Transformed { output: transform_output, flipped_to_module, .. } = oxc_transform(
                 src_path,
                 None,
                 output.source.as_ref().unwrap(),
@@ -7193,6 +7267,22 @@ mod tests {
                 lowers,
                 "{version:?}"
             );
+        }
+    }
+
+    #[test]
+    fn loader_cannot_link_versions() {
+        for (version, cannot_link) in [
+            ((22, 22), true),
+            ((22, 24), true),
+            ((24, 8), true),
+            ((24, 11), true),
+            ((24, 12), false),
+            ((25, 1), true),
+            ((25, 2), false),
+            ((26, 0), false),
+        ] {
+            assert_eq!(super::loader_cannot_link(version.0, version.1), cannot_link, "{version:?}");
         }
     }
 
