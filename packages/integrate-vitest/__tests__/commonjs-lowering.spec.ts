@@ -187,6 +187,8 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       'import { name } from "./lib/name.js";\nexport { name };\nexport default "default";\n',
     "node_modules/esm-pkg/lib/name.js": 'export const name = "esm-pkg";\n',
   };
+  // For a test that compares all of the output: the WASI binding prints a warning.
+  const NO_WARNINGS = ["--no-warnings"];
 
   test("loads one that has imports of its own", () => {
     const root = fixture({
@@ -234,7 +236,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "export function b(): string {\n  return `${name} ${a()}`;\n}\n",
       "main.mts": 'import "./a.ts";\nimport "./b.ts";\n',
     });
-    expect(run(root, entry)).toBe("run b\nrun a\nstarted: esm-pkg lib dep\n");
+    expect(run(root, entry, NO_WARNINGS)).toBe("run b\nrun a\nstarted: esm-pkg lib dep\n");
   });
 
   // The CommonJS loader gets the source that the load hook returned, already compiled.
@@ -269,7 +271,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         '  console.log("after:", require("./compiled").after);\n' +
         "});\n",
     });
-    expect(run(root, "./main.cts")).toBe("failed: not ready\nafter: lib dep\n");
+    expect(run(root, "./main.cts", NO_WARNINGS)).toBe("failed: not ready\nafter: lib dep\n");
   });
 });
 

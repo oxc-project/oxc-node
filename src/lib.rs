@@ -2277,11 +2277,12 @@ impl OxcTransformer {
 
     pub fn transform(&self, path: String, source: Either<String, &[u8]>) -> Result<Output> {
         // Compiled again, its positions would be those of the compiled code.
-        if let Ok(compiled) = source.try_as_str()
-            && memchr::memmem::find(compiled.as_bytes(), RUN_BY_COMMONJS_LOADER.as_bytes())
-                .is_some()
-        {
-            return Ok(Output { code: compiled.to_owned(), map: None });
+        let bytes = match &source {
+            Either::A(source) => source.as_bytes(),
+            Either::B(source) => source,
+        };
+        if memchr::memmem::find(bytes, RUN_BY_COMMONJS_LOADER.as_bytes()).is_some() {
+            return Ok(Output { code: decode_source(bytes).into_owned(), map: None });
         }
         let cwd = PathBuf::from(&self.cwd);
         let src_path = Path::new(&path);
