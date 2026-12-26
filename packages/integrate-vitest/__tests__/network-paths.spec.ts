@@ -91,16 +91,39 @@ describe.skipIf(process.platform === "win32")("a specifier that starts with //",
     expect(results(root, IMPORT, ["//lib"], ["--import", REGISTER])).toEqual(["aliased"]);
   });
 
+  test("is a path for require()", () => {
+    // Node.js itself does not find these: it adds no `.mjs` and no `.ts`.
+    const root = project({
+      "tsconfig.json":
+        '{ "compilerOptions": { "allowJs": true, "paths": { "@/*": ["./src/*"] } } }',
+      "folder/index.ts": 'exports.default = "index" as string;\n',
+    });
+    const load = `import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const load = async (specifier) => require(specifier);`;
+    const specifiers = [
+      `/${root}/target`,
+      `///${root.slice(1)}/folder`,
+      `/${root}/folder`,
+      `//localhost${root}/target`,
+    ];
+    expect(results(root, load, specifiers, ["--import", REGISTER])).toEqual([
+      "ok",
+      "index",
+      "index",
+      "MODULE_NOT_FOUND",
+    ]);
+  });
+
   test("is a path for the importer, as in jiti", () => {
     const root = project({});
     const load = (parent: string) =>
       `import { createImporter } from ${JSON.stringify(IMPORTER)};
 const load = (specifier) => createImporter(${JSON.stringify(parent)}).import(specifier);`;
     const url = pathToFileURL(join(root, "main.mjs")).href;
-    expect(results(root, load(url), [`/${root}/target.mjs`, "//missing.mjs"])).toEqual([
-      "ok",
-      "ERR_MODULE_NOT_FOUND",
-    ]);
+    const specifiers = [`/${root}/target.mjs`, "//missing.mjs", `//localhost${root}/target.mjs`];
+    const missing = "ERR_MODULE_NOT_FOUND";
+    expect(results(root, load(url), specifiers)).toEqual(["ok", missing, missing]);
     const localhost = url.replace("file://", "file://localhost");
     expect(results(root, load(localhost), ["./target.mjs"])).toEqual(["ok"]);
   });

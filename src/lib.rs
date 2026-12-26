@@ -5025,34 +5025,30 @@ pub fn create_resolve<'env>(
     // A directory parent has no file to discover from, as the entry point has not.
     let parent_file = parent.filter(|_| !parent_is_directory);
 
-    // On POSIX, `//host/x.ts` is the URL `file://host/x.ts` to Node.js, which allows no host but
-    // `localhost`. The resolver would read it as the path `/host/x.ts`. An alias can start with
-    // `//` too, and then the resolver answers. On Windows it is a UNC path.
-    #[cfg(not(windows))]
-    let network_url = specifier
-        .strip_prefix('/')
-        .and_then(|rest| rest.strip_prefix(['/', '\\']))
-        .filter(|_| {
-            let tsconfig = match (tsconfig_source, parent_file) {
-                (TsconfigSource::Manual(tsconfig), _) => tsconfig.clone(),
-                (TsconfigSource::Auto, Some(parent_file)) => {
-                    tsconfig_source.for_importer(base_resolver, parent_file, &specifier)
-                }
-                _ => None,
-            };
-            !tsconfig.is_some_and(|tsconfig| {
-                tsconfig
-                    .compiler_options
-                    .paths
-                    .as_ref()
-                    .is_some_and(|paths| paths.keys().any(|alias| alias.starts_with("//")))
-            })
-        })
-        .map(|rest| format!("{PATH_PREFIX}{rest}"));
-    #[cfg(not(windows))]
-    let (file_specifier, is_absolute_path) = match &network_url {
-        Some(url) => (url.as_str(), true),
-        None => (file_specifier, is_absolute_path),
+    // On POSIX, `//host/x.ts` is the URL `file://host/x.ts`, which Node.js rejects for any host
+    // but `localhost`. The resolver would read the path `/host/x.ts`, so only an alias that
+    // starts with `//` goes to it. `///x.ts` has no host, and on Windows it is a UNC path.
+    let names_host = || {
+        let separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+        let bytes = specifier.as_bytes();
+        if cfg!(windows)
+            || !specifier.starts_with('/')
+            || !separator(bytes.get(1))
+            || separator(bytes.get(2))
+        {
+            return false;
+        }
+        let tsconfig = match (tsconfig_source, parent_file) {
+            (TsconfigSource::Manual(tsconfig), _) => tsconfig.clone(),
+            (TsconfigSource::Auto, Some(parent_file)) => {
+                tsconfig_source.for_importer(base_resolver, parent_file, &specifier)
+            }
+            _ => None,
+        };
+        !tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.paths.as_ref())
+            .is_some_and(|paths| paths.keys().any(|alias| alias.starts_with("//")))
     };
 
     let mut order = extension_order(parent, parent_file);
@@ -5088,7 +5084,7 @@ pub fn create_resolve<'env>(
     // CommonJS resolution, which reads its specifier as a path.
     let is_path_reference = specifier.starts_with("./")
         || specifier.starts_with("../")
-        // `//host/…` is an alias, or a UNC path on Windows: see `network_url`.
+        // `//host/…` is an alias, or a UNC path on Windows: see `names_host`.
         || specifier.starts_with('/') && !matches!(specifier.as_bytes().get(1), Some(b'/' | b'\\'));
     let mut suffix = "";
     let request = if is_absolute_path {
@@ -5124,6 +5120,8 @@ pub fn create_resolve<'env>(
             decode_url_path(&pathname_slashes)
                 .and_then(|decoded| resolver_request(directory, &decoded))
         }
+    } else if names_host() {
+        None
     } else {
         Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
     };

@@ -890,6 +890,11 @@ function resolveNative(request, filename, conditions, binding) {
         (url) => ({ url }),
       )
     );
+    // In an ES module, `//a/b` is a URL with the host `a`, and only an alias maps it to a file.
+    // Here it is the path `/a/b`.
+    if (process.platform !== "win32" && url === request && request.startsWith("//")) {
+      return resolveNative(request.replace(/^\/+/, "/"), filename, conditions, binding);
+    }
     return typeof url === "string" && url.startsWith("file:") ? fileURLToPath(url) : undefined;
   } catch {
     return undefined;

@@ -214,6 +214,18 @@ ${KEEP}`,
     await o.editUntil(join(root, "barrel/index.ts"), () => value("made"), runLine("made"));
   });
 
+  test.runIf(POSIX)("creating a missing index file a `//` path in require() names", async () => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+      "main.cjs": `console.log("RUN", require("/" + __dirname + "/barrel").v, process.pid);\n${KEEP}`,
+      "barrel/other.ts": value("other"),
+    });
+    const o = startOxnode(["watch", "main.cjs"], root);
+    await o.waitFor(/\[oxnode\] exited with code 1 — waiting for changes/);
+    await o.watched(join(root, "barrel/index.ts"));
+    await o.editUntil(join(root, "barrel/index.ts"), () => value("made"), runLine("made"));
+  });
+
   test("tsconfig.json and the config it extends", async () => {
     const paths = (dir: string) => ({ paths: { "@lib/*": [`./${dir}/*`] } });
     const root = project({
