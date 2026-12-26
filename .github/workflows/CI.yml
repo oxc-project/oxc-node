@@ -575,6 +575,10 @@ jobs:
         run: rustup target add ${{ matrix.target }}
       - name: Build
         run: pnpm --filter=@oxc-node/core build ${{ matrix.target && format('--target {0}', matrix.target) }}
+      # The build also writes `index.js`. Test the committed one, or a loader that nobody committed
+      # passes here and fails on `main`.
+      - name: Restore the committed loader
+        run: git restore --source=HEAD -- packages/core
       - name: Copy OXC Runtime
         run: pnpm --filter=@oxc-node/core export-oxc-runtime
       - name: Test bindings
