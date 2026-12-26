@@ -176,7 +176,8 @@ describe("JSON modules keep working", () => {
     expect(reported(root, "./entry.ts")).toBe(expected);
   });
 
-  // Any of these names is a syntax error as a variable of the generated module (issue #1010).
+  // The old module failed to compile for json, eval, and arguments.
+  // A key named $0 must still work when the generated local is also named $0.
   test.each(["json", "eval", "arguments", "$0"])("a key named `%s` has a named export", (key) => {
     const root = relative(
       [
