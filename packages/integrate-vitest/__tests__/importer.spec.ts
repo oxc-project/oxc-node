@@ -146,3 +146,62 @@ test("import.meta.glob, lazy and eager", () => {
     ],
   });
 });
+
+// `moduleCache: false` runs the files again, but tsconfig discovery is kept for the
+// lifetime of the thread's loader context, for a folder first seen after the change too.
+test("a removed tsconfig applies until a new Worker looks again", () => {
+  const tsconfig = JSON.stringify({
+    compilerOptions: { paths: { "@lib/x.ts": ["./src/value.ts"] } },
+    include: ["src"],
+  });
+  const config = 'import value from "@lib/x.ts";\nexport default value as string;\n';
+  const files: Record<string, string> = {
+    "removed/package.json": JSON.stringify({ type: "module" }),
+    "removed/tsconfig.json": tsconfig,
+    "removed/src/value.ts": 'export default "workspace";\n',
+    "removed/pkg/tsconfig.json": tsconfig,
+    "removed/pkg/src/value.ts": 'export default "package";\n',
+    "removed/pkg/scripts/a/config.ts": config,
+    "removed/pkg/scripts/b/config.ts": config,
+    "removed/host.mjs": `import { once } from "node:events";
+import { rmSync } from "node:fs";
+import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { createImporter } from ${JSON.stringify(pathToFileURL(IMPORTER).href)};
+const load = (folder) => {
+  const url = new URL(\`pkg/scripts/\${folder}/config.ts\`, import.meta.url);
+  return createImporter(url, { moduleCache: false }).import(url, { default: true });
+};
+if (isMainThread) {
+  const before = await load("a");
+  rmSync(new URL("pkg/tsconfig.json", import.meta.url));
+  const after = [await load("a"), await load("b")];
+  const [worker] = await once(new Worker(new URL(import.meta.url)), "message");
+  console.log(JSON.stringify({ before, after, worker }));
+} else {
+  parentPort.postMessage([await load("a"), await load("b")]);
+}
+`,
+  };
+  for (const [name, contents] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), contents);
+  }
+  const result = spawnSync(process.execPath, [join(root, "removed/host.mjs")], {
+    cwd: join(root, "removed"),
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      NODE_OPTIONS: undefined,
+      OXC_LOG: undefined,
+      TS_NODE_PROJECT: undefined,
+      OXC_TSCONFIG_PATH: undefined,
+    },
+    timeout: 50_000,
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    before: "package",
+    after: ["package", "package"],
+    worker: ["workspace", "workspace"],
+  });
+});

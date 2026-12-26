@@ -6942,6 +6942,8 @@ mod tests {
     // the folder has.
     #[test]
     fn tsconfig_walks_probe_each_folder_once() {
+        // The resolver reports the configs it reads to the process-wide watch recorder.
+        let _lock = watch_lock();
         let root = watch_fixture(
             "tsconfig-probes",
             &[
