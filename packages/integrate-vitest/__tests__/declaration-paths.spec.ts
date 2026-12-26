@@ -1,13 +1,20 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, expect, test } from "vitest";
 
 import { cleanEnv, linkFolder, project, removeProjects } from "./helpers/watch.js";
 
 afterAll(removeProjects);
 
+// By its real path: under `--preserve-symlinks`, a linked `@oxc-node/core` finds none of its own
+// dependencies.
+const REGISTER = pathToFileURL(
+  fileURLToPath(new URL("../../core/register.mjs", import.meta.url)),
+).href;
+
 const run = (root: string, entry: string, env: NodeJS.ProcessEnv = {}) => {
-  const r = spawnSync(process.execPath, ["--import", "@oxc-node/core/register", entry], {
+  const r = spawnSync(process.execPath, ["--import", REGISTER, entry], {
     cwd: root,
     env: cleanEnv(env),
     encoding: "utf8",
