@@ -1743,10 +1743,16 @@ mod windows_file_url;
 /// encoded `%23` or `%3F` is a file-name character, a raw `#` or `?` is not.
 ///
 /// Returns `None` if `url` is not a `file://` URL, or if its escapes do not
-/// decode to valid UTF-8.
+/// decode to valid UTF-8. A host other than `localhost`, which Node.js rejects,
+/// stays at the start, so that path is relative.
 #[cfg(not(windows))]
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let path = url_path(url.strip_prefix(PATH_PREFIX)?);
+    // `localhost` is the only host Node.js allows, and means none.
+    let path = match path.split_at_checked("localhost".len()) {
+        Some((host, path)) if host.eq_ignore_ascii_case("localhost") => path,
+        _ => path,
+    };
     // The URL parser reads a raw `\` as `/`, as it does in every special URL.
     let path = if memchr::memchr(b'\\', path.as_bytes()).is_some() {
         Cow::Owned(path.replace('\\', "/"))
@@ -5090,6 +5096,32 @@ pub fn create_resolve<'env>(
     // A directory parent has no file to discover from, as the entry point has not.
     let parent_file = parent.filter(|_| !parent_is_directory);
 
+    // On POSIX, `//host/x.ts` is the URL `file://host/x.ts`, which Node.js rejects for any host
+    // but `localhost`. The resolver would read the path `/host/x.ts`, so only an alias that
+    // starts with `//` goes to it. `///x.ts` has no host, and on Windows it is a UNC path.
+    let names_host = || {
+        let separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+        let bytes = specifier.as_bytes();
+        if cfg!(windows)
+            || !specifier.starts_with('/')
+            || !separator(bytes.get(1))
+            || separator(bytes.get(2))
+        {
+            return false;
+        }
+        let tsconfig = match (tsconfig_source, parent_file) {
+            (TsconfigSource::Manual(tsconfig), _) => tsconfig.clone(),
+            (TsconfigSource::Auto, Some(parent_file)) => {
+                tsconfig_source.for_importer(base_resolver, parent_file, &specifier)
+            }
+            _ => None,
+        };
+        !tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.paths.as_ref())
+            .is_some_and(|paths| paths.keys().any(|alias| alias.starts_with("//")))
+    };
+
     let mut order = extension_order(parent, parent_file);
     // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
     // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
@@ -5123,8 +5155,7 @@ pub fn create_resolve<'env>(
     // CommonJS resolution, which reads its specifier as a path.
     let is_path_reference = specifier.starts_with("./")
         || specifier.starts_with("../")
-        // `//host/…` is a network-path reference whose first segment is the
-        // file URL's host, not a directory: Node's URL resolver answers it.
+        // `//host/…` is an alias, or a UNC path on Windows: see `names_host`.
         || specifier.starts_with('/') && !matches!(specifier.as_bytes().get(1), Some(b'/' | b'\\'));
     let mut suffix = "";
     let request = if is_absolute_path {
@@ -5132,10 +5163,11 @@ pub fn create_resolve<'env>(
         if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
             None
         } else {
-            let specifier_path = file_url_to_path(file_specifier)
-                .ok_or_else(|| Error::new(Status::GenericFailure, "Specifier is not a file URL"))?;
             suffix = &file_specifier[pathname.len()..];
-            resolver_request(Path::new("/"), &specifier_path.to_string_lossy())
+            // For any other URL, such as one with a host on POSIX, Node.js raises its own error.
+            file_url_to_path(file_specifier)
+                .filter(|path| path.is_absolute())
+                .and_then(|path| resolver_request(Path::new("/"), &path.to_string_lossy()))
         }
     } else if is_path_reference
         // `memchr3` takes at most three bytes, and two passes still beat one
@@ -5159,6 +5191,8 @@ pub fn create_resolve<'env>(
             decode_url_path(&pathname_slashes)
                 .and_then(|decoded| resolver_request(directory, &decoded))
         }
+    } else if names_host() {
+        None
     } else {
         Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
     };
@@ -7239,6 +7273,10 @@ mod tests {
             Some(PathBuf::from("/x/main#hash.ts"))
         );
         assert_eq!(file_url_to_path("file:///x/q%3Fx.ts"), Some(PathBuf::from("/x/q?x.ts")));
+        // Node.js allows no host but `localhost`; any other leaves a relative path.
+        assert_eq!(file_url_to_path("file://localhost/x/a.ts"), Some(PathBuf::from("/x/a.ts")));
+        assert_eq!(file_url_to_path("file://LOCALHOST/x/a.ts"), Some(PathBuf::from("/x/a.ts")));
+        assert_eq!(file_url_to_path("file://host/x/a.ts"), Some(PathBuf::from("host/x/a.ts")));
         // A raw backslash is a separator to the URL parser; an encoded one
         // is a file-name character.
         assert_eq!(file_url_to_path("file:///x/d\\a.ts"), Some(PathBuf::from("/x/d/a.ts")));

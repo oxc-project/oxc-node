@@ -72,12 +72,12 @@ export function installSignalAck() {
   if (listenerCount("SIGINT") > 0) {
     install();
   }
-  process.on("newListener", (event, listener) => {
+  const onNewListener = (event, listener) => {
     if (event === "SIGINT" && listener !== ack && !installed) {
       install();
     }
-  });
-  process.on("removeListener", (event, listener) => {
+  };
+  const onRemoveListener = (event, listener) => {
     if (event !== "SIGINT") {
       return;
     }
@@ -92,7 +92,22 @@ export function installSignalAck() {
     if (installed && left.length === 1 && left[0] === ack) {
       process.removeListener("SIGINT", ack);
     }
-  });
+  };
+  process.on("newListener", onNewListener);
+  process.on("removeListener", onRemoveListener);
+
+  // It takes these two away as well, and then nothing adds or removes the ack (issue #1001).
+  const removeAllListeners = process.removeAllListeners.bind(process);
+  process.removeAllListeners = (...args) => {
+    removeAllListeners(...args);
+    if (!listeners("newListener").includes(onNewListener)) {
+      process.on("newListener", onNewListener);
+    }
+    if (!listeners("removeListener").includes(onRemoveListener)) {
+      process.on("removeListener", onRemoveListener);
+    }
+    return process;
+  };
 
   // Libraries in the signal-exit style re-raise the signal when theirs are the
   // only listeners, so the ack must not be counted.
@@ -105,13 +120,12 @@ export function installSignalAck() {
     const list = rawListeners(event);
     return event === "SIGINT" ? visible(list) : list;
   };
-  process.listenerCount = (event, ...rest) => {
-    const count = listenerCount(event, ...rest);
-    if (event !== "SIGINT" || !installed || rest.length > 0) {
-      return count;
-    }
-    return count - 1;
-  };
+  // Counted, not `- 1`: while the ack is being added, a `newListener` listener of the app can
+  // ask, and the ack is not there yet.
+  process.listenerCount = (event, ...rest) =>
+    event === "SIGINT" && rest.length === 0
+      ? visible(rawListeners(event)).length
+      : listenerCount(event, ...rest);
   process.getMaxListeners = () => {
     const max = getMaxListeners();
     return raised !== null && max === raised ? max - 1 : max;

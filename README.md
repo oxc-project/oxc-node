@@ -58,6 +58,14 @@ npx oxnode --test
 npx oxnode --inspect ./src/index.ts
 ```
 
+`oxnode` starts a second Node process for your script, which adds a few dozen
+milliseconds to each run. For short scripts in CI or a build, use the
+[Node hook](#node-hook), which needs no second process:
+
+```bash
+node --import @oxc-node/core/register ./scripts/build.ts
+```
+
 Running `oxnode` without arguments starts the Node REPL. Use
 `oxnode --node-help` to print Node's help; `oxnode --help` prints help for the
 wrapper.
@@ -147,6 +155,9 @@ For scripts moved from `tsx`, these also work:
 | `--watch-preserve-output` | `--no-clear-screen`             |
 | `--watch-kill-signal <s>` | `--kill-signal <s>`             |
 | `--no-cache`              | nothing (oxc-node has no cache) |
+
+oxc-node keeps no transformed files, but Node's own compile cache
+(`NODE_COMPILE_CACHE=<dir>`) also stores the code that oxc-node transformed.
 
 `oxnode watch` needs an entry file. It refuses `--watch`, `--watch-path`
 (use `--include`), and `-e`, `-p`, `-i`, `--test`, `--run` and `-`. For tests,

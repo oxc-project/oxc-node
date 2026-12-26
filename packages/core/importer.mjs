@@ -143,6 +143,11 @@ class Graph {
     if (resolved.format === "builtin") {
       return { builtin: resolved.url };
     }
+    // Node.js reads `//a/b.ts` as a URL with the host `a`. Here it is a path, as in jiti.
+    if (sep === "/" && resolved.url.startsWith("//")) {
+      const path = resolved.url.replace(/^\/+/, "/");
+      return this.resolve(path, parentURL, conditions, required);
+    }
     if (resolved.url.startsWith("file:")) {
       const path = filePath(resolved.url);
       if (path && statSync(path, { throwIfNoEntry: false })?.isFile()) {

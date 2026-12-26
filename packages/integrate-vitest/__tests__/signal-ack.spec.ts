@@ -273,6 +273,69 @@ describe.skipIf(process.platform === "win32")("the SIGINT ack", () => {
     }
   });
 
+  test("a `newListener` listener of the app counts its own SIGINT listeners", async () => {
+    const acks = await listen();
+    try {
+      const root = app(
+        [
+          "const counts = [];",
+          'process.on("newListener", (event) => {',
+          '  if (event === "SIGINT") counts.push(process.listenerCount("SIGINT"));',
+          "});",
+          'process.on("SIGINT", () => {});',
+          'console.log("ready " + counts.join(" ") + " " + process.listenerCount("SIGINT"));',
+          "process.exit(0);",
+          "",
+        ].join("\n"),
+      );
+      const run = start(root, { OXNODE_SIGNAL_ACK: acks.path });
+      expect(await run.exited).toEqual({ code: 0, signal: null });
+      // One event for the ack, one for the app's listener.
+      expect(run.stdout()).toBe("ready 0 0 1\n");
+    } finally {
+      acks.server.close();
+    }
+  });
+
+  // `removeAllListeners()` takes away the hooks that add and remove the ack, too. It also takes
+  // away those of Node.js that catch the signals, so this emits SIGINT instead of sending it.
+  test.each([
+    ["every listener", "process.removeAllListeners();"],
+    [
+      "the `removeListener` listeners first",
+      'process.removeAllListeners("removeListener");\nprocess.removeAllListeners("SIGINT");',
+    ],
+    [
+      "the `removeListener` listeners, then its own",
+      'process.removeAllListeners("removeListener");\nprocess.removeListener("SIGINT", first);',
+    ],
+  ])("acks only a new listener after the app removed %s", async (_name, reset) => {
+    const acks = await listen();
+    try {
+      const root = app(
+        [
+          "const first = () => {};",
+          'process.on("SIGINT", first);',
+          reset,
+          'const results = [process.listenerCount("SIGINT"), process.emit("SIGINT")];',
+          'process.once("SIGINT", () => {});',
+          'results.push(process.listenerCount("SIGINT"), process.emit("SIGINT"));',
+          'results.push(process.listenerCount("SIGINT"), process.emit("SIGINT"));',
+          'console.log(results.join(" ") + " " + process.getMaxListeners());',
+          "setTimeout(() => process.exit(0), 50);",
+          "",
+        ].join("\n"),
+      );
+      const run = start(root, { OXNODE_SIGNAL_ACK: acks.path });
+      expect(await run.exited).toEqual({ code: 0, signal: null });
+      expect(run.stdout()).toBe("0 false 1 true 0 false 10\n");
+      await acks.closed();
+      expect(acks.received()).toBe("I");
+    } finally {
+      acks.server.close();
+    }
+  });
+
   test("without OXNODE_SIGNAL_ACK nothing changes", async () => {
     const root = app(
       [

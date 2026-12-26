@@ -368,6 +368,15 @@ describe("makeMatcher", () => {
     ).toBe(true);
   });
 
+  // Without the memo this takes more than 10^10 steps.
+  test("pruneDir answers at once for an include with many `**`", () => {
+    const stars = "**/a*/".repeat(20);
+    const folders = "ab/".repeat(40);
+    expect(matcher([`${stars}x/*.ts`]).pruneDir(`/proj/${folders}node_modules`)).toBe(true);
+    const named = matcher([`${stars}node_modules/*.ts`]);
+    expect(named.pruneDir(`/proj/${folders}node_modules`)).toBe(false);
+  });
+
   test("pruneDir keeps a folder when an exclude spares some of its children", () => {
     const m = matcher(["**/*.ts"], ["dir/!(keep)"]);
     expect(m.pruneDir("/proj/dir")).toBe(false);
