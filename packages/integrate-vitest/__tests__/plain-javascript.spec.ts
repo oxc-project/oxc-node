@@ -81,22 +81,30 @@ describe("JavaScript with nothing to transform", () => {
     expect(stack).toMatch(/lib\.js:6:10\)?$/m);
   });
 
-  test("a compiled file with a source map of its own keeps its own positions", () => {
-    const map = {
-      version: 3,
-      sources: ["lib.ts"],
-      names: [],
-      mappings: "AAAA;AAAA;AAAA;AAAA;AAAA;AAAA",
-    };
-    const url = `data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}`;
-    const { stack } = run(
-      {
-        "package.json": "{}",
-        "lib.js": `${CJS}//# sourceMappingURL=${url}\n`,
-        "main.cjs": `const { fail } = require("./lib.js");\n${REPORT}`,
-      },
-      "main.cjs",
-    );
-    expect(stack).toMatch(/lib\.js:6:10\)?$/m);
+  const map = {
+    version: 3,
+    sources: ["lib.ts"],
+    names: [],
+    mappings: "AAAA;AAAA;AAAA;AAAA;AAAA;AAAA",
+  };
+  const mapUrl = `data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}`;
+
+  // The comments of a compiled file. Node.js would show `lib.ts` for each.
+  describe.each([
+    ["sourceMappingURL", mapUrl],
+    ["sourceURL", "lib.ts"],
+  ])("a file with a `%s` comment", (directive, value) => {
+    test.each(CASES)("%s keeps its own name and positions", (_name, files, entry) => {
+      const { stack } = run(
+        {
+          ...files,
+          "lib.js": `${files["lib.js"]!}//# ${directive}=${value}\n`,
+          [entry]: files[entry]! + REPORT,
+        },
+        entry,
+      );
+      expect(stack).toMatch(/lib\.js:6:10\)?$/m);
+      expect(stack).not.toContain("lib.ts");
+    });
   });
 });

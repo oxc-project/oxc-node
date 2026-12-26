@@ -3044,10 +3044,12 @@ fn runs_as_written(
 
     let contains =
         |text: &str| memchr::memmem::find(source_str.as_bytes(), text.as_bytes()).is_some();
-    // Node.js would follow the source map that a compiled file names, and show the files it was
-    // built from in stack traces. The map of the transform keeps them on the file itself.
+    // In the comments of a compiled file, `sourceMappingURL` names its source map and `sourceURL`
+    // the file it was built from. Stack traces would show that file, for `sourceURL` with the
+    // positions of the compiled one. The map of the transform keeps them on the file itself.
     if !program.source_type.is_javascript()
         || contains("sourceMappingURL=")
+        || contains("sourceURL=")
         || (expands_globs && contains("glob"))
         || (lowers_top_level_await && has_top_level_await(program))
     {
@@ -7581,10 +7583,13 @@ mod tests {
             ("none/a.js", "{ using a = b( ) }\n"),
             ("none/a.js", "for (using a of b( )) { }\n"),
             ("none/a.js", "exports.a = ( 1 )\n//# sourceMappingURL=a.js.map\n"),
+            ("none/a.js", "exports.a = ( 1 )\n//# sourceURL=a.ts\n"),
         ] {
             assert!(!kept(name, source), "{name}: {source}");
         }
         let globs = "export const a = import.meta.glob( './b/*.js' )\n";
+        // Set both ways: `OXC_IMPORT_GLOB` decides until then.
+        set_import_glob(false);
         assert!(kept("none/a.js", globs));
         set_import_glob(true);
         assert!(!kept("none/a.js", globs));
