@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bench": "oxnode index.ts"
+    "bench": "oxnode index.ts",
+    "bench:startup": "oxnode startup.ts"
   },
   "devDependencies": {
     "@oxc-node/cli": "workspace:*",

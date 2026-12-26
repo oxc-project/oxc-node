@@ -699,6 +699,9 @@ console.log(output.sourceMap());
 The standalone transformer emits CommonJS. The registered loader preserves the
 module format selected for ESM files.
 
+JavaScript with nothing to transform (no JSX or decorators, for example) comes
+back as it is, and `sourceMap()` returns `null` for it.
+
 A `.cts` file is CommonJS, so it cannot use ES module syntax (`import`, `export`,
 or `import.meta`): oxc-node does not compile a `.cts` file's module syntax to
 CommonJS the way `tsc` and `tsx` do, and the loader reports an error instead. Rename such a file to `.mts`, or write it

@@ -32,7 +32,8 @@ export declare class Output {
    */
   source(): string
   /**
-   * Returns the source map as a JSON string
+   * Returns the source map as a JSON string, or `null` for JavaScript with nothing to
+   * transform, which `source` returns as it is
    * Cache the result of this function if you need to use it multiple times
    */
   sourceMap(): string | null
