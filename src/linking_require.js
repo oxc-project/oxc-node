@@ -37,7 +37,8 @@ if (!require.cache) {
         decoder: new (builtin("node:util").TextDecoder)(),
         isProxy: builtin("node:util").types.isProxy,
         getCallSites: builtin("node:util").getCallSites,
-        Error: builtin("node:vm").runInThisContext("Error"),
+        // Not the global `Error`, which the program can replace.
+        Error: builtin("node:vm").runInThisContext("Object.getPrototypeOf(TypeError)"),
         // Not its `readFileSync`, which a test can replace for a time.
         fs: builtin("node:fs"),
         escape: builtin("node:querystring").escape,
@@ -168,30 +169,42 @@ if (!require.cache) {
       };
     };
 
-    // The functions on the call stack. `util.getCallSites()` gives no more than 200.
+    // The functions on the call stack. `util.getCallSites()` gives no more than 200, and then
+    // `Error` gives all of them. This does not call an accessor that the program put there.
     const getFrames = () => {
+      const sites = state.getCallSites(200, { sourceMap: false });
+      if (sites.length < 200) {
+        return sites;
+      }
       const { Error } = state;
-      const { prepareStackTrace, stackTraceLimit } = Error;
+      const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+      const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+      const define = (name, descriptor) =>
+        descriptor ? Object.defineProperty(Error, name, descriptor) : delete Error[name];
+      const replace = (name, before, value) =>
+        define(name, { configurable: before?.configurable ?? true, value, writable: true });
+      let frames;
       try {
-        Error.prepareStackTrace = (_, sites) =>
-          sites.map((site) => ({
+        replace("stackTraceLimit", limit, 1 / 0);
+        replace("prepareStackTrace", prepare, (_, all) => {
+          frames = all.map((site) => ({
             functionName: site.getFunctionName(),
             scriptName: site.getFileName(),
           }));
-        try {
-          Error.stackTraceLimit = 1 / 0;
-          const { stack } = new Error();
-          if (typeof stack === "object") {
-            return stack;
-          }
-        } finally {
-          Error.prepareStackTrace = prepareStackTrace;
-          Error.stackTraceLimit = stackTraceLimit;
+          return frames;
+        });
+        // Node.js calls the function when something reads the `stack`.
+        const { stack } = new Error();
+        if (stack === frames) {
+          return frames;
         }
       } catch {
-        // The program froze `Error`.
+        // The program froze `Error`, or the call stack is almost full.
+      } finally {
+        define("stackTraceLimit", limit);
+        define("prepareStackTrace", prepare);
       }
-      return state.getCallSites(200, { sourceMap: false });
+      return sites;
     };
 
     // Marks the files that wait for this request as started. Without it, the CommonJS loader runs
