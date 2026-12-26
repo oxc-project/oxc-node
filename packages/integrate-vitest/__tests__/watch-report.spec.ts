@@ -373,6 +373,53 @@ describe("paths a failed resolve looked for", () => {
     },
   );
 
+  test.each(["main.mts", "main.cts", "main.cjs"])(
+    "%s: the code behind the type declarations of another project's alias, and nothing after it",
+    async (entry) => {
+      const root = project({
+        "package.json": ESM,
+        "tsconfig.json": JSON.stringify({
+          files: [],
+          references: [{ path: "./tools" }, { path: "./api" }],
+        }),
+        "tools/tsconfig.json": JSON.stringify({ compilerOptions: { composite: true } }),
+        "api/tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "nodenext",
+            composite: true,
+            baseUrl: "..",
+            paths: {
+              "api/typed": [
+                "./api/typed.d.ts",
+                // Not for `tools`, whether it exists or not.
+                "./api/own.ts",
+                "./before.ts",
+                "./shared.ts",
+                "./after.ts",
+              ],
+            },
+          },
+        }),
+        "api/typed.d.ts": "export {};\n",
+        "shared.ts": 'console.log("shared");\n',
+        [`tools/${entry}`]: entry.endsWith(".mts")
+          ? 'import "api/typed";\n'
+          : 'require("api/typed");\n',
+      });
+      const { paths, stdout, code } = await spy(root, [...REGISTER, `./tools/${entry}`], {
+        WATCH_REPORT_DEPENDENCIES: "1",
+        OXC_TSCONFIG_PATH: "tsconfig.json",
+      });
+      expect(code).toBe(0);
+      expect(stdout).toBe("shared\n");
+      expect(paths).toContain("before.ts");
+      // The last one is what `baseUrl` leads to.
+      for (const path of ["api/own.ts", "after.ts", "api/typed.ts"]) {
+        expect(paths).not.toContain(path);
+      }
+    },
+  );
+
   test("a missing JSON module imported with an import attribute", async () => {
     // Plain Node.js reports both. Under the hooks, data.json used to be lost:
     // a request with import attributes returned before the candidates were sent.

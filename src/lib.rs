@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::{Cell, LazyCell, OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     cmp::Reverse,
     collections::{HashMap, HashSet},
     env,
@@ -337,23 +337,18 @@ impl TsconfigSource {
     }
 
     /// The project of an explicitly named config whose `paths` alias maps a bare request from
-    /// a file in `directory`, if any, with the [`mapped_files`] that are for that file. A
-    /// config found by discovery is already the project that claims the file.
+    /// the importer, if any, with the files to look for its code in, in that order. A config
+    /// found by discovery is already the project that claims the importer.
     ///
     /// `oxc_resolver` takes the alias of the nearest project the config references that has
     /// one, for the files the project's `paths` apply to, then the config's own. It does not
     /// say which project that was, so this repeats its search
     /// (`TsConfig::resolve_references_then_self_paths`). It looks only at the directory that
     /// `paths` are relative to, though, which projects share when they inherit them. This one
-    /// prefers the project that the file is in. Any other project counts only if it leads to
-    /// code that is not [foreign](Self::is_foreign), and without its foreign files. So those
-    /// make no difference, whether they exist or not.
-    fn alias_project(
-        &self,
-        resolver: &Resolver,
-        directory: &Path,
-        specifier: &str,
-    ) -> Option<(&TsConfig, Vec<PathBuf>)> {
+    /// prefers the project that the importer is in, with all its [`mapped_files`]. Any other
+    /// project counts only if it has [code for the importer](Self::code_for), with the files
+    /// that lead there. The other ones make no difference, whether they exist or not.
+    fn alias_project(&self, search: &CodeSearch<'_>) -> Option<(&TsConfig, Vec<PathBuf>)> {
         let Self::Manual(Some(itself), projects) = self else {
             return None;
         };
@@ -362,46 +357,46 @@ impl TsconfigSource {
             .iter()
             .filter(|projects| {
                 // The config's own `paths` apply to every file.
-                (directory.starts_with(&projects.paths_base) || is_itself(&projects.tsconfigs[0]))
-                    && !projects.aliases.resolve_path_alias_or_base_url(specifier).is_empty()
+                (search.directory.starts_with(&projects.paths_base)
+                    || is_itself(&projects.tsconfigs[0]))
+                    && !projects.aliases.resolve_path_alias_or_base_url(search.name).is_empty()
             })
             .flat_map(|projects| projects.tsconfigs.iter().map(AsRef::as_ref))
             .collect::<Vec<&TsConfig>>();
         // The nearest one first, and the config itself last.
         with_alias.sort_by_key(|tsconfig| {
-            Reverse(depth_above(tsconfig, directory).filter(|_| !is_itself(tsconfig)))
+            Reverse(depth_above(tsconfig, search.directory).filter(|_| !is_itself(tsconfig)))
         });
-        let package = LazyCell::new(|| {
-            let tsconfig = without_aliases(itself);
-            let context = &mut ResolverContext::default();
-            let found =
-                resolver.resolve_with_context(directory, specifier, Some(&tsconfig), context);
-            found.ok().filter(|found| can_load(found.path()))
-        });
-        let mut tried = ResolverContext::default();
-        let found = with_alias.into_iter().find_map(|project| {
-            let mut files = mapped_files(project, specifier);
-            if is_itself(project) || depth_above(project, directory).is_some() {
+        with_alias.into_iter().find_map(|project| {
+            let files = mapped_files(project, search.name);
+            if is_itself(project) || depth_above(project, search.directory).is_some() {
                 return Some((project, files));
             }
-            let mut has_code = false;
-            files.retain(|file| {
-                // The package is for every file, also when it is a link to a project.
-                if package_at(file, specifier, || package.as_ref()).is_some() {
-                    has_code = true;
-                    return true;
+            let mut with_code = Vec::new();
+            for file in files {
+                if let Some(code) = self.code_for(search, &file) {
+                    with_code.push(file);
+                    // The importer does not import itself, so what comes after it counts too.
+                    if Some(code.path()) != search.importer {
+                        break;
+                    }
                 }
-                let code = resolve_mapped(resolver, itself, directory, file, &mut tried)
-                    .filter(|found| can_load(found.path()));
-                let is_foreign =
-                    code.as_ref().is_some_and(|code| self.is_foreign(code.path(), directory));
-                has_code |= code.is_some() && !is_foreign;
-                !is_foreign
-            });
-            has_code.then_some((project, files))
-        });
-        report_missing(&tried);
-        found
+            }
+            (!with_code.is_empty()).then_some((project, with_code))
+        })
+    }
+
+    /// The code that a file which another project maps the request to has for the importer: the
+    /// package, also when it is a link to a project, or code outside of every project that the
+    /// importer is not in.
+    fn code_for(&self, search: &CodeSearch<'_>, file: &Path) -> Option<Resolution> {
+        let is_foreign = |file: &Path| self.is_foreign(file, search.directory);
+        search.package_at(file).cloned().or_else(|| {
+            if is_foreign(file) {
+                return None;
+            }
+            search.file(file).filter(|code| !is_foreign(code.path()))
+        })
     }
 
     /// Whether the file is in the folder of a project that `directory` is not in.
@@ -2688,6 +2683,11 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| SOURCE_FIRST_EXTENSIONS.contains(&extension))
 }
 
+/// Whether it is the source of a dependency, which can have its compiled file beside it.
+fn is_dependency_source(resolved: &Resolution) -> bool {
+    in_node_modules(resolved.path()) && is_source(resolved.path())
+}
+
 /// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
 /// The TypeScript source of a dependency is only under [`deps_mode`], and a dependency's
 /// addon is left out, as not every Node.js version can `import` it. The counterpart of
@@ -2731,29 +2731,6 @@ fn mapped_files(tsconfig: &TsConfig, specifier: &str) -> Vec<PathBuf> {
     files
 }
 
-/// The package that the request names, which `find` looks up, when one of the [`mapped_files`]
-/// is where it has that request: in `node_modules` (`"*": ["./types/*", "./node_modules/*"]`),
-/// or in the folder that a link there leads to, as in a workspace. The counterpart of
-/// `packageAt` in `packages/core/cjs-resolve.mjs`.
-fn package_at<'a>(
-    file: &Path,
-    specifier: &str,
-    find: impl FnOnce() -> Option<&'a Resolution>,
-) -> Option<&'a Resolution> {
-    if file.ends_with(Path::new("node_modules").join(specifier)) {
-        return find();
-    }
-    let folder = package_folder(file, specifier).unwrap_or(file);
-    if !folder.is_dir() {
-        return None;
-    }
-    find().filter(|package| {
-        folder.canonicalize().is_ok_and(|folder| {
-            package.path().canonicalize().is_ok_and(|file| file.starts_with(folder))
-        })
-    })
-}
-
 /// The folder of the package that the request names, if `file` is the request's subpath in it:
 /// `packages/api` for `packages/api/feature` and `api/feature`. The package's `exports` can lead
 /// to any file in there. Its `package.json` has to have the name, as `./feature` in the folder
@@ -2771,6 +2748,72 @@ fn package_folder<'a>(file: &'a Path, specifier: &str) -> Option<&'a Path> {
     (json.get("name")?.as_str().map(Path::new) == Some(&name)).then_some(folder)
 }
 
+/// The search for the code of a request that `paths` map to type declarations.
+struct CodeSearch<'a> {
+    resolver: &'a Resolver,
+    /// Its [`ExtensionOrder::Package`] variant, if `resolver` has another order: a dependency
+    /// runs what it compiled, not the source beside it.
+    package_resolver: Option<Arc<Resolver>>,
+    /// The config of the importer.
+    tsconfig: &'a TsConfig,
+    importer: Option<&'a Path>,
+    /// The directory to resolve from.
+    directory: &'a Path,
+    specifier: &'a str,
+    /// The specifier without the query and the fragment, which are not part of the name.
+    name: &'a str,
+    package: OnceCell<Option<Resolution>>,
+}
+
+impl CodeSearch<'_> {
+    fn find(&self, request: &str, tsconfig: &TsConfig) -> Option<Resolution> {
+        let mut tried = ResolverContext::default();
+        let mut resolve = |resolver: &Resolver| {
+            resolver.resolve_with_context(self.directory, request, Some(tsconfig), &mut tried)
+        };
+        let mut found = resolve(self.resolver);
+        if let Some(package_resolver) = &self.package_resolver
+            && found.as_ref().is_ok_and(is_dependency_source)
+        {
+            found = resolve(package_resolver);
+        }
+        // Any of these files would run instead of what comes after them.
+        report_missing(&tried);
+        found.ok().filter(|found| can_load(found.path()))
+    }
+
+    /// The code that one of the [`mapped_files`] leads to.
+    fn file(&self, file: &Path) -> Option<Resolution> {
+        let request = format!("{MAPPED_FILE}{}", &self.specifier[self.name.len()..]);
+        self.find(&request, &mapped_to(self.tsconfig, file.to_path_buf()))
+    }
+
+    /// The package that the request names.
+    fn package(&self) -> Option<&Resolution> {
+        let find = || self.find(self.specifier, &without_aliases(self.tsconfig));
+        self.package.get_or_init(find).as_ref()
+    }
+
+    /// The package, when one of the [`mapped_files`] is where it has the request: in
+    /// `node_modules` (`"*": ["./types/*", "./node_modules/*"]`), or in the folder that a link
+    /// there leads to, as in a workspace. The counterpart of `packageAt` in
+    /// `packages/core/cjs-resolve.mjs`.
+    fn package_at(&self, file: &Path) -> Option<&Resolution> {
+        if file.ends_with(Path::new("node_modules").join(self.name)) {
+            return self.package();
+        }
+        let folder = package_folder(file, self.name).unwrap_or(file);
+        if !folder.is_dir() {
+            return None;
+        }
+        self.package().filter(|package| {
+            folder.canonicalize().is_ok_and(|folder| {
+                package.path().canonicalize().is_ok_and(|file| file.starts_with(folder))
+            })
+        })
+    }
+}
+
 /// The request that [`mapped_to`] maps to a file. No package has such a name, so the resolver
 /// finds that file or nothing.
 const MAPPED_FILE: &str = "oxc-node mapped file";
@@ -2782,18 +2825,6 @@ fn mapped_to(tsconfig: &TsConfig, file: PathBuf) -> TsConfig {
     let paths = CompilerOptionsPathsMap::from_iter([(MAPPED_FILE.to_owned(), vec![file])]);
     copy.compiler_options.paths = Some(Arc::new(paths));
     copy
-}
-
-/// What the resolver finds for a mapped file.
-fn resolve_mapped(
-    resolver: &Resolver,
-    tsconfig: &TsConfig,
-    directory: &Path,
-    file: &Path,
-    tried: &mut ResolverContext,
-) -> Option<Resolution> {
-    let tsconfig = mapped_to(tsconfig, file.to_path_buf());
-    resolver.resolve_with_context(directory, MAPPED_FILE, Some(&tsconfig), tried).ok()
 }
 
 /// A copy of the config that maps no request to a file. The resolver keeps `customConditions`
@@ -4982,38 +5013,52 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
         TsconfigSource::Auto => &tsconfig,
     };
     let mut candidates = mapped_files(importer_project, specifier);
-    // Without references, there is no other project to take an alias from.
-    if candidates.is_empty() || tsconfig.references_resolved.is_empty() {
+    // Without references, or with a config found by discovery, there is no other project to
+    // take an alias from.
+    if candidates.is_empty()
+        || tsconfig.references_resolved.is_empty()
+        || matches!(tsconfig_source, TsconfigSource::Auto)
+    {
         return candidates;
     }
     let directory = parent.parent().unwrap_or(parent);
-    let Some((alias_project, others)) =
-        tsconfig_source.alias_project(resolver, directory, specifier)
-    else {
+    // Only the resolver can tell whether the first target that exists leads to type
+    // declarations: with `moduleSuffixes`, `./types/pkg.d.ts` can be `pkg.native.d.ts`, and a
+    // folder can name them as its `main`.
+    let first = candidates.iter().enumerate().find_map(|(index, file)| {
+        let tsconfig = mapped_to(&tsconfig, file.clone());
+        let context = &mut ResolverContext::default();
+        let found = resolver.resolve_with_context(directory, MAPPED_FILE, Some(&tsconfig), context);
+        found.ok().map(|found| (index, is_declaration_file(found.path())))
+    });
+    let Some((types, true)) = first else {
         return candidates;
     };
-    // The same project, or one that inherits the same `paths`, has nothing to add.
-    if others == candidates {
+    // After them, the code is looked for where [`create_resolve`] does, in the project it takes
+    // the alias from, and then in the rest of the importer's project, unless the other one is
+    // nearer to the importer.
+    // The conditions only decide whether there is a package: `register.mjs` finds its file.
+    let conditions = ["node", "require"].map(str::to_owned);
+    let search = CodeSearch {
+        resolver: &resolver_for_conditions(resolver, &conditions, ExtensionOrder::Package, true),
+        package_resolver: None,
+        tsconfig: &tsconfig,
+        importer: Some(parent),
+        directory,
+        specifier,
+        name: specifier,
+        package: OnceCell::new(),
+    };
+    let Some((alias_project, others)) = tsconfig_source.alias_project(&search) else {
         return candidates;
+    };
+    let mut rest = candidates.split_off(types + 1);
+    if depth_above(alias_project, directory) > depth_above(importer_project, directory) {
+        rest.clear();
     }
-    // After type declarations, the code is looked for where [`create_resolve`] does, in the
-    // project it takes the alias from, and then in the rest of the importer's project, unless
-    // the other one is nearer to the importer.
-    // Only the resolver can tell which target leads to them: with `moduleSuffixes`,
-    // `./types/pkg.d.ts` can be `pkg.native.d.ts`, and a folder can name them as its `main`.
-    let types = candidates.iter().position(|file| {
-        resolve_mapped(resolver, &tsconfig, directory, file, &mut ResolverContext::default())
-            .is_some_and(|found| is_declaration_file(found.path()))
-    });
-    if let Some(types) = types {
-        let mut rest = candidates.split_off(types + 1);
-        if depth_above(alias_project, directory) > depth_above(importer_project, directory) {
-            rest.clear();
-        }
-        for file in others.into_iter().chain(rest) {
-            if !candidates.contains(&file) {
-                candidates.push(file);
-            }
+    for file in others.into_iter().chain(rest) {
+        if !candidates.contains(&file) {
+            candidates.push(file);
         }
     }
     candidates
@@ -5271,8 +5316,6 @@ fn resolve_request<'env>(
     let mut resolution = resolve(resolver);
     // oxc's own answer, before any fallback below.
     let failed = resolution.is_err();
-    let is_dependency_source =
-        |resolved: &Resolution| in_node_modules(resolved.path()) && is_source(resolved.path());
     let package_resolver = || {
         resolver_for_conditions(
             base_resolver,
@@ -5321,41 +5364,34 @@ fn resolve_request<'env>(
     {
         // What the resolver split off as the query and the fragment is not part of the name.
         let query = mapped.query().into_iter().chain(mapped.fragment()).collect::<String>();
-        let alias = specifier.strip_suffix(&query).unwrap_or(&specifier);
-        let mapped_request = format!("{MAPPED_FILE}{}", &specifier[alias.len()..]);
-        let find_code = |request: &str, tsconfig: &TsConfig| {
-            let mut tried = ResolverContext::default();
-            let mut resolve = |resolver: &Resolver| {
-                resolver.resolve_with_context(directory, request, Some(tsconfig), &mut tried)
-            };
-            let mut found = resolve(resolver);
-            if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
-                found = resolve(&package_resolver());
-            }
-            // Any of these files would run instead of what comes after them.
-            report_missing(&tried);
-            found.ok().filter(|found| can_load(found.path()))
+        let name = specifier.strip_suffix(&query).unwrap_or(&specifier);
+        let search = CodeSearch {
+            resolver,
+            package_resolver: (order != ExtensionOrder::Package).then(package_resolver),
+            tsconfig: &tsconfig,
+            importer: parent_file,
+            directory,
+            specifier: resolver_specifier,
+            name,
+            package: OnceCell::new(),
         };
-        let package = LazyCell::new(|| find_code(resolver_specifier, &without_aliases(&tsconfig)));
         // One file at a time, so that one that fails to resolve does not keep the next from
         // being tried. The `baseUrl` is the one of the project that has the alias.
         let files = tsconfig_source
-            .alias_project(resolver, directory, alias)
-            .map_or_else(|| mapped_files(&tsconfig, alias), |(_, files)| files);
+            .alias_project(&search)
+            .map_or_else(|| mapped_files(&tsconfig, name), |(_, files)| files);
         let code = files
             .into_iter()
             .find_map(|file| {
                 // A package is loaded by its `exports`, also when a target names its folder.
-                let found = package_at(&file, alias, || package.as_ref())
-                    .cloned()
-                    .or_else(|| find_code(&mapped_request, &mapped_to(&tsconfig, file)))?;
+                let found = search.package_at(&file).cloned().or_else(|| search.file(&file))?;
                 if found.path().parent() == parent_file.and_then(Path::parent) {
                     per_importer.set(true);
                 }
                 // A file that wraps the package it is named after does not import itself.
                 (Some(found.path()) != parent_file).then_some(found)
             })
-            .or_else(|| package.clone());
+            .or_else(|| search.package().cloned());
         if let Some(code) = code {
             resolution = Ok(code);
         }

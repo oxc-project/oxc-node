@@ -463,9 +463,11 @@ test.each(
     ...Object.fromEntries(
       names.map((name) => [
         `node_modules/${name}/package.json`,
-        JSON.stringify({ name, exports: "./main.js" }),
+        JSON.stringify({ name, exports: { import: "./main.js", require: "./main.js" } }),
       ]),
     ),
+    // Its compiled file runs, not the source beside it.
+    "node_modules/exported/main.ts": 'export const from: string = "source";\n',
   });
   // For a JavaScript file, an installed package comes before the aliases of another project.
   // Without a project of its own, the root's are its own.
