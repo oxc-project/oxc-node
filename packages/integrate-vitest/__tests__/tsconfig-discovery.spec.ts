@@ -1051,6 +1051,37 @@ test("a tsconfig that extends a missing file is reported", () => {
   }
 });
 
+// Issue #1014: folders share the scan of what is above them, so each folder still has
+// to report the first broken config on its own way up.
+test("sibling folders each report the broken tsconfig that they lead to", () => {
+  const broken = (base: string) => JSON.stringify({ extends: base, include: ["other"] });
+  const root = createProject({
+    "package.json": JSON.stringify({ type: "module" }),
+    "tsconfig.json": broken("./missing-root.json"),
+    "a/tsconfig.json": broken("./missing-a.json"),
+    "a/entry.ts": `import { deep } from "./deep/z.ts";
+import { b } from "../b/x.ts";
+import { c } from "../c/y.ts";
+console.log(deep + b + c);
+`,
+    "a/deep/z.ts": 'export const deep = "deep";\n',
+    "b/tsconfig.json": broken("./missing-b.json"),
+    "b/x.ts": 'export const b = "b";\n',
+    "c/y.ts": 'export const c = "c";\n',
+  });
+  try {
+    const ran = runWithHooks(join(root, "a"), "./entry.ts");
+    const reported = ran.stderr
+      .split("\n")
+      .map((line) => /missing-\w+(?=\.json, .* does not exist; ignoring it$)/.exec(line)?.[0]);
+    expect(reported, "each missing base once").toHaveLength(3);
+    expect(new Set(reported)).toEqual(new Set(["missing-a", "missing-b", "missing-root"]));
+    expect(ran.stdout.trim(), "the run goes on without a config").toBe("deepbc");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // Discovery skips a tsconfig it cannot open and walks on to a grandparent
 // without returning an error, so the skip is reported on its own. Mode bits
 // stop neither root nor Windows from reading the file.
@@ -1104,6 +1135,38 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(ran.stdout.trim(), "discovery walks on to the root config").toBe("from lib");
     } finally {
       chmodSync(join(root, "mid", "tsconfig.json"), 0o644);
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+// Issue #1014: files of one folder share the scan for skipped configs, but only
+// when it ends at the same place. `mid/tsconfig.json` claims `entry.ts`, so nothing
+// above it is reached; nothing claims `plain.js`, so the walk goes on to the root.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "an unreadable tsconfig skipped only for the second file of a folder is reported",
+  () => {
+    const root = createProject({
+      "package.json": JSON.stringify({ type: "module" }),
+      "tsconfig.json": "{}",
+      "mid/tsconfig.json": JSON.stringify({ include: ["src"] }),
+      "mid/src/owned.ts": 'console.log("owned");\n',
+      "mid/src/entry.ts": 'import { x } from "./plain.js";\nconsole.log(x);\n',
+      "mid/src/plain.js": 'export const x = "plain";\n',
+    });
+    chmodSync(join(root, "tsconfig.json"), 0o000);
+    try {
+      const owned = runWithHooks(join(root, "mid", "src"), "./owned.ts");
+      expect(owned.stderr, "the walk stops below the unreadable config").toBe("");
+      expect(owned.stdout.trim()).toBe("owned");
+
+      const ran = runWithHooks(join(root, "mid", "src"), "./entry.ts");
+      expect(ran.stderr, "the unreadable config must be reported once").toMatch(
+        warning(join(root, "tsconfig.json"), "skipping it"),
+      );
+      expect(ran.stdout.trim()).toBe("plain");
+    } finally {
+      chmodSync(join(root, "tsconfig.json"), 0o644);
       rmSync(root, { recursive: true, force: true });
     }
   },
