@@ -713,10 +713,45 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         'console.log("after the delete:", one(), two());\n',
     });
     expect(run(root, "./main.ts", ["--import", "./hooks.mjs"])).toContain(
-      "load shared\nfirst run\nload shared\nafter the error: 2 2\n" +
-        "load shared\nafter the delete: 3 3\n",
+      "load shared\nfirst run\nload shared\nafter the error: 2 2\n" + "after the delete: 3 3\n",
     );
   });
+
+  test.skipIf(RUNS_TYPES)(
+    "runs a synchronous load hook once for a TypeScript file without ES module syntax",
+    () => {
+      const root = fixture({
+        "hooks.cjs":
+          'require("node:module").registerHooks({\n  load(url, context, nextLoad) {\n' +
+          '    if (/\\/(?:shared|dep)\\.c?ts$/.test(url)) console.log("load", url.split("/").pop());\n' +
+          "    return nextLoad(url, context);\n  },\n});\n",
+        "dep.cts": 'const dep: string = "dep";\nmodule.exports = { dep };\n',
+        "shared.ts":
+          'const { dep } = require("./dep.cts");\nconst name: string = `shared ${dep}`;\nmodule.exports = { name };\n',
+        "app.ts": 'import shared from "./shared";\nexport const app = (shared as any).name;\n',
+        "main.ts":
+          'import "./hooks.cjs";\nimport { app } from "./app";\nconsole.log("app:", app);\n',
+      });
+      expect(run(root, "./main.ts")).toContain("load shared.ts\nload dep.cts\napp: shared dep\n");
+    },
+  );
+
+  test.skipIf(RUNS_TYPES)(
+    "keeps a TypeScript file without ES module syntax for a later `import()`",
+    () => {
+      const root = fixture({
+        "shared.ts":
+          'const name: string = "shared";\nconsole.log("run shared");\nmodule.exports = { name };\n',
+        "main.ts":
+          'import { registerHooks } from "node:module";\nimport shared from "./shared";\n' +
+          "const hook = registerHooks({ load: (url, context, nextLoad) => nextLoad(url, context) });\n" +
+          'import("./shared.ts")\n' +
+          '  .then((ns: any) => console.log("same:", ns.default === shared, ns.name))\n' +
+          "  .finally(() => hook.deregister());\n",
+      });
+      expect(run(root, "./main.ts")).toContain("run shared\nsame: true shared\n");
+    },
+  );
 
   test("lets a patched `Module._resolveFilename` load a file for the importer", () => {
     const root = fixture({
@@ -746,6 +781,18 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "  getPrototypeOf: () => Object.getPrototypeOf(load()),\n});\n",
       "client.cjs": 'exports.name = "client";\n',
       "main.ts": 'import app from "./app";\nconsole.log("name:", app.name);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("name: client\n");
+  });
+
+  test("does not call a getter for `module.exports`", () => {
+    const root = fixture({
+      "app.ts":
+        'import { join } from "node:path";\nlet client: any;\n' +
+        'Object.defineProperty(module, "exports", {\n' +
+        '  get: () => (client ??= require(join(__dirname, "client.cjs"))),\n});\n',
+      "client.cjs": 'exports.name = "client";\n',
+      "main.ts": 'import app from "./app";\nconsole.log("name:", (app as any).name);\n',
     });
     expect(run(root, "./main.ts")).toContain("name: client\n");
   });

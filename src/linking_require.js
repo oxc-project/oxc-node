@@ -36,7 +36,8 @@ if (!require.cache) {
         // Not its `readFileSync`, which a test can replace for a time.
         fs: builtin("node:fs"),
         escape: builtin("node:querystring").escape,
-        // The URLs of the files that the load hook left to the CommonJS loader.
+        // The files that the load hook left to the CommonJS loader, by URL, and whether the
+        // `require()` of a compiled file keeps them too.
         uncompiled: Object.create(null),
       };
       if (Object.isExtensible(Module)) {
@@ -69,6 +70,11 @@ if (!require.cache) {
       parentURL?.startsWith("file:") &&
       toPath(parentURL) === filename;
 
+    const fromDisk = (path) => ({
+      format: "commonjs",
+      source: state.fs.readFileSync(path, "utf8"),
+    });
+
     // With a hook like these, Node.js 24.8 to 24.11.0 reject the null source that stands for a
     // CommonJS file on the disk.
     const loadNext = (url, context, nextLoad) => {
@@ -83,12 +89,7 @@ if (!require.cache) {
         ) {
           throw error;
         }
-        return {
-          format: "commonjs",
-          source: state.fs.readFileSync(toPath(url)),
-          shortCircuit: true,
-          fromDisk: true,
-        };
+        return { ...fromDisk(toPath(url)), shortCircuit: true, fromDisk: true };
       }
     };
 
@@ -96,13 +97,16 @@ if (!require.cache) {
     // the `require()` of this file, whose request the hooks of the outer one must not take.
     let current;
 
-    // Gives the next request from `filename` these results, in place of the other hooks.
+    // Gives the next request from `filename` these results, in place of the other hooks. `loaded`
+    // is a function, because a patched `Module._load` can answer without the file.
     const provide = (filename, resolved, loaded, commonjs) => {
+      let provided = false;
       const hooks = Module.registerHooks({
         resolve(specifier, context, nextResolve) {
-          if (current !== hooks || !isFrom(context, filename, commonjs)) {
+          if (provided || current !== hooks || !isFrom(context, filename, commonjs)) {
             return nextResolve(specifier, context);
           }
+          provided = true;
           if (loaded === undefined) {
             hooks.deregister();
           }
@@ -113,7 +117,10 @@ if (!require.cache) {
             return loadNext(url, context, nextLoad);
           }
           hooks.deregister();
-          return { ...loaded, shortCircuit: true };
+          // The CommonJS loader has formats of its own for a TypeScript file.
+          const result = loaded();
+          const format = commonjs ? context.format : result.format;
+          return { ...result, format, shortCircuit: true };
         },
       });
       return hooks;
@@ -142,7 +149,8 @@ if (!require.cache) {
     // With such a prototype, Node.js warns about a name that an unfinished file does not export
     // yet. It removes the proxy only from a file that the CommonJS loader started.
     const warns = () => {
-      const { exports } = module;
+      // Not `module.exports`, which can be a getter that calls the `require()` of this file.
+      const exports = Object.getOwnPropertyDescriptor(module, "exports")?.value;
       return (
         Object(exports) === exports &&
         !state.isProxy(exports) &&
@@ -165,7 +173,7 @@ if (!require.cache) {
           return module.require(id);
         }
         let resolved;
-        let uncompiled = false;
+        let uncompiled;
         let cached;
         let loaded;
         // Apart from the `load` hook: with a `resolve` hook, an `import()` that `id` runs puts
@@ -178,10 +186,11 @@ if (!require.cache) {
             resolver.deregister();
             resolved = nextResolve(specifier, context);
             // The CommonJS loader forgets a file that failed, and other code can delete one.
-            if (state.uncompiled[resolved.url] && Module._cache[toPath(resolved.url)]) {
-              uncompiled = true;
+            uncompiled = state.uncompiled[resolved.url];
+            if (uncompiled?.linked || (uncompiled && Module._cache[toPath(resolved.url)])) {
               throw hooks;
             }
+            uncompiled = undefined;
             return resolved;
           },
         });
@@ -209,15 +218,16 @@ if (!require.cache) {
                 throw hooks;
               }
             } else if (/^module\b/.test(result.format) && mayImport(result.source)) {
-              loaded = result;
+              loaded = () => result;
               throw hooks;
             } else if (
               result.format === "commonjs" &&
               (result.fromDisk || result.source == null) &&
               /^file:[^?#]+\.(?:[cm]?ts|[jt]sx)(?:[?#]|$)/.test(url)
             ) {
-              state.uncompiled[url] = true;
-              uncompiled = true;
+              // The next hooks ran already, so the CommonJS loader gets the text from here.
+              loaded = () => fromDisk(toPath(url));
+              uncompiled = state.uncompiled[url] = { linked: false };
               throw hooks;
             }
             return result;
@@ -235,14 +245,31 @@ if (!require.cache) {
           hooks.deregister();
         }
         if (uncompiled) {
+          const path = toPath(resolved.url);
+          let exports;
           // The resolve hooks of the program ran already. This is not `module.require()`, which the
           // program can replace with the `require()` of this file.
-          current = provide(module.filename, { url: resolved.url }, undefined, true);
+          current = provide(module.filename, { url: resolved.url }, loaded, true);
           try {
-            return Module._load(toPath(resolved.url), module);
+            exports = Module._load(path, module);
           } finally {
             current.deregister();
           }
+          // An `import()` of the file finds what this `require()` keeps. Without it, Node.js 24.8
+          // to 24.11.0 fail as above if the program has a `load` hook. A `node:` name does not go
+          // through `Module._resolveFilename`, which the program can patch.
+          if (!uncompiled.linked && Module._cache[path]?.loaded) {
+            current = provide(module.filename, resolved, () => fromDisk(path));
+            try {
+              load(`node:${resolved.url}`);
+              uncompiled.linked = true;
+            } catch {
+              // The file is no longer on the disk. It ran, so this is not an error.
+            } finally {
+              current.deregister();
+            }
+          }
+          return exports;
         }
         if (loaded === undefined) {
           return cached.exports;
