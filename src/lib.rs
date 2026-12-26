@@ -25,7 +25,7 @@ use oxc::{
             BindingRestElement, CallExpression, Class, ClassElement, Declaration, Decorator,
             Directive, ExportDefaultDeclarationKind, Expression, ForOfStatement, FormalParameter,
             FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
-            ImportMeta, JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
+            JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
             PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget, Statement, StringLiteral,
             TSModuleReference, TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
@@ -2683,25 +2683,6 @@ fn is_commonjs_file(path: &Path) -> bool {
     }
 }
 
-/// Whether the load hook runs a file of a `"type": "commonjs"` package as an ES module for
-/// its `import`, `export` or `import.meta`: `.cts` and `.cjs` files stay CommonJS.
-fn is_module_by_syntax(path: &Path, program: &Program<'_>) -> bool {
-    struct ImportMetaFinder(bool);
-
-    impl<'a> Visit<'a> for ImportMetaFinder {
-        fn visit_import_meta(&mut self, _it: &ImportMeta) {
-            self.0 = true;
-        }
-    }
-
-    source_type_from_path(path).is_some_and(|source_type| source_type.is_unambiguous())
-        && (has_module_declaration(program) || {
-            let mut finder = ImportMetaFinder(false);
-            finder.visit_program(program);
-            finder.0
-        })
-}
-
 /// Whether the file has the `.mts` or `.mjs` extension of an ES module.
 fn has_module_extension(path: &Path) -> bool {
     path.extension()
@@ -2910,6 +2891,9 @@ fn oxc_transform<S: TryAsStr>(
         && !has_esm_syntax(&program, &module_record)
         && parsed_as_esm(&program, &module_record);
 
+    let has_module_syntax =
+        source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
+
     // `Module::Esm` and `Module::Preserve` emit identically for ES module input; the only
     // difference is that `Esm` makes the `import =` / `export =` lowerings report a
     // transform error instead of emitting a bare `require()` / `module.exports` that would
@@ -2934,6 +2918,7 @@ fn oxc_transform<S: TryAsStr>(
         compiler_options,
         effective_module,
         enable_top_level_await && !flip_to_module,
+        has_module_syntax,
         helper_module_name,
         module_runner,
         glob_importer(&module_record, src_path, cwd),
@@ -3187,6 +3172,8 @@ fn transform_program<'a>(
     compiler_options: Option<&CompilerOptions>,
     module_target: Option<Module>,
     enable_top_level_await: bool,
+    // The load hook runs the file as an ES module for its syntax, in a CommonJS package too.
+    has_module_syntax: bool,
     helper_module_name: Option<&str>,
     mut module_runner: Option<&mut ModuleRunner>,
     glob_importer: Option<String>,
@@ -3350,7 +3337,7 @@ fn transform_program<'a>(
         if matches!(module_target, Some(Module::CommonJS))
             && enable_top_level_await
             && has_top_level_await(program)
-            && (!is_commonjs_file(src_path) || is_module_by_syntax(src_path, program))
+            && (has_module_syntax || !is_commonjs_file(src_path))
         {
             return Err(require_async_module_error(src_path));
         }
@@ -3551,7 +3538,7 @@ const SSR_DYNAMIC_IMPORT: &str = "__vite_ssr_dynamic_import__";
 /// them at its top level; as CommonJS that would redeclare a parameter or a helper, or
 /// hand the helpers the module's own `Object` or `Symbol` before it is initialized, so
 /// such a module stays an ES module.
-const COMMONJS_RESERVED: [&str; 10] = [
+const COMMONJS_RESERVED: [&str; 11] = [
     "exports",
     "require",
     "module",
@@ -3562,6 +3549,7 @@ const COMMONJS_RESERVED: [&str; 10] = [
     "__exportStar",
     "Object",
     "Symbol",
+    "globalThis",
 ];
 
 /// `tsc`'s helpers, as it emits them without `importHelpers`. A module is taken as-is
@@ -5631,6 +5619,7 @@ fn load_commonjs_esm(
             resolved_compiler_options,
             Some(Module::CommonJS),
             false,
+            true,
             helper_module_name.as_deref(),
             Some(&mut ModuleRunner { load_hook: true, ..ModuleRunner::commonjs() }),
             glob_importer(&module_record, &path, None),
@@ -5654,6 +5643,7 @@ fn load_commonjs_esm(
         resolved_compiler_options,
         Some(Module::Esm),
         false,
+        true,
         helper_module_name.as_deref(),
         None,
         glob_importer(&module_record, &path, None),
@@ -5712,6 +5702,7 @@ fn reject_cts_module_syntax(
         resolved_compiler_options,
         Some(Module::CommonJS),
         true,
+        false,
         None,
         None,
         // Only the verdict on the module syntax is kept.
