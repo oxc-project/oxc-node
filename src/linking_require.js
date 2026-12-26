@@ -7,6 +7,9 @@
 // static import. The CommonJS loader can link: it runs an ES module whose only import is the
 // stopped one, by its URL. This `require()` then finds it linked.
 //
+// It also runs the text on the disk of a file that the load hook leaves to the CommonJS loader,
+// so the CommonJS loader gets the TypeScript ones.
+//
 // The code of the file can declare any name but those in `COMMONJS_RESERVED`, so this uses
 // another global only in a `try`.
 if (!require.cache) {
@@ -29,7 +32,9 @@ if (!require.cache) {
         running: 0,
         toPath: builtin("node:url").fileURLToPath,
         decoder: new (builtin("node:util").TextDecoder)(),
-        readFile: builtin("node:fs").readFileSync,
+        isProxy: builtin("node:util").types.isProxy,
+        // Not its `readFileSync`, which a test can replace for a time.
+        fs: builtin("node:fs"),
         escape: builtin("node:querystring").escape,
       };
       if (Object.isExtensible(Module)) {
@@ -49,6 +54,11 @@ if (!require.cache) {
       );
     };
 
+    // Node.js marks a file that the CommonJS loader did not start.
+    const unstarted = Object.getOwnPropertySymbols(module).find(
+      ({ description }) => description === "kIsCachedByESMLoader",
+    );
+
     // Other code can make requests too: a hook that loads a module to resolve another one.
     const isFrom = ({ parentURL }, filename) =>
       parentURL?.startsWith("file:") && toPath(parentURL) === filename;
@@ -67,7 +77,12 @@ if (!require.cache) {
         ) {
           throw error;
         }
-        return { format: "commonjs", source: state.readFile(toPath(url)), shortCircuit: true };
+        return {
+          format: "commonjs",
+          source: state.fs.readFileSync(toPath(url)),
+          shortCircuit: true,
+          fromDisk: true,
+        };
       }
     };
 
@@ -118,11 +133,18 @@ if (!require.cache) {
       }
     };
 
+    const exportsPrototype = () => Object.getPrototypeOf(Object(module.exports));
+
+    // The URLs of the files that the CommonJS loader compiles.
+    const uncompiled = [];
+
     const linkingRequire = (id) => {
-      const before = { current, loaded: module.loaded };
-      // The CommonJS loader runs this file again for a file below `id` that imports it back,
-      // except when it is loaded. Then it gives the exports that exist, as for any cycle.
-      module.loaded = true;
+      const before = { current, unstarted: module[unstarted], prototype: exportsPrototype() };
+      // Without this, the CommonJS loader runs this file again for a file below `id` that imports
+      // it back. It must do that after an error in this file, so this is only for the request.
+      if (before.unstarted) {
+        module[unstarted] = false;
+      }
       try {
         // `load` ends the process for an ES module that the CommonJS loader linked and that
         // still runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
@@ -141,6 +163,9 @@ if (!require.cache) {
             }
             resolver.deregister();
             resolved = nextResolve(specifier, context);
+            if (uncompiled.includes(resolved.url)) {
+              throw hooks;
+            }
             return resolved;
           },
         });
@@ -151,11 +176,12 @@ if (!require.cache) {
             }
             hooks.deregister();
             const result = loadNext(url, context, nextLoad);
-            if (url !== resolved.url) {
-              // Node.js had `id` linked already, and runs it now.
+            if (url !== resolved.url || context.importAttributes === undefined) {
+              // Node.js had `id` linked already, and runs it now. The CommonJS loader has no import
+              // attributes.
               return result;
             }
-            if (context.importAttributes?.type === "json") {
+            if (context.importAttributes.type === "json") {
               // `load` fails for a JSON file that the CommonJS loader read before. It reads a
               // file again for a URL with a query or a hash.
               cached =
@@ -167,6 +193,13 @@ if (!require.cache) {
               }
             } else if (/^module\b/.test(result.format) && mayImport(result.source)) {
               loaded = result;
+              throw hooks;
+            } else if (
+              result.format === "commonjs" &&
+              (result.fromDisk || result.source == null) &&
+              /^file:[^?#]+\.(?:[cm]?ts|[jt]sx)(?:[?#]|$)/.test(url)
+            ) {
+              uncompiled.push(url);
               throw hooks;
             }
             return result;
@@ -183,6 +216,9 @@ if (!require.cache) {
           resolver.deregister();
           hooks.deregister();
         }
+        if (uncompiled.includes(resolved.url)) {
+          return module.require(toPath(resolved.url));
+        }
         if (loaded === undefined) {
           return cached.exports;
         }
@@ -195,7 +231,15 @@ if (!require.cache) {
         }
       } finally {
         current = before.current;
-        module.loaded = before.loaded;
+        if (before.unstarted) {
+          module[unstarted] = true;
+        }
+        // With a proxy, Node.js warns about a name that an unfinished file does not export yet. It
+        // removes the proxy only from a file that the CommonJS loader started.
+        const prototype = exportsPrototype();
+        if (prototype !== before.prototype && state.isProxy(prototype)) {
+          Object.setPrototypeOf(module.exports, before.prototype);
+        }
       }
     };
     return Object.assign(linkingRequire, load);

@@ -549,6 +549,131 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts")).toContain("shared: true 1\n");
   });
 
+  test("does not say that a file is loaded while it still runs", () => {
+    const root = fixture({
+      "state.ts":
+        "export const isLoaded = () => module.loaded;\n" +
+        'const { before } = require("./user");\n' +
+        'console.log("loaded:", before, isLoaded());\n',
+      "user.ts": 'import { isLoaded } from "./state";\nexport const before = isLoaded();\n',
+      "main.ts":
+        'import { isLoaded } from "./state.ts";\nconsole.log("loaded after:", isLoaded());\n',
+    });
+    expect(run(root, "./main.ts")).toContain("loaded: false false\nloaded after: true\n");
+  });
+
+  test("runs a file again after an error in it", () => {
+    const root = fixture({
+      "flaky.ts":
+        'import { dep } from "./lib.mjs";\nconst state = globalThis as any;\n' +
+        "state.runs = (state.runs ?? 0) + 1;\n" +
+        'if (state.runs === 1) throw new Error("first run");\nexport const runs = [dep, state.runs];\n',
+      "lib.mjs": 'export { dep } from "./dep.mjs";\n',
+      "dep.mjs": 'export const dep = "dep";\n',
+      "main.ts":
+        'import { createRequire } from "node:module";\n' +
+        'try { require("./flaky"); } catch (error: any) { console.log(error.message); }\n' +
+        'console.log("runs:", createRequire(__filename)("./flaky").runs.join());\n',
+    });
+    expect(run(root, "./main.ts")).toContain("first run\nruns: dep,2\n");
+  });
+
+  test("reads a CommonJS dependency after a test replaced `fs.readFileSync`", () => {
+    const root = fixture({
+      "config.ts":
+        'import { readFileSync } from "node:fs";\n' +
+        'export const text = () => readFileSync("config.txt", "utf8");\n',
+      "node_modules/dep/index.js": 'exports.dep = "dep";\n',
+      "app.ts": 'import { dep } from "dep";\nexport const app = `app ${dep}`;\n',
+      "main.mjs":
+        'import fs from "node:fs";\nconst { readFileSync } = fs;\n' +
+        "fs.readFileSync = (path, ...rest) =>\n" +
+        '  String(path).endsWith(".ts") ? readFileSync(path, ...rest) : "text";\nconst { text } = await import("./config.ts");\n' +
+        "const replaced = text();\nfs.readFileSync = readFileSync;\n" +
+        'const { app } = await import("./app.ts");\nconsole.log("read:", replaced, app);\n',
+    });
+    expect(run(root, "./main.mjs")).toContain("read: text app dep\n");
+  });
+
+  // The load hook leaves these to the CommonJS loader, so their type syntax is still there.
+  test.each(["./main.ts", "./main.mts"])(
+    "compiles a TypeScript file without ES module syntax from %s",
+    (entry) => {
+      const root = fixture({
+        "setup.ts": '(globalThis as any).ready = "setup" as string;\n',
+        "run.ts": "const run = (n: number): string => `run ${n}`;\nexport = run;\n",
+        "legacy.cts":
+          'import esm = require("./lib.mjs");\n' +
+          "const text: string = esm.lib;\nexport = { text };\n",
+        "lib.mjs": 'export { dep as lib } from "./dep.mjs";\n',
+        "dep.mjs": 'export const dep = "dep";\n',
+        "app.ts":
+          'export const name = "app";\nimport "./setup";\nimport run from "./run";\n' +
+          'import legacy from "./legacy.cjs";\n' +
+          'console.log("files:", (globalThis as any).ready, run(1), legacy.text);\n',
+        [entry]: 'import { name } from "./app.ts";\nconsole.log("name:", name);\n',
+      });
+      expect(run(root, entry)).toContain("files: setup run 1 dep\nname: app\n");
+    },
+  );
+
+  test("lets a hook replace a TypeScript file without ES module syntax", () => {
+    const root = fixture({
+      "hooks.mjs":
+        'import { register } from "node:module";\nregister("./hooks-impl.mjs", import.meta.url);\n',
+      "hooks-impl.mjs":
+        'import { writeSync } from "node:fs";\n' +
+        "export async function resolve(specifier, context, nextResolve) {\n" +
+        "  const result = await nextResolve(specifier, context);\n" +
+        "  return /\\/(?:db|mock)\\.ts$/.test(result.url)\n" +
+        '    ? { ...result, url: result.url.replace("/db.ts", "/mock.ts") + "?v=1" }\n' +
+        "    : result;\n}\n" +
+        "export async function load(url, context, nextLoad) {\n" +
+        '  if (url.includes("/mock.ts")) writeSync(1, "load mock\\n");\n' +
+        "  return nextLoad(url, context);\n}\n",
+      "db.ts": 'console.log("real");\nexport = { name: "real" as string };\n',
+      "mock.ts": 'export = { name: "mock" as string };\n',
+      "app.ts":
+        'import db from "./db";\n' +
+        'export const names = () => [db.name, require("./db").name, require("./db") === db];\n',
+      "main.ts": 'import { names } from "./app.ts";\nconsole.log("names:", names().join());\n',
+    });
+    const output = run(root, "./main.ts", ["--import", "./hooks.mjs"]);
+    expect(output).toContain("names: mock,mock,true\n");
+    expect(output).not.toContain("real");
+    expect(output.match(/load mock/g)).toHaveLength(1);
+  });
+
+  test("leaves the prototype of `module.exports` alone in an import cycle", () => {
+    const root = fixture({
+      "app.ts":
+        'import { sep } from "node:path";\nmodule.exports = { name: `app${sep.length}` };\n' +
+        'module.exports.legacy = require("./legacy.cjs").text;\n',
+      "legacy.cts":
+        'import app = require("./app");\nconst text: string = `legacy ${app.name}`;\nexport = { text };\n',
+      "main.ts":
+        'import app from "./app";\n' +
+        'console.log("plain:", Object.getPrototypeOf(app) === Object.prototype, JSON.stringify(app));\n',
+    });
+    // Some Node.js releases run `app.ts` twice here, so its `legacy` differs.
+    expect(run(root, "./main.ts")).toContain('plain: true {"name":"app1"');
+  });
+
+  test("reports a cycle of ES modules to the file that closes it", () => {
+    const root = fixture({
+      "app.ts": 'import { lib } from "./lib.mjs";\nexport const app = `app ${lib}`;\n',
+      "lib.mjs": 'import "./legacy.cjs";\nexport const lib = "lib";\n',
+      "legacy.cjs":
+        'try { require("./lib.mjs"); } catch (error) { console.log("caught:", error.code); }\n',
+      "main.mts":
+        'import { app } from "./app.ts";\nimport { lib } from "./lib.mjs";\n' +
+        'console.log("main:", app, lib);\n',
+    });
+    expect(run(root, "./main.mts")).toContain(
+      "caught: ERR_REQUIRE_CYCLE_MODULE\nmain: app lib lib\n",
+    );
+  });
+
   test("loads files while a test replaces `process`", () => {
     const root = fixture({
       "platform.ts": 'export const windows = process.platform === "win32";\n',
