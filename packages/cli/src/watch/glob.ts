@@ -39,36 +39,45 @@ function nodeMatchesGlob(what: string): (p: string, g: string) => boolean {
 // `@ + !` mean something only before `(`: scoped packages and `(group)` folders are literal.
 const GLOB_CHARS = /[*?[\]{}]|[+@!]\(/;
 
-const MAX_EXPANSIONS = 64;
+// How many patterns the groups of one `--include` or `--exclude` glob may stand for. Node.js
+// expands them as well, for the first file at the latest, and has no such limit: it takes 0.2 s
+// for 4096 patterns, and more than 10 s for 65536.
+const MAX_EXPANSIONS = 4096;
 
 /**
- * `a/{b,c/d}/e` → `a/b/e`, `a/c/d/e`. Groups without a comma (`{1..3}`) stay. Too many
- * alternatives: the pattern as it is. `\\` escapes, except on Windows, where it is a separator.
+ * `a/{b,c/d}/e` → `a/b/e`, `a/c/d/e`. Groups without a comma (`{1..3}`) stay. Throws for too
+ * many alternatives. `\\` escapes, except on Windows, where it is a separator.
  */
 export function expandBraces(pattern: string, win: boolean): string[] {
-  let depth = 0;
-  let start = -1;
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === "\\" && !win) {
-      i++;
-    } else if (c === "{") {
-      if (depth++ === 0) start = i;
-    } else if (c === "}" && depth > 0 && --depth === 0) {
-      const alts = splitTop(pattern.slice(start + 1, i), win);
-      if (alts.length < 2) continue;
-      const [pre, post] = [pattern.slice(0, start), pattern.slice(i + 1)];
-      const out: string[] = [];
-      for (const alt of alts) {
-        for (const one of expandBraces(pre + alt + post, win)) {
-          out.push(one);
-          if (out.length > MAX_EXPANSIONS) return [pattern];
-        }
+  const out: string[] = [];
+  const expand = (current: string) => {
+    let depth = 0;
+    let start = -1;
+    for (let i = 0; i < current.length; i++) {
+      const c = current[i];
+      if (c === "\\" && !win) {
+        i++;
+      } else if (c === "{") {
+        if (depth++ === 0) start = i;
+      } else if (c === "}" && depth > 0 && --depth === 0) {
+        const alts = splitTop(current.slice(start + 1, i), win);
+        if (alts.length < 2) continue;
+        const [pre, post] = [current.slice(0, start), current.slice(i + 1)];
+        for (const alt of alts) expand(pre + alt + post);
+        return;
       }
-      return out;
     }
-  }
-  return [pattern];
+    // Counted here, not once all are there: their number grows exponentially with the groups.
+    if (out.length === MAX_EXPANSIONS) {
+      throw new Error(
+        `the braces of the glob "${pattern}" stand for more than ${MAX_EXPANSIONS} patterns: ` +
+          "use `*` for some of them, or several globs",
+      );
+    }
+    out.push(current);
+  };
+  expand(pattern);
+  return out;
 }
 
 // Split a group's body at its own commas, not those of groups inside it.
@@ -143,6 +152,8 @@ export function makeMatcher(opts: {
 
   const globs = [...include, ...exclude].filter((p) => GLOB_CHARS.test(p));
   const matchesGlob = globs.length ? nodeMatchesGlob("--include and --exclude globs") : undefined;
+  // Throws for a glob that Node.js would take too long to match.
+  for (const pattern of globs) expandBraces(pattern, win);
 
   // A literal matches itself and everything below it. A root (`/`, `c:/`) already ends in `/`.
   const literal = (lit: string) => {
@@ -184,17 +195,26 @@ export function makeMatcher(opts: {
     }
     includes.push(glob(pattern));
     // `{src/**,node_modules/**}/*.ts`: a group can hold `/`, so expand groups before splitting.
+    // Patterns that differ only below their fixed part share one walk.
+    const depths = new Map<string, number>();
+    const inCwd = !native.isAbsolute(rooted(pattern));
     for (const one of expandBraces(pattern, win)) {
+      // `{,en}/**/*.json` stands for `/**/*.json` too, which matches no path relative to cwd:
+      // do not walk the whole disk for it.
+      if (inCwd && native.isAbsolute(rooted(one))) continue;
       const parts = one.split(win ? /[\\/]/ : "/");
       let baseLen = 0;
       while (baseLen < parts.length - 1 && !GLOB_CHARS.test(parts[baseLen])) baseLen++;
-      const rest = parts.slice(baseLen);
+      // `**/{,a}/*.ts` stands for `**//*.ts` too, which is `**/*.ts`.
+      const rest = parts.slice(baseLen).filter((part) => part !== "");
       // `/*.json` and `C:/*.json` start at the root, not at cwd.
       const fixed = baseLen === 0 ? "." : parts.slice(0, baseLen).join("/") || "/";
       const base = native.resolve(opts.cwd, /^[A-Za-z]:$/.test(fixed) ? `${fixed}/` : fixed);
       named.push({ base: norm(base), parts: rest.map(norm) });
-      roots.push({ base, depth: rest.includes("**") ? Infinity : rest.length });
+      const depth = rest.includes("**") ? Infinity : rest.length;
+      depths.set(base, Math.max(depth, depths.get(base) ?? 0));
     }
+    for (const [base, depth] of depths) roots.push({ base, depth });
   }
 
   const ignoreDirs = (opts.ignoreDirs ?? []).map(norm);

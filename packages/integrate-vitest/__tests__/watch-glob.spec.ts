@@ -393,8 +393,54 @@ describe("makeMatcher", () => {
     expect(expandBraces("x{1..3}/{a,b}", false)).toEqual(["x{1..3}/a", "x{1..3}/b"]);
     expect(expandBraces("\\{a,b}", false)).toEqual(["\\{a,b}"]);
     expect(expandBraces("src\\{a,b}", true)).toEqual(["src\\a", "src\\b"]);
-    const many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
-    expect(expandBraces(many, false)).toEqual([many]);
+  });
+
+  // Without the limit the second one takes 2^40 steps.
+  test("a glob whose braces stand for too many patterns is an error", () => {
+    const groups = (n: number) => Array(n).fill("{a,b}").join("/");
+    expect(expandBraces(groups(12), false)).toHaveLength(4096);
+    expect(() => expandBraces(groups(40), false)).toThrow(/more than 4096 patterns/);
+    // Node.js would expand the groups of an exclude too, for the first file.
+    expect(() => matcher([`${groups(40)}/*.ts`])).toThrow(/more than 4096 patterns/);
+    expect(() => matcher([], [`${groups(40)}/*.ts`])).toThrow(/more than 4096 patterns/);
+  });
+
+  test("an include with many alternatives is walked from each of its fixed parts, once", () => {
+    const [langs, files] = ["{en,fr,de,es,it,nl,pt,ja,zh}", "{a,b,c,d,e,f,g,h}.json"];
+    const m = matcher([`{src/**,node_modules/**}/locales/${langs}/${files}`]);
+    expect(m.roots()).toEqual([
+      { base: "/proj/src", depth: Infinity },
+      { base: "/proj/node_modules", depth: Infinity },
+    ]);
+    expect(m.pruneDir("/proj/node_modules")).toBe(false);
+    expect(m.pruneDir("/proj/src/node_modules")).toBe(true);
+    expect(m.classify("/proj/src/a/b/c/d/e/locales/zh/h.json", "walk")).toBe("watch");
+    // The deepest of the patterns that share a fixed part.
+    expect(matcher(["src/{*.ts,*/*.ts,*.js}"]).roots()).toEqual([{ base: "/proj/src", depth: 2 }]);
+  });
+
+  test("an empty alternative does not turn a relative include into an absolute one", () => {
+    const langs = "{,en,fr,de,es,it,nl,pt,ja,zh}";
+    const files = "{common,home,auth,errors,settings,profile,cart,checkout}.json";
+    const m = matcher([`${langs}/**/${files}`]);
+    expect(m.roots()).toHaveLength(9);
+    expect(m.roots()[0]).toEqual({ base: "/proj/en", depth: Infinity });
+    // Node.js matches no file by the empty one, so there is nothing to walk for it.
+    expect(m.classify("/proj/a/home.json", "walk")).toBe("default-ignore");
+    expect(m.classify("/proj/en/a/home.json", "walk")).toBe("watch");
+    expect(matcher(["{,en}/*.json"]).roots()).toEqual([{ base: "/proj/en", depth: 1 }]);
+    const win = (include: string) =>
+      makeMatcher({ cwd: "C:\\proj", include: [include], exclude: [], platform: "win32" }).roots();
+    expect(win("{,en}/**/*.json")).toEqual([{ base: "C:\\proj\\en", depth: Infinity }]);
+    // An absolute include keeps it.
+    expect(matcher(["/{,data}/*.json"]).roots()).toEqual([
+      { base: "/", depth: 1 },
+      { base: "/data", depth: 1 },
+    ]);
+    // In the middle it is no folder of its own.
+    const middle = matcher(["**/{,x}/node_modules/*.js"]);
+    expect(middle.pruneDir("/proj/a/node_modules")).toBe(false);
+    expect(middle.classify("/proj/a/node_modules/x.js", "walk")).toBe("watch");
   });
 
   test("pruneDir with **/dist/**", () => {
