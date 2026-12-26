@@ -68,6 +68,14 @@ process.on("SIGINT", onSig);
 console.log("COUNT", process.listenerCount("SIGINT"));
 ${READY}`,
   "no-listener.ts": READY,
+  // Adds a SIGINT listener while oxnode adds its own for the first one.
+  "nested.cjs": `process.once("newListener", (event) => {
+  if (event === "SIGINT") process.once("SIGINT", () => console.log("cleanup"));
+});
+const count = () => process.listenerCount("SIGINT") + " " + process.listeners("SIGINT").length;
+process.once("SIGINT", () => console.log("GOT SIGINT", count()));
+console.log("COUNT", count());
+${READY}`,
   // Busy when Ctrl+C comes, so its SIGINT listener (and the ack) runs late.
   "busy.mjs": `let n = 0;
 process.on("SIGINT", () => {
@@ -240,6 +248,17 @@ describe.skipIf(!posix)("signals", () => {
     const run = oxnode(["signal-exit.ts"]);
     await run.waitFor(/READY/);
     expect(run.out()).toContain("COUNT 1");
+    process.kill(-run.child.pid!, "SIGINT");
+    expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
+  });
+
+  test("Ctrl+C ends an app whose one-time listeners have run, also nested ones", async () => {
+    const run = oxnode(["nested.cjs"]);
+    await run.waitFor(/READY/);
+    expect(run.out()).toContain("COUNT 2 2");
+    process.kill(-run.child.pid!, "SIGINT");
+    await run.waitFor(/GOT SIGINT 0 0/);
+    expect(run.out()).toContain("cleanup");
     process.kill(-run.child.pid!, "SIGINT");
     expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
   });

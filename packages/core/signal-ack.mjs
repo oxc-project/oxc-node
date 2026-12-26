@@ -53,6 +53,7 @@ export function installSignalAck() {
   };
 
   const install = () => {
+    installed = true;
     raise();
     if (!socket) {
       socket = connect(path);
@@ -62,8 +63,6 @@ export function installSignalAck() {
       socket.unref();
     }
     process.prependListener("SIGINT", ack);
-    // Not before: a `newListener` listener of the app can count the listeners right now.
-    installed = true;
   };
 
   const listeners = process.listeners.bind(process);
@@ -121,13 +120,12 @@ export function installSignalAck() {
     const list = rawListeners(event);
     return event === "SIGINT" ? visible(list) : list;
   };
-  process.listenerCount = (event, ...rest) => {
-    const count = listenerCount(event, ...rest);
-    if (event !== "SIGINT" || !installed || rest.length > 0) {
-      return count;
-    }
-    return count - 1;
-  };
+  // Counted, not `- 1`: while the ack is being added, a `newListener` listener of the app can
+  // ask, and the ack is not there yet.
+  process.listenerCount = (event, ...rest) =>
+    event === "SIGINT" && rest.length === 0
+      ? visible(rawListeners(event)).length
+      : listenerCount(event, ...rest);
   process.getMaxListeners = () => {
     const max = getMaxListeners();
     return raised !== null && max === raised ? max - 1 : max;
