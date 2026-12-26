@@ -13,7 +13,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -104,8 +104,6 @@ export function createAnew(file: string, contents: string): void {
 export function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    // Plain runs and `oxnode --watch` run `node` from PATH: make it the one running the tests.
-    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
     NO_COLOR: "1",
   };
   for (const key of [

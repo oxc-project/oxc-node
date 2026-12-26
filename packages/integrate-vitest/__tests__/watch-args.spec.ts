@@ -154,6 +154,7 @@ describe("parseWatchArgs", () => {
     const a = ok(["--openssl-config", "openssl.cnf", "--max-http-header-size", "9000", "app.ts"]);
     expect(a.entry).toBe("app.ts");
     expect(ok(["--report-directory", "reports", "app.ts"]).entry).toBe("app.ts");
+    expect(ok(["--process-timeout", "30s", "app.ts"]).entry).toBe("app.ts");
     expect(a.nodeArgs).toEqual([
       "--openssl-config",
       "openssl.cnf",

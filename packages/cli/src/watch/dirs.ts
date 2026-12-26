@@ -314,6 +314,7 @@ export class DirWatcher {
   // Set while dropRun runs: the folders of what it removes, also of a target released through a
   // dropped link.
   #dropping: Set<string> | undefined;
+  // The folders no watch could be opened for in this run.
   #failed = new Set<string>();
   #warned = new Set<string>();
   #syncTimer: NodeJS.Timeout | undefined;
@@ -415,8 +416,11 @@ export class DirWatcher {
     this.#fired = new Set();
     this.#dropping = undefined;
     this.#droppedSigs = sigs;
-    // The folders dropped the time before may be unneeded now.
-    if (this.#dropped.length > 0 && this.#o.poll === false) this.#scheduleSync();
+    // The folders dropped the time before may be unneeded now. One that could not be watched gets
+    // another try: since then, the limit may have been raised, or other watches closed.
+    const stale = this.#dropped.length > 0 || this.#failed.size > 0;
+    this.#failed.clear();
+    if (stale && this.#o.poll === false) this.#scheduleSync();
     this.#dropped = [...dirs];
   }
 
