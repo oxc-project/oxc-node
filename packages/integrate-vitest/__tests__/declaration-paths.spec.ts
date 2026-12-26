@@ -232,6 +232,11 @@ test("an import with a query or a fragment loads the code besides a .d.ts file t
 // The rules are the ones of every alias, whatever they are, with the .d.ts file left out.
 test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads", (entry) => {
   const extension = entry.slice("main".length);
+  const names = ["wrapped", "folder", "api/typed", "api/code"];
+  if (entry === "main.mts") {
+    // A `require()` throws for it.
+    names.push("malformed");
+  }
   const load = (types: string[]) => {
     const compilerOptions = { module: "nodenext", allowJs: true, composite: true };
     const root = project({
@@ -242,6 +247,7 @@ test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads
           paths: {
             wrapped: [...types, `./wrapped${extension}`],
             folder: [...types, "./node_modules/folder"],
+            malformed: [...types, "./malformed"],
           },
         },
         files: [],
@@ -256,6 +262,8 @@ test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads
       }),
       "tools/tsconfig.json": JSON.stringify({ compilerOptions }),
       "types/api.d.ts": DECLARATION,
+      "malformed/package.json": "{",
+      "malformed/index.js": 'export const from = "malformed";\n',
       "shared.ts": 'export const from: string = "shared";\n',
       "api/code.ts": 'export const from: string = "api";\n',
       // It has the name of the package it is written for.
@@ -263,13 +271,13 @@ test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads
         ? 'import * as wrapped from "wrapped";\nexport const from = `of itself: ${!("default" in wrapped)}`;\n'
         : 'exports.from = `of itself: ${!("from" in require("wrapped"))}`;\n',
       ...Object.fromEntries(
-        ["wrapped", "folder", "api/typed", "api/code"].flatMap((name) => [
+        names.flatMap((name) => [
           [`node_modules/${name}/package.json`, JSON.stringify({ exports: "./main.js" })],
           [`node_modules/${name}/main.js`, 'exports.from = "installed";\n'],
           [`node_modules/${name}/index.js`, 'exports.from = "index";\n'],
         ]),
       ),
-      [`tools/${entry}`]: printFrom(entry, ["wrapped", "folder", "api/typed", "api/code"]),
+      [`tools/${entry}`]: printFrom(entry, names),
     });
     return run(root, `tools/${entry}`, { OXC_TSCONFIG_PATH: "tsconfig.json" });
   };

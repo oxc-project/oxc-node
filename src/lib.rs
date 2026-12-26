@@ -5067,10 +5067,11 @@ pub fn create_resolve<'env>(
         if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
             found = resolve(ExtensionOrder::Package);
         }
-        if let Ok(found) = found
-            && can_load(found.path())
-        {
-            resolution = Ok(found);
+        match found {
+            Ok(found) if can_load(found.path()) => resolution = Ok(found),
+            // A malformed `package.json`, which other aliases do not get past either.
+            Err(error @ ResolveError::Json(_)) => resolution = Err(error),
+            _ => {}
         }
     }
 
