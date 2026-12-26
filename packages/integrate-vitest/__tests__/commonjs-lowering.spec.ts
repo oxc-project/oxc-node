@@ -723,14 +723,14 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       "patch.cjs":
         'const Module = require("node:module");\nconst { _resolveFilename } = Module;\n' +
         "Module._resolveFilename = function (request, parent, ...rest) {\n" +
-        '  const id = request.startsWith("@") ? parent.require("./alias.ts")[request] : request;\n' +
+        '  const id = request.startsWith("~") ? parent.require("./alias.ts")[request] : request;\n' +
         "  return _resolveFilename.call(this, id, parent, ...rest);\n};\n",
-      "alias.ts": 'module.exports = { "@one": "./one.ts", "@two": "./two.mjs" };\n',
+      "alias.ts": 'module.exports = { "~one": "./one.ts", "~two": "./two.mjs" };\n',
       "one.ts": 'export const one = "one";\n',
       "two.mjs": 'export { two } from "./dep.mjs";\n',
       "dep.mjs": 'export const two = "two";\n',
       "app.ts":
-        'import alias from "./alias.ts";\nimport { one } from "@one";\nimport { two } from "@two";\n' +
+        'import alias from "./alias.ts";\nimport { one } from "~one";\nimport { two } from "~two";\n' +
         "export const app = [Object.keys(alias).length, one, two].join();\n",
       "main.ts": 'import { app } from "./app.ts";\nconsole.log("app:", app);\n',
     });
