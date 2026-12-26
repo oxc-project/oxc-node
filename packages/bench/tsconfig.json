@@ -6,6 +6,6 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext"
   },
-  "include": ["index.ts"],
+  "include": ["index.ts", "startup.ts"],
   "exclude": ["dist"]
 }

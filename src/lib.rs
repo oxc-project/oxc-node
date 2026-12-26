@@ -22,12 +22,12 @@ use oxc::{
             Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
             AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
             AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
-            BindingRestElement, CallExpression, Class, ClassElement, Declaration, Directive,
-            ExportDefaultDeclarationKind, Expression, ForOfStatement, FormalParameter,
+            BindingRestElement, CallExpression, Class, ClassElement, Declaration, Decorator,
+            Directive, ExportDefaultDeclarationKind, Expression, ForOfStatement, FormalParameter,
             FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
-            ObjectProperty, ObjectPropertyKind, Program, PropertyDefinitionType, PropertyKey,
-            SimpleAssignmentTarget, Statement, StringLiteral, TSModuleReference,
-            TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
+            JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
+            PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget, Statement, StringLiteral,
+            TSModuleReference, TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
     },
@@ -2019,7 +2019,8 @@ impl Output {
     }
 
     #[cfg_attr(feature = "napi", napi)]
-    /// Returns the source map as a JSON string
+    /// Returns the source map as a JSON string, or `null` for JavaScript with nothing to
+    /// transform, which `source` returns as it is
     /// Cache the result of this function if you need to use it multiple times
     pub fn source_map(&self) -> Option<String> {
         self.map.as_ref().map(|source_map| source_map.to_json_string())
@@ -2982,6 +2983,83 @@ impl<'a> VisitMut<'a> for NameParameters<'a> {
     }
 }
 
+/// Whether `program` is JavaScript in which [`transform_program`] has nothing to change, so that
+/// Node.js can run the source as it is (issue #1013). Each check stands for one part of the
+/// transform: a part added there needs one here.
+fn runs_as_written(
+    program: &Program<'_>,
+    source_str: &str,
+    lowers_class_fields: bool,
+    lowers_top_level_await: bool,
+    expands_globs: bool,
+) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        /// Syntax that is always rewritten.
+        lowered: bool,
+        /// A class element that is rewritten when class fields are.
+        class_fields: bool,
+    }
+
+    impl<'a> Visit<'a> for Finder {
+        fn visit_jsx_element(&mut self, _it: &JSXElement<'a>) {
+            self.lowered = true;
+        }
+
+        fn visit_jsx_fragment(&mut self, _it: &JSXFragment<'a>) {
+            self.lowered = true;
+        }
+
+        fn visit_decorator(&mut self, _it: &Decorator<'a>) {
+            self.lowered = true;
+        }
+
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            self.lowered |=
+                it.kind.is_using() && !NATIVE_EXPLICIT_RESOURCE_MANAGEMENT.load(Ordering::Relaxed);
+            walk::walk_variable_declaration(self, it);
+        }
+
+        fn visit_class_element(&mut self, it: &ClassElement<'a>) {
+            match it {
+                ClassElement::AccessorProperty(_) => self.lowered = true,
+                ClassElement::PropertyDefinition(_) | ClassElement::StaticBlock(_) => {
+                    self.class_fields = true;
+                }
+                ClassElement::MethodDefinition(method) => {
+                    self.class_fields |= method.key.is_private_identifier();
+                }
+                ClassElement::TSIndexSignature(_) => {}
+            }
+            walk::walk_class_element(self, it);
+        }
+
+        // oxc's JSX transform adds a `displayName` to these, with or without JSX.
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            self.lowered |= it.callee.is_specific_id("createReactClass")
+                || it.callee.is_specific_member_access("React", "createClass");
+            walk::walk_call_expression(self, it);
+        }
+    }
+
+    let contains =
+        |text: &str| memchr::memmem::find(source_str.as_bytes(), text.as_bytes()).is_some();
+    // In the comments of a compiled file, `sourceMappingURL` names its source map and `sourceURL`
+    // the file it was built from. Stack traces would show that file, for `sourceURL` with the
+    // positions of the compiled one. The map of the transform keeps them on the file itself.
+    if !program.source_type.is_javascript()
+        || contains("sourceMappingURL=")
+        || contains("sourceURL=")
+        || (expands_globs && contains("glob"))
+        || (lowers_top_level_await && has_top_level_await(program))
+    {
+        return false;
+    }
+    let mut finder = Finder::default();
+    finder.visit_program(program);
+    !finder.lowered && !(finder.class_fields && lowers_class_fields)
+}
+
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
 /// parsing so the CommonJS sniff path can decide from the parse result and transform
 /// straight away, without a second parse. `glob_importer` is [`glob_importer`]'s answer.
@@ -3001,6 +3079,17 @@ fn transform_program<'a>(
     let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     let legacy_decorators =
         compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
+    if module_runner.is_none()
+        && runs_as_written(
+            program,
+            source_str,
+            !use_define_for_class_fields || legacy_decorators,
+            enable_top_level_await,
+            glob_importer.is_some(),
+        )
+    {
+        return Ok(Output { code: source_str.to_owned(), map: None });
+    }
     let mut unnamed_parameters = false;
     // A decorator cannot be written without an `@`, so most files skip the walk.
     if !legacy_decorators
@@ -7423,6 +7512,90 @@ mod tests {
             };
             assert!(code.contains(expected), "{code}");
         }
+    }
+
+    // Issue #1013: JavaScript with nothing to transform is handed back as it is, and each part
+    // of the transform still runs on the JavaScript that needs it.
+    #[test]
+    fn javascript_that_runs_as_written_is_kept() {
+        // Resolving a tsconfig records it for the watch report.
+        let _lock = watch_lock();
+        let root = env::temp_dir().join(format!("oxc-node-as-written-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (name, options) in [
+            ("none", "{}"),
+            ("set", r#"{ "allowJs": true, "useDefineForClassFields": false }"#),
+            ("legacy", r#"{ "allowJs": true, "experimentalDecorators": true }"#),
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(
+                root.join(name).join("tsconfig.json"),
+                format!(r#"{{ "compilerOptions": {options} }}"#),
+            )
+            .unwrap();
+        }
+        let transformer = OxcTransformer::new(Some(root.to_string_lossy().into_owned()), None);
+        let kept = |name: &str, source: &str| {
+            let path = root.join(name).to_string_lossy().into_owned();
+            match transformer.transform(path, Either::A(source.to_owned())) {
+                Ok(output) => {
+                    let kept = output.code == strip_bom(source);
+                    assert_eq!(kept, output.map.is_none(), "{name}: {}", output.code);
+                    kept
+                }
+                // Dropping a napi `Error` calls into Node-API, which a test binary lacks.
+                Err(error) => panic!("{}", mem::ManuallyDrop::new(error).reason),
+            }
+        };
+
+        let methods = "class A { a( ) {} static b( ) {} }\n";
+        let elements = ["a = 1", "static a = 1", "static { }", "#a( ) {}"];
+        for (name, source) in [
+            (
+                "none/a.js",
+                "#!/usr/bin/env node\n'use strict'  // a\nmodule.exports = (a) => a < 1\n",
+            ),
+            ("none/a.cjs", "\u{feff}exports.a = require( './b' )\r\n"),
+            ("none/a.mjs", "import a from './a.js'\nexport const b = import.meta.url\n"),
+            ("none/a.jsx", "export  default 1\n"),
+            ("none/bin", "console.log( 1 )\n"),
+            ("set/a.js", methods),
+            ("legacy/a.js", methods),
+        ] {
+            assert!(kept(name, source), "{name}: {source}");
+        }
+        for element in elements {
+            let source = format!("class A {{ {element} }}\n");
+            assert!(kept("none/a.js", &source), "{source}");
+            assert!(!kept("set/a.js", &source), "{source}");
+            assert!(!kept("legacy/a.js", &source), "{source}");
+        }
+        for (name, source) in [
+            ("none/a.ts", "module.exports = ( 1 )\n"),
+            ("none/a.jsx", "exports.a = <a />\n"),
+            ("none/a.jsx", "exports.a = <></>\n"),
+            ("none/a.js", "@a class A {}\n"),
+            ("none/a.js", "class A { @a b( ) {} }\n"),
+            ("none/a.js", "class A { accessor a = 1 }\n"),
+            ("none/a.js", "const A = React.createClass({ })\n"),
+            ("none/a.js", "const A = createReactClass({ })\n"),
+            // Lowered unless `detect_runtime_syntax` finds a Node.js that runs it.
+            ("none/a.js", "{ using a = b( ) }\n"),
+            ("none/a.js", "for (using a of b( )) { }\n"),
+            ("none/a.js", "exports.a = ( 1 )\n//# sourceMappingURL=a.js.map\n"),
+            ("none/a.js", "exports.a = ( 1 )\n//# sourceURL=a.ts\n"),
+        ] {
+            assert!(!kept(name, source), "{name}: {source}");
+        }
+        let globs = "export const a = import.meta.glob( './b/*.js' )\n";
+        // Set both ways: `OXC_IMPORT_GLOB` decides until then.
+        set_import_glob(false);
+        assert!(kept("none/a.js", globs));
+        set_import_glob(true);
+        assert!(!kept("none/a.js", globs));
+        assert!(kept("none/a.js", "export const a = import.meta.url  \n"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     // `@oxc-node/core/importer`'s transform: which files are ES modules, the form
