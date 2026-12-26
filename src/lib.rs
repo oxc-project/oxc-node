@@ -174,15 +174,26 @@ enum TsconfigSource {
 /// specifier may name a TypeScript file with: the aliases of [`source_order`].
 const JS_EXTENSIONS: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
 
-/// The outcome of [`TsconfigSource::walk_nearest`].
+/// The outcome of [`TsconfigSource::nearest_in`].
 enum Nearest {
     /// A usable config answers for the tree.
     Found(Arc<TsConfig>),
-    /// No ancestor has a `tsconfig.json`.
+    /// The directory has no `tsconfig.json` that can be read; its parent is next.
     NotFound,
     /// The nearest config exists but does not parse; never memoized, so a
     /// corrected config is retried on the next resolution.
     Unusable,
+}
+
+/// Where the walk up of [`TsconfigSource::warn_skipped_unreadable`] ends.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ScanEnd {
+    /// Below this directory, whose config the lookup returned or failed on.
+    Below(PathBuf),
+    /// At the first config that can be read.
+    FirstReadable,
+    /// At the root of the file system.
+    Root,
 }
 
 impl TsconfigSource {
@@ -368,15 +379,17 @@ impl TsconfigSource {
     /// does not say which ancestor referenced it, so then the scan stops at the
     /// first config it can read, which may report fewer than were skipped but
     /// never one the walk did not reach. The outcome depends on the file, as
-    /// ownership does. A successful lookup is cached by the resolver, which
-    /// then never walks that chain again, so such a file is scanned once; a
-    /// failed one is retried, so it is scanned again each time.
+    /// ownership does.
+    ///
+    /// Everything above a directory is the same for every file below it, so a
+    /// scan stops at the first directory that an earlier one with the same end
+    /// went through. The resolver likewise keeps, for as long as this context
+    /// lives, that a directory has no config it can read (issue #1014).
     fn warn_skipped_unreadable(
         resolver: &Resolver,
         path: &Path,
         found: &std::result::Result<Option<Arc<TsConfig>>, ResolveError>,
     ) {
-        static SCANNED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
         if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
             return;
         }
@@ -388,18 +401,25 @@ impl TsconfigSource {
             Err(ResolveError::TsconfigLoadFailed { path, .. }) => path.parent(),
             Ok(None) | Err(_) => None,
         };
-        // Only a stop in the ancestor chain is one the walk can have reached.
-        let stop = stop.filter(|stop| directory.starts_with(stop));
-        if found.is_ok()
-            && !SCANNED.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf())
-        {
-            return;
-        }
-        // A config found through a reference leaves no stop in the chain, and
-        // then only the first config the scan can use is certainly reached.
-        let conservative = stop.is_none() && matches!(found, Ok(Some(_)));
+        let end = match stop {
+            // Only a stop in the ancestor chain is one the walk can have reached.
+            Some(stop) if directory.starts_with(stop) => ScanEnd::Below(stop.to_path_buf()),
+            // A config found through a reference leaves no stop in the chain, and
+            // then only the first config the scan can use is certainly reached.
+            _ if matches!(found, Ok(Some(_))) => ScanEnd::FirstReadable,
+            _ => ScanEnd::Root,
+        };
+        let context = loader_context();
         for dir in directory.ancestors() {
-            if Some(dir) == stop {
+            if matches!(&end, ScanEnd::Below(stop) if dir == stop) {
+                return;
+            }
+            if !context
+                .scanned_unreadable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((dir.to_path_buf(), end.clone()))
+            {
                 return;
             }
             let candidate = dir.join("tsconfig.json");
@@ -411,7 +431,7 @@ impl TsconfigSource {
             // file, or the walk would have stopped there instead.
             match resolver.resolve_tsconfig(&candidate) {
                 Err(err) if is_io_failure(&err) => warn_unreadable(&err),
-                Ok(_) if !conservative => {}
+                Ok(_) if end != ScanEnd::FirstReadable => {}
                 _ => return,
             }
         }
@@ -423,11 +443,24 @@ impl TsconfigSource {
     /// those in `TsConfig::diagnostics` instead of failing the load, and the walk
     /// drops the configs it did not select with them. `find_tsconfig` walks nothing
     /// inside `node_modules`, so a dependency's own configs are never reported (issue #957).
+    ///
+    /// The problem that a directory leads to is the same for every file below it, so this
+    /// stops at the first directory that an earlier call went through (issue #1014).
     fn warn_unowned_diagnostics(resolver: &Resolver, path: &Path) {
         if path.components().any(|c| c.as_os_str() == "node_modules") {
             return;
         }
-        for candidate in path.ancestors().skip(1).map(|dir| dir.join("tsconfig.json")) {
+        let context = loader_context();
+        for dir in path.ancestors().skip(1) {
+            if !context
+                .scanned_unowned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(dir.to_path_buf())
+            {
+                return;
+            }
+            let candidate = dir.join("tsconfig.json");
             if !is_tsconfig_file(&candidate) {
                 continue;
             }
@@ -472,7 +505,7 @@ impl TsconfigSource {
     /// ownership) nor for specifiers that name a concrete target
     /// ([`is_bare_specifier`], see [`Self::for_importer`]).
     ///
-    /// The outcome is memoized per importer directory in the loader context;
+    /// The outcome is memoized per walked directory in the loader context;
     /// `resolve_tsconfig` parses, builds and caches the config, so repeated
     /// imports from the same tree cost one parse and one walk. A broken config
     /// is handled exactly as [`Self::discover`] handles it, through
@@ -489,59 +522,68 @@ impl TsconfigSource {
         if path.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
         }
-        // The walk depends only on the directory's ancestor chain (`skip(1)`
-        // drops the file name), so one entry covers every importer in it.
-        let directory = path.parent()?;
         let context = loader_context();
-        if let Some(cached) =
-            context.nearest_tsconfig.lock().unwrap_or_else(PoisonError::into_inner).get(directory)
-        {
-            return cached.clone();
+        let mut walked = Vec::new();
+        let mut outcome = None;
+        // The outcome depends only on the directory's ancestor chain (`skip(1)`
+        // drops the file name), so every directory the walk goes through shares
+        // it, and a walk ends at the first one that an earlier walk settled.
+        for directory in path.ancestors().skip(1) {
+            let settled = context
+                .nearest_tsconfig
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(directory)
+                .cloned();
+            if let Some(settled) = settled {
+                outcome = settled;
+                break;
+            }
+            walked.push(directory);
+            match Self::nearest_in(resolver, directory) {
+                Nearest::Found(tsconfig) => {
+                    outcome = Some(tsconfig);
+                    break;
+                }
+                Nearest::NotFound => {}
+                Nearest::Unusable => return None,
+            }
         }
-        let found = Self::walk_nearest(resolver, path);
-        if let Nearest::Unusable = found {
-            return None;
-        }
-        let outcome = match found {
-            Nearest::Found(tsconfig) => Some(tsconfig),
-            Nearest::NotFound | Nearest::Unusable => None,
-        };
         context
             .nearest_tsconfig
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(directory.to_path_buf(), outcome.clone());
+            .extend(walked.into_iter().map(|directory| (directory.to_path_buf(), outcome.clone())));
         outcome
     }
 
-    /// The ancestor walk behind [`Self::nearest`], before memoization.
-    fn walk_nearest(resolver: &Resolver, path: &Path) -> Nearest {
-        for candidate in path.ancestors().skip(1).map(|dir| dir.join("tsconfig.json")) {
-            if !is_tsconfig_file(&candidate) {
-                continue;
+    /// One step of the walk of [`Self::nearest`]: the config in `directory` itself.
+    fn nearest_in(resolver: &Resolver, directory: &Path) -> Nearest {
+        let candidate = directory.join("tsconfig.json");
+        if !is_tsconfig_file(&candidate) {
+            return Nearest::NotFound;
+        }
+        match resolver.resolve_tsconfig(&candidate) {
+            Ok(tsconfig) => Nearest::Found(tsconfig),
+            // `find_tsconfig_auto` skips a tsconfig that fails with an I/O
+            // error and keeps walking; do the same here.
+            Err(err) if is_io_failure(&err) => {
+                tracing::debug!(
+                    path = ?candidate,
+                    error = ?err,
+                    "nearest tsconfig.json is unreadable; walking on"
+                );
+                warn_unreadable(&err);
+                Nearest::NotFound
             }
-            match resolver.resolve_tsconfig(&candidate) {
-                Ok(tsconfig) => return Nearest::Found(tsconfig),
-                // `find_tsconfig_auto` skips a tsconfig that fails with an I/O
-                // error and keeps walking; do the same here.
-                Err(err) if is_io_failure(&err) => {
-                    tracing::debug!(
-                        path = ?path,
-                        error = ?err,
-                        "nearest tsconfig.json is unreadable; walking on"
-                    );
-                    warn_unreadable(&err);
-                }
-                Err(err) => {
-                    tracing::debug!(path = ?path, error = ?err, "nearest tsconfig.json is not usable");
-                    // Worded as `discover` words it, so a config both reject is
-                    // reported once.
-                    warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
-                    return Nearest::Unusable;
-                }
+            Err(err) => {
+                tracing::debug!(path = ?candidate, error = ?err, "nearest tsconfig.json is not usable");
+                // Worded as `discover` words it, so a config both reject is
+                // reported once.
+                warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
+                Nearest::Unusable
             }
         }
-        Nearest::NotFound
     }
 }
 
@@ -898,10 +940,15 @@ struct LoaderContext {
     condition_resolvers: Mutex<Vec<ConditionResolver>>,
     /// The base resolver, for which only files that this process can load exist.
     code_resolver: OnceLock<Resolver>,
-    /// Memoize ancestor walks per importer directory, like the resolver's own
+    /// Memoize ancestor walks per walked directory, like the resolver's own
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
+    /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
+    /// each with where that scan ends.
+    scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
+    /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
+    scanned_unowned: Mutex<HashSet<PathBuf>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
     /// compiled to CommonJS may import: too old, or `--no-require-module`, which a
     /// Worker can set apart from its parent. Off by default, so an embedder compiles.
@@ -5981,6 +6028,8 @@ fn is_io_failure(err: &ResolveError) -> bool {
 const WASI_ENOTCAPABLE: i32 = 76;
 
 fn is_tsconfig_file(candidate: &Path) -> bool {
+    #[cfg(test)]
+    tests::TSCONFIG_PROBES.with(|probes| probes.set(probes.get() + 1));
     // One lstat distinguishes a missing entry from a broken symlink. For a
     // regular Unix entry it also gives exactly the metadata stat would return.
     let entry = fs::symlink_metadata(candidate);
@@ -6441,9 +6490,14 @@ fn path_to_file_url(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{cell::Cell, path::PathBuf};
 
     use super::*;
+
+    thread_local! {
+        /// How often [`is_tsconfig_file`] looked for a file, on this test's thread.
+        pub(super) static TSCONFIG_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
 
     // The compare form must keep `pathToFileURL`'s encode set exactly.
     #[test]
@@ -6970,6 +7024,52 @@ mod tests {
         for file in ["tsconfig.json", "cfg/base.json"] {
             assert!(reported.contains(&url_of(&root.join(file))), "{file}: {reported:?}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Issue #1014: each walk up looks once for the config of a folder, however many files
+    // the folder has.
+    #[test]
+    fn tsconfig_walks_probe_each_folder_once() {
+        // The resolver reports the configs it reads to the process-wide watch recorder.
+        let _lock = watch_lock();
+        let root = watch_fixture(
+            "tsconfig-probes",
+            &[
+                ("owned/tsconfig.json", r#"{ "include": ["src"] }"#),
+                ("owned/src/a.ts", ""),
+                ("plain/src/a.js", ""),
+                ("plain/src/deep/a.js", ""),
+            ],
+        );
+        let resolver = Resolver::new(ResolveOptions {
+            tsconfig: Some(TsconfigDiscovery::AutoStrict),
+            ..Default::default()
+        });
+        // What the hooks look up for one file: the config to compile it with, and the one its
+        // imports resolve with.
+        let probes = |file: &str| {
+            let path = root.join(file);
+            let before = TSCONFIG_PROBES.get();
+            let compiled_with = TsconfigSource::Auto.for_path(&resolver, &path);
+            let resolved_with = TsconfigSource::Auto.for_importer(&resolver, &path, "pkg");
+            let owned = file.starts_with("owned");
+            assert_eq!((compiled_with.is_some(), resolved_with.is_some()), (owned, owned));
+            TSCONFIG_PROBES.get() - before
+        };
+
+        // `owned/src`, below the folder of the config that claims the file.
+        assert_eq!(probes("owned/src/a.ts"), 1);
+        assert_eq!(probes("owned/src/b.ts"), 0);
+
+        // The two scans for warnings and `nearest` look in every folder up to the root.
+        let folders = root.join("plain/src").ancestors().count();
+        assert_eq!(probes("plain/src/a.js"), 3 * folders);
+        assert_eq!(probes("plain/src/b.js"), 0);
+        assert_eq!(probes("plain/src/c.ts"), 0);
+        // A folder below adds only itself, and one above was looked in already.
+        assert_eq!(probes("plain/src/deep/a.js"), 3);
+        assert_eq!(probes("plain/a.js"), 0);
         let _ = fs::remove_dir_all(&root);
     }
 

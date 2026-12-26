@@ -828,6 +828,10 @@ export async function loadConfig(file) {
 }
 ```
 
+`moduleCache: false` does not look for `tsconfig.json` files again: each thread keeps the
+ones it found, and the folders where it found none. To apply a `tsconfig.json` that was
+added, changed or removed, load the file in a new process or a new `Worker`.
+
 [ci-badge]: https://github.com/oxc-project/oxc-node/actions/workflows/CI.yml/badge.svg?branch=main
 [ci-url]: https://github.com/oxc-project/oxc-node/actions/workflows/CI.yml
 [npm-url]: https://npmx.dev/package/@oxc-node/core
