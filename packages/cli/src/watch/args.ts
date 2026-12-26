@@ -50,6 +50,7 @@ export const NODE_VALUE_FLAGS = new Set([
   "--max-old-space-size-percentage",
   "--network-family-autoselection-attempt-timeout",
   "--openssl-config",
+  "--process-timeout",
   "--report-filename",
   "--report-signal",
   "--secure-heap",

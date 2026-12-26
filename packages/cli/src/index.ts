@@ -61,7 +61,7 @@ class MainCommand extends Command {
     const register = import.meta.resolve("@oxc-node/core/register");
     // With no args this is the REPL. oxnode exits from `runChild` the way the child did.
     return new Promise<never>(() => {
-      runChild(`node`, [`--enable-source-maps`, `--import`, register, ...this.args], {
+      runChild(process.execPath, [`--enable-source-maps`, `--import`, register, ...this.args], {
         nodeWatch: usesNodeWatch(this.args),
       });
     });

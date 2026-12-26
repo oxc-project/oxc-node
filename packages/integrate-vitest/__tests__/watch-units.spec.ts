@@ -560,6 +560,37 @@ describe("DirWatcher", () => {
     }
   });
 
+  test("a folder that could not be watched is tried again in the next run", async () => {
+    const root = temp();
+    const file = join(root, "a.ts");
+    writeFileSync(file, "1");
+    const fake = fakeWatch();
+    let tries = 0;
+    let free = false;
+    fake.setOnOpen(() => {
+      tries++;
+      if (!free) throw Object.assign(new Error("too many watches"), { code: "EMFILE" });
+    });
+    const { w, changes } = start({ platform: "linux", watch: fake.watch });
+    try {
+      // The entry point: it stays when a run is dropped.
+      w.add(file);
+      await until(() => tries === 1, "the first try");
+      free = true;
+      // Once per run: the same error would come for every file of the folder.
+      w.add(join(root, "b.ts"), true);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(tries).toBe(1);
+      w.dropRun();
+      await until(() => fake.open(root).length === 1, "a watch in the next run");
+      writeFileSync(file, "12");
+      fake.open(root)[0].emit("a.ts");
+      expect(changes).toEqual([file]);
+    } finally {
+      w.close();
+    }
+  });
+
   test("a run that links a file it loads before it reports the file is not started again", async () => {
     const root = temp();
     const file = join(root, "lib.ts");
