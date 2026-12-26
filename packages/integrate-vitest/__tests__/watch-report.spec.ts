@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -360,6 +361,62 @@ describe("paths a failed resolve looked for", () => {
     },
   );
 
+  const COMMONJS = JSON.stringify({ private: true, type: "commonjs" });
+  const LIB = "export const v: number = 1;\n";
+
+  // Node.js' CommonJS resolution tries `lib.js` with each extension, and reports all of them.
+  test.each([
+    // The source comes first for a TypeScript file, with `lib.js` beside it or not.
+    ["main.ts", 'import { v } from "./lib.js";\nconsole.log(v);\n', "lib.ts", []],
+    ["main.cts", 'console.log(require("./lib.js").v);\n', "lib.ts", []],
+    ["main.cts", 'console.log(require("@/lib.js").v);\n', "lib.ts", []],
+    // `lib.js` would come before the file that stands in for it.
+    ["main.cts", 'console.log(require("./lib.js").v);\n', "lib.jsx", ["lib.js"]],
+    ["main.cjs", 'console.log(require("./lib.js").v);\n', "lib.ts", ["lib.js"]],
+    [
+      "main.cts",
+      'console.log(require(require.resolve("./lib.js", { paths: ["."] })).v);\n',
+      "lib.ts",
+      ["lib.js"],
+    ],
+  ])(
+    "%s with %j finds %s: the missing files reported are %j",
+    async (entry, code, lib, missing) => {
+      const root = project({
+        "package.json": COMMONJS,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { module: "nodenext", paths: { "@/*": ["./*"] } },
+        }),
+        [entry]: code,
+        [lib]: lib === "lib.jsx" ? LIB.replace(": number", "") : LIB,
+      });
+      const { paths, stdout, code: exit, stderr } = await spy(root, [...REGISTER, `./${entry}`]);
+      expect(exit, stderr).toBe(0);
+      expect(stdout).toBe("1\n");
+      expect(paths).toEqual([...missing, lib, entry, "tsconfig.json"].sort());
+    },
+  );
+
+  test("a file missing for require(), and the target an alias tries before the one it finds", async () => {
+    const root = project({
+      "package.json": COMMONJS,
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "nodenext", paths: { "@/*": ["./gen/*", "./src/*"] } },
+      }),
+      "main.cts": 'console.log(require("@/lib.js").v);\nrequire("./later.js");\n',
+      "gen/other.ts": LIB,
+      "src/lib.ts": LIB,
+    });
+    const { paths, stdout, code, stderr } = await spy(root, [...REGISTER, "./main.cts"]);
+    expect(code).toBe(1);
+    expect(stderr).toContain("MODULE_NOT_FOUND");
+    expect(stdout).toBe("1\n");
+    expect(paths).toEqual(
+      expect.arrayContaining(["gen/lib.js", "gen/lib.ts", "src/lib.ts", "later.js", "later.ts"]),
+    );
+    expect(paths).not.toContain("src/lib.js");
+  });
+
   test("a missing JSON module imported with an import attribute", async () => {
     // Plain Node.js reports both. Under the hooks, data.json used to be lost:
     // a request with import attributes returned before the candidates were sent.
@@ -589,6 +646,33 @@ describe("files Node.js reports late or not at all", () => {
     expect(paths).toContain("gone.ts");
   });
 
+  // What does not fit in the pipe waits for the event loop, which a script that throws at the start
+  // never reaches. The 13 paths Node.js tries for each `./x.js` filled it after 48 files on macOS.
+  test("the last of many files, with a syntax error, while the parent is busy", async () => {
+    const names = Array.from({ length: 80 }, (_, i) => `mod${i}`);
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "nodenext" } }),
+      "main.cts": ["exit", ...names].map((name) => `require("./${name}.js");\n`).join(""),
+      "exit.ts": [
+        'import { writeFileSync } from "node:fs";',
+        'process.on("exit", () => writeFileSync("exited", ""));',
+        "",
+      ].join("\n"),
+      ...Object.fromEntries(names.map((name) => [`${name}.ts`, "export const v: number = 1;\n"])),
+      "mod79.ts": "export const v: number = ;\n",
+    });
+    const run = spy(root, [...REGISTER, "./main.cts"]);
+    // Nothing reads the pipe until the process is done.
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    for (let ms = 0; ms < 20_000 && !existsSync(join(root, "exited")); ms += 10) {
+      Atomics.wait(cell, 0, 0, 10);
+    }
+    const { paths, code, stderr } = await run;
+    expect(code, stderr).toBe(1);
+    expect(paths).toEqual(expect.arrayContaining(names.map((name) => `${name}.ts`)));
+  });
+
   // The pipe to the parent holds about 600 reports on macOS, if the parent does not read them
   // before the process ends: a second one for each file would halve that.
   const reportsOnce = async (register: string[]) => {
@@ -654,6 +738,26 @@ describe("files Node.js reports late or not at all", () => {
       await reportsOnce([...REGISTER, "--import", second]);
     },
   );
+
+  // Node.js 24 reports what a file compiled to CommonJS requires as a URL in `watch:require`, where
+  // its own watcher takes only a path.
+  test("what an import compiled to CommonJS loads is reported once, as Node.js' watcher reads it", async () => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "nodenext" } }),
+      "main.ts": 'import "./dep.js";\n',
+      "dep.ts": "export {};\n",
+    });
+    const { messages, code, stderr } = await spy(root, [...REGISTER, "./main.ts"]);
+    expect(code, stderr).toBe(0);
+    const dep = join(root, "dep.ts");
+    const reports = messages.filter((message) => inside(root, [message]).includes("dep.ts"));
+    expect(reports).toHaveLength(1);
+    expect([
+      { "watch:require": [dep] },
+      { "watch:import": [pathToFileURL(dep).href] },
+    ]).toContainEqual(reports[0]);
+  });
 
   // Newer Node.js releases report a built-in for each module that imports it.
   test("a built-in is reported once at most, whatever the number of its importers", async () => {

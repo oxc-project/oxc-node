@@ -112,11 +112,23 @@ function isNoNews(seen, entry, evenMissing = false) {
   return false;
 }
 
+/** An entry of `watch:require`, as the path that Node.js' own watcher takes there. */
+function toPath(entry) {
+  try {
+    return entry.startsWith("file:") ? fileURLToPath(entry) : entry;
+  } catch {
+    // Not a string, or no path for this URL.
+    return entry;
+  }
+}
+
 /**
  * Makes `process.send` note the files Node.js reports in `seen`, and drop a report that is no news:
  * the pipe holds about 600 reports on macOS until the parent reads them. Only a report of one
  * file and nothing else counts, in the form Node.js' own watcher takes: that one stops reading a
- * message at the first entry it cannot use. Any other call goes out as it is.
+ * message at the first entry it cannot use. Node.js 24 itself sends a URL in `watch:require` for
+ * what a file compiled to CommonJS requires: that goes out as a path. Any other call goes out as
+ * it is.
  */
 function sendOnce(seen) {
   const send = process.send.bind(process);
@@ -129,12 +141,16 @@ function sendOnce(seen) {
       // Before `Object.keys`, which takes time on a large message of the app.
       Array.isArray(list) &&
       list.length === 1 &&
-      Object.keys(message).length === 1 &&
-      // Node.js' watcher takes URLs in `watch:import` and paths in `watch:require`.
-      isPath(list[0]) === !imports &&
-      isNoNews(seen, list[0])
+      Object.keys(message).length === 1
     ) {
-      return true;
+      // Node.js' watcher takes URLs in `watch:import` and paths in `watch:require`.
+      const entry = imports ? list[0] : toPath(list[0]);
+      if (isPath(entry) === !imports && isNoNews(seen, entry)) {
+        return true;
+      }
+      if (entry !== list[0]) {
+        return send({ "watch:require": [entry] });
+      }
     }
     return send(...args);
   };

@@ -101,6 +101,31 @@ export function createResolveFilename(resolveFilename, binding) {
    * @returns {string}
    */
   function resolveUnmapped(request, parent, isMain, options) {
+    const find = () => resolveFile.call(this, request, parent, isMain, options);
+    // For any other request, a file at each path Node.js tried may be the answer once it exists.
+    if (!watch || sourcesFor(request, MISSING_OUTPUT_SOURCES).length === 0) {
+      return find();
+    }
+    return holdMissing(
+      find,
+      (found) =>
+        /\.(?:[cm]?ts|tsx)$/.test(found) &&
+        !Array.isArray(options?.paths) &&
+        resolvesSourceFirst(request, parent, transformsDep) &&
+        // A package keeps its compiled output before the source.
+        !inNodeModules(parent.filename),
+    );
+  }
+
+  /**
+   * @this {unknown}
+   * @param {string} request
+   * @param {any} parent
+   * @param {boolean} isMain
+   * @param {any} [options]
+   * @returns {string}
+   */
+  function resolveFile(request, parent, isMain, options) {
     const conditions = options?.conditions ?? startConditions;
     const searchedElsewhere = Array.isArray(options?.paths);
     let resolved;
@@ -243,6 +268,51 @@ export function createResolveFilename(resolveFilename, binding) {
     return source === undefined
       ? resolved
       : resolveFilename.call(this, source, parent, isMain, options);
+  }
+}
+
+/**
+ * Calls `find`, which looks for the file that a request for compiled output (`./lib.js`) names, and
+ * holds back what Node.js tells a watcher meanwhile. Without a `lib.js`, that is a message of about
+ * 1 KB with the 13 paths it tried, even if `find` goes on to `lib.ts`. Many of them fill the pipe
+ * to the watcher, and a script that throws at the start loses every report behind them.
+ *
+ * If `find` finds nothing, the messages go out: a file at any of the paths may be the answer later.
+ * If it finds a file, only the path of `lib.js` goes out, unless `comesFirst` says that the file
+ * found comes before `lib.js`.
+ *
+ * @param {() => string} find
+ * @param {(found: string) => boolean} comesFirst
+ * @returns {string}
+ */
+function holdMissing(find, comesFirst) {
+  const { send } = /** @type {{ send?: (...args: any[]) => boolean }} */ (process);
+  // A worker thread has none, and Node.js reports no missing file there.
+  if (typeof send !== "function") {
+    return find();
+  }
+  /** @type {string[][]} */
+  const held = [];
+  process.send = (/** @type {any[]} */ ...args) => {
+    const paths = args[0]?.["watch:require"];
+    if (args.length > 1 || !Array.isArray(paths) || paths.length < 2) {
+      return send.apply(process, args);
+    }
+    held.push(paths);
+    return true;
+  };
+  /** @type {string | undefined} */
+  let found;
+  try {
+    found = find();
+    return found;
+  } finally {
+    process.send = send;
+    for (const paths of held) {
+      if (found === undefined || !comesFirst(found)) {
+        send.call(process, { "watch:require": found === undefined ? paths : [paths[0]] });
+      }
+    }
   }
 }
 
