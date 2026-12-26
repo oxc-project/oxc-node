@@ -393,16 +393,30 @@ describe("makeMatcher", () => {
     expect(expandBraces("x{1..3}/{a,b}", false)).toEqual(["x{1..3}/a", "x{1..3}/b"]);
     expect(expandBraces("\\{a,b}", false)).toEqual(["\\{a,b}"]);
     expect(expandBraces("src\\{a,b}", true)).toEqual(["src\\a", "src\\b"]);
-    const many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
-    expect(expandBraces(many, false)).toEqual([many]);
-    // Exactly at the cap still expands; over it returns the whole original pattern, without
-    // leaving partially expanded halves behind first.
-    const atCap = Array(6).fill("{a,b}").join("/");
-    expect(expandBraces(atCap, false)).toHaveLength(64);
-    const overCap = Array(8).fill("{a,b}").join("/");
-    expect(expandBraces(overCap, false)).toEqual([overCap]);
-    const deep = Array(22).fill("{a,b}").join("/");
-    expect(expandBraces(deep, false)).toEqual([deep]);
+  });
+
+  // Without the limit the second one takes 2^40 steps.
+  test("a glob whose braces stand for too many patterns is an error", () => {
+    const groups = (n: number) => Array(n).fill("{a,b}").join("/");
+    expect(expandBraces(groups(12), false)).toHaveLength(4096);
+    expect(() => expandBraces(groups(40), false)).toThrow(/more than 4096 patterns/);
+    // Node.js would expand the groups of an exclude too, for the first file.
+    expect(() => matcher([`${groups(40)}/*.ts`])).toThrow(/more than 4096 patterns/);
+    expect(() => matcher([], [`${groups(40)}/*.ts`])).toThrow(/more than 4096 patterns/);
+  });
+
+  test("an include with many alternatives is walked from each of its fixed parts, once", () => {
+    const [langs, files] = ["{en,fr,de,es,it,nl,pt,ja,zh}", "{a,b,c,d,e,f,g,h}.json"];
+    const m = matcher([`{src/**,node_modules/**}/locales/${langs}/${files}`]);
+    expect(m.roots()).toEqual([
+      { base: "/proj/src", depth: Infinity },
+      { base: "/proj/node_modules", depth: Infinity },
+    ]);
+    expect(m.pruneDir("/proj/node_modules")).toBe(false);
+    expect(m.pruneDir("/proj/src/node_modules")).toBe(true);
+    expect(m.classify("/proj/src/a/b/c/d/e/locales/zh/h.json", "walk")).toBe("watch");
+    // The deepest of the patterns that share a fixed part.
+    expect(matcher(["src/{*.ts,*/*.ts,*.js}"]).roots()).toEqual([{ base: "/proj/src", depth: 2 }]);
   });
 
   test("pruneDir with **/dist/**", () => {

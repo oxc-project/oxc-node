@@ -367,6 +367,36 @@ ${KEEP}`,
     await o.editUntil(join(root, "data/b.json"), () => "1", runLine("a.json=2,b.json=1"));
   });
 
+  // 144 alternatives, walked from two folders.
+  for (const poll of [[], ["--poll=100"]]) {
+    test(`--include: many brace alternatives and a deep file${poll.length ? ", with --poll" : ""}`, async () => {
+      const file = "apps/shop/src/features/cart/locales/en/home.json";
+      const root = project({
+        "package.json": ESM,
+        "main.ts": `import { readFileSync } from "node:fs";
+console.log("RUN", readFileSync(${JSON.stringify(file)}, "utf8").trim(), process.pid);
+${KEEP}`,
+        [file]: "1",
+      });
+      const include =
+        "{apps/**,packages/**}/locales/{en,fr,de,es,it,nl,pt,ja,zh}/{common,home,auth,errors,settings,profile,cart,checkout}.json";
+      const o = startOxnode(["watch", ...poll, "--include", include, "main.ts"], root);
+      await o.waitFor(runLine("1"));
+      await o.watched(join(root, file), { poll: poll.length > 0 });
+      await o.editUntil(join(root, file), () => "2", runLine("2"));
+    });
+  }
+
+  // Node.js would expand them for minutes.
+  test("a glob with too many brace alternatives exits 1", () => {
+    const glob = Array(40).fill("{a,b}").join("/");
+    for (const flag of ["--include", "--exclude"]) {
+      const r = cli(["watch", flag, glob, "main.ts"], project({ "main.ts": "" }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("more than 4096 patterns");
+    }
+  });
+
   // Windows needs elevated rights for a file symlink.
   test.skipIf(!POSIX)("--include: a linked file restarts when its target changes", async () => {
     const root = project({
