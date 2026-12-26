@@ -197,11 +197,16 @@ export function makeMatcher(opts: {
     // `{src/**,node_modules/**}/*.ts`: a group can hold `/`, so expand groups before splitting.
     // Patterns that differ only below their fixed part share one walk.
     const depths = new Map<string, number>();
+    const inCwd = !native.isAbsolute(rooted(pattern));
     for (const one of expandBraces(pattern, win)) {
+      // `{,en}/**/*.json` stands for `/**/*.json` too, which matches no path relative to cwd:
+      // do not walk the whole disk for it.
+      if (inCwd && native.isAbsolute(rooted(one))) continue;
       const parts = one.split(win ? /[\\/]/ : "/");
       let baseLen = 0;
       while (baseLen < parts.length - 1 && !GLOB_CHARS.test(parts[baseLen])) baseLen++;
-      const rest = parts.slice(baseLen);
+      // `**/{,a}/*.ts` stands for `**//*.ts` too, which is `**/*.ts`.
+      const rest = parts.slice(baseLen).filter((part) => part !== "");
       // `/*.json` and `C:/*.json` start at the root, not at cwd.
       const fixed = baseLen === 0 ? "." : parts.slice(0, baseLen).join("/") || "/";
       const base = native.resolve(opts.cwd, /^[A-Za-z]:$/.test(fixed) ? `${fixed}/` : fixed);

@@ -419,6 +419,30 @@ describe("makeMatcher", () => {
     expect(matcher(["src/{*.ts,*/*.ts,*.js}"]).roots()).toEqual([{ base: "/proj/src", depth: 2 }]);
   });
 
+  test("an empty alternative does not turn a relative include into an absolute one", () => {
+    const langs = "{,en,fr,de,es,it,nl,pt,ja,zh}";
+    const files = "{common,home,auth,errors,settings,profile,cart,checkout}.json";
+    const m = matcher([`${langs}/**/${files}`]);
+    expect(m.roots()).toHaveLength(9);
+    expect(m.roots()[0]).toEqual({ base: "/proj/en", depth: Infinity });
+    // Node.js matches no file by the empty one, so there is nothing to walk for it.
+    expect(m.classify("/proj/a/home.json", "walk")).toBe("default-ignore");
+    expect(m.classify("/proj/en/a/home.json", "walk")).toBe("watch");
+    expect(matcher(["{,en}/*.json"]).roots()).toEqual([{ base: "/proj/en", depth: 1 }]);
+    const win = (include: string) =>
+      makeMatcher({ cwd: "C:\\proj", include: [include], exclude: [], platform: "win32" }).roots();
+    expect(win("{,en}/**/*.json")).toEqual([{ base: "C:\\proj\\en", depth: Infinity }]);
+    // An absolute include keeps it.
+    expect(matcher(["/{,data}/*.json"]).roots()).toEqual([
+      { base: "/", depth: 1 },
+      { base: "/data", depth: 1 },
+    ]);
+    // In the middle it is no folder of its own.
+    const middle = matcher(["**/{,x}/node_modules/*.js"]);
+    expect(middle.pruneDir("/proj/a/node_modules")).toBe(false);
+    expect(middle.classify("/proj/a/node_modules/x.js", "walk")).toBe("watch");
+  });
+
   test("pruneDir with **/dist/**", () => {
     const m = matcher(["**/*.js"], ["**/dist/**"]);
     expect(m.pruneDir("/proj/dist")).toBe(true);
