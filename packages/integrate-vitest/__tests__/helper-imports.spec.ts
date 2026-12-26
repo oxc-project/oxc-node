@@ -415,28 +415,4 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
     expect(esm).toContain("tagB: copy-b");
     expect(esm).toContain("untagged: copy-b");
   });
-
-  // Both copies have Node.js remember the request by file instead of by folder.
-  test("a file that wraps the package it is named after keeps its folder", () => {
-    const root = fixture(
-      {
-        "package.json": JSON.stringify({ name: "fx", private: true, type: "commonjs" }),
-        "tsconfig.json": JSON.stringify({
-          compilerOptions: {
-            module: "nodenext",
-            paths: { wrapped: ["./types/api.d.ts", "./wrapped.cts"] },
-          },
-        }),
-        "types/api.d.ts": "export {};\n",
-        "node_modules/wrapped/index.js":
-          'console.log("folder:", require.main.path === require("node:path").dirname(require.main.filename));\n',
-        "wrapped.cts": 'require.resolve("wrapped");\nrequire("wrapped");\n',
-      },
-      { linkCore: false },
-    );
-    const imports = ["copy-a", "copy-b"].map(
-      (name) => pathToFileURL(join(copyOfCore(root, name), "register.mjs")).href,
-    );
-    expect(run(root, "./wrapped.cts", imports)).toContain("folder: true");
-  });
 });

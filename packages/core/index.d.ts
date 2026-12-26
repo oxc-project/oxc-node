@@ -174,11 +174,6 @@ export interface ResolveFnOutput {
   shortCircuit?: boolean
   url: string
   importAttributes?: Record<string, string> | null
-  /**
-   * Set by `createResolve` when another file of the importer's directory can get another
-   * result for the same request: it leads to a file there that does not import itself.
-   */
-  perImporter?: boolean
 }
 
 /**
@@ -274,12 +269,9 @@ export declare function transformsDep(path: string): boolean
  * aliases it resolved as an ES module (#905).
  *
  * The config is the one [`create_resolve`] applies to `parent`
- * ([`TsconfigSource::for_importer`]), or the first project it references whose directory
- * `parent` is in when it was named explicitly. If [`create_resolve`] takes the alias from
- * another project then, that project's files come after the first one that leads to type
- * declarations. As there, nothing maps a request that is not bare ([`is_bare_specifier`])
- * or a request from inside `node_modules`. `cwd` is only read when this is the loader
- * context's first resolution.
+ * ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
+ * bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
+ * read when this is the loader context's first resolution.
  */
 export declare function tsconfigPathCandidates(cwd: string, parent: string, specifier: string): Array<string>
 

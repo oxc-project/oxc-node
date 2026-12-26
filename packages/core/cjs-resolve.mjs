@@ -54,59 +54,32 @@ export function createResolveFilename(resolveFilename, binding) {
         flush(watch, takeWatchDependencies);
       }
       // An alias can map a request to the type declarations written for it
-      // (`"pkg": ["./types/pkg.d.ts"]`).
+      // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so they count as missing, unless
+      // nothing else is found either.
       let declarations;
       for (const candidate of candidates) {
+        let mapped;
         try {
-          const mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
-          if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
-            return mapped;
-          }
-          declarations = mapped;
-          break;
+          mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
         } catch (error) {
           // The next candidate, then the request itself, may still resolve.
           if (error?.code !== "MODULE_NOT_FOUND") {
             throw error;
           }
+          continue;
         }
+        if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
+          return mapped;
+        }
+        declarations ??= mapped;
       }
-      // Declarations hold no code, so they are the answer only when no other candidate, nor
-      // the package that the request names, has any. `create_resolve` in `src/lib.rs` looks
-      // for the code the same way.
       if (declarations !== undefined) {
-        /** @param {() => string} find returns the file, or throws */
-        const codeFrom = (find) => {
-          try {
-            const file = find();
-            return canLoad(file, transformsDep) ? file : "";
-          } catch {
-            return "";
-          }
-        };
-        /** @type {string | undefined} */
-        let found;
-        const findPackage = () =>
-          (found ??= codeFrom(() => resolveUnmapped.call(this, request, parent, isMain, options)));
-        for (const candidate of candidates) {
-          // A package is loaded by its `exports`, also when a target names its folder.
-          const file = codeFrom(
-            () =>
-              packageAt(candidate, request, findPackage) ||
-              oxcResolveFilename.call(this, candidate, parent, isMain, options),
-          );
-          if (!file) {
-            continue;
-          }
-          if (dirname(file) === dirname(parent.filename)) {
-            rememberByFile(parent.filename, request);
-          }
-          // A file that wraps the package it is named after does not require itself.
-          if (file !== parent.filename) {
-            return file;
-          }
+        try {
+          const found = resolveUnmapped.call(this, request, parent, isMain, options);
+          return canLoad(found, transformsDep) ? found : declarations;
+        } catch {
+          return declarations;
         }
-        return findPackage() || declarations;
       }
     }
     return resolveUnmapped.call(this, request, parent, isMain, options);
@@ -310,103 +283,8 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
 
 /**
- * The requests that can lead each file of a folder to another one, with those folders.
- *
- * @type {Map<string, Set<string>>}
- */
-const rememberedByFile = new Map();
-
-/**
- * Has Node.js remember what `request` leads to for each file beside `importer`. It remembers
- * that for a whole folder, by `parent.path`, and does not ask `_resolveFilename` again. If one
- * of the files wraps the package it is named after, it would get its own unfinished exports, or
- * the others the package.
- *
- * @param {string} importer
- * @param {string} request
- */
-function rememberByFile(importer, request) {
-  if (rememberedByFile.size === 0) {
-    const load = Module._load;
-    // Node.js passes itself more arguments, which differ between versions.
-    Module._load = function (request, parent, ...rest) {
-      const importer = parent?.filename;
-      const folder =
-        typeof importer === "string" && rememberedByFile.get(request)?.has(dirname(importer))
-          ? Object.getOwnPropertyDescriptor(parent, "path")
-          : undefined;
-      // Without a value, it is the getter below, of another registered copy of this file.
-      if (folder?.value === undefined) {
-        return load.call(this, request, parent, ...rest);
-      }
-      // The request stays as it is, for the hooks of `module.registerHooks()`. Node.js reads
-      // the path once, before it resolves or runs anything: a module it loads sees the folder,
-      // as in `require.main.path`.
-      const restore = () => Object.defineProperty(parent, "path", folder);
-      Object.defineProperty(parent, "path", {
-        configurable: true,
-        enumerable: true,
-        get() {
-          restore();
-          return importer;
-        },
-      });
-      try {
-        return load.call(this, request, parent, ...rest);
-      } finally {
-        restore();
-      }
-    };
-  }
-  const folders = rememberedByFile.get(request) ?? new Set();
-  rememberedByFile.set(request, folders.add(dirname(importer)));
-}
-
-/**
- * The file of the package that the request names, which `find` looks up, when a target of an
- * alias is where the package has that request: in `node_modules`
- * (`"*": ["./types/*", "./node_modules/*"]`), or in the folder that a link there leads to, as in
- * a workspace. The counterpart of `package_at` in `src/lib.rs`.
- *
- * @param {string} path
- * @param {string} request
- * @param {() => string} find returns `""` when there is none
- */
-function packageAt(path, request, find) {
-  // The `.` drops the slash at the end of a request such as `punycode/`.
-  if (resolvePath(path).endsWith(join(sep, "node_modules", request, "."))) {
-    return find();
-  }
-  const folder = packageFolder(path, request) ?? path;
-  if (!isDirectory(folder)) {
-    return "";
-  }
-  const file = find();
-  return file && realpathSync(file).startsWith(join(realpathSync(folder), sep)) ? file : "";
-}
-
-/**
- * The folder of the package that the request names, if `path` is the request's subpath in it:
- * `packages/api` for `packages/api/feature` and `api/feature`. The counterpart of
- * `package_folder` in `src/lib.rs`.
- *
- * @param {string} path
- * @param {string} request
- * @returns {string | undefined}
- */
-function packageFolder(path, request) {
-  const subpath = request.split("/").filter(Boolean);
-  const name = subpath.splice(0, request.startsWith("@") ? 2 : 1).join("/");
-  const folder = resolvePath(path, ...subpath.map(() => ".."));
-  return join(folder, ...subpath) === resolvePath(path) && readPackage(folder)?.name === name
-    ? folder
-    : undefined;
-}
-
-/**
- * Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
- * A dependency's addon does not count, as not every Node.js version can `import` it. The
- * counterpart of `can_load` in `src/lib.rs`.
+ * Whether the file is JavaScript, TypeScript, JSON or an addon that a `require()` can load
+ * (`can_load` in `src/lib.rs`).
  *
  * @param {string} path
  * @param {(path: string) => boolean} transformsDep the binding's function
@@ -416,10 +294,7 @@ function canLoad(path, transformsDep) {
   if ([".ts", ".tsx", ".mts", ".cts", ".jsx"].includes(extension)) {
     return !DECLARATION_FILE.test(path) && (!inNodeModules(path) || transformsDep(path));
   }
-  return (
-    [".js", ".mjs", ".cjs", ".json"].includes(extension) ||
-    (extension === ".node" && !inNodeModules(path))
-  );
+  return [".js", ".mjs", ".cjs", ".json", ".node"].includes(extension);
 }
 
 /**
@@ -551,14 +426,6 @@ function inNodeModules(path) {
  */
 function isFile(path) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
-}
-
-/**
- * @param {string} path
- * @returns {boolean}
- */
-function isDirectory(path) {
-  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
 }
 
 /**
@@ -706,7 +573,7 @@ function directoryMainSource(request, filename, resolved) {
  */
 function directoryLinkSource(request, filename, resolved) {
   const directory = resolvePath(dirname(filename), request);
-  if (!isDirectory(directory)) {
+  if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
     return undefined;
   }
   /** @param {string} file */
@@ -775,28 +642,19 @@ function throughDirectory(request, filename, resolved) {
 }
 
 /**
- * The contents of a directory's `package.json`, unless there is none, or one that Node.js
- * rejects.
- *
- * @param {string} directory
- * @returns {{ name?: unknown, main?: unknown } | null | undefined}
- */
-function readPackage(directory) {
-  try {
-    return JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * The file a directory's `package.json` names as its `main`, if it names one.
  *
  * @param {string} directory
  * @returns {string | undefined}
  */
 function directoryMain(directory) {
-  const main = readPackage(directory)?.main;
+  let main;
+  try {
+    main = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")).main;
+  } catch {
+    // No `package.json` there, or one Node.js would have rejected already.
+    return undefined;
+  }
   return typeof main === "string" && main !== "" ? resolvePath(directory, main) : undefined;
 }
 
@@ -943,7 +801,7 @@ function resolveNative(request, filename, conditions, binding) {
   }
   const { createResolve, takeWatchDependencies, watch } = binding;
   try {
-    const { url, perImporter } = /** @type {{ url: string, perImporter?: boolean }} */ (
+    const { url } = /** @type {{ url: string }} */ (
       createResolve(
         { getCurrentDirectory: () => process.cwd() },
         request,
@@ -956,9 +814,6 @@ function resolveNative(request, filename, conditions, binding) {
         (url) => ({ url }),
       )
     );
-    if (perImporter) {
-      rememberByFile(filename, request);
-    }
     return typeof url === "string" && url.startsWith("file:") ? fileURLToPath(url) : undefined;
   } catch {
     return undefined;

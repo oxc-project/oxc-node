@@ -1,13 +1,11 @@
 use std::{
     borrow::Cow,
-    cell::{Cell, OnceCell, RefCell},
-    cmp::Reverse,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
     fs, io, iter, mem,
     path::{Component, Path, PathBuf},
-    ptr,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -52,10 +50,9 @@ use oxc::{
     transformer_plugins::ModuleRunnerTransform,
 };
 use oxc_resolver::{
-    CompilerOptions, CompilerOptionsPathsMap, EnforceExtension, FileMetadata, FileSystem,
-    FileSystemOs, ModuleType, PackageType, Resolution, ResolveContext as ResolverContext,
-    ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery, TsconfigOptions,
-    TsconfigReferences,
+    CompilerOptions, EnforceExtension, FileMetadata, FileSystem, FileSystemOs, ModuleType,
+    PackageType, Resolution, ResolveContext as ResolverContext, ResolveError, ResolveOptions,
+    ResolverGeneric, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use oxc_sourcemap::{SourceMap, Token};
 use phf::Set;
@@ -162,9 +159,7 @@ enum TsconfigSource {
     /// the loader context with no config at all instead of falling back to discovery:
     /// somebody who names a config file explicitly does not want a different
     /// one silently substituted.
-    ///
-    /// The projects are the ones it references, and the config itself.
-    Manual(Option<Arc<TsConfig>>, Vec<AliasProjects>),
+    Manual(Option<Arc<TsConfig>>),
     /// No config was requested explicitly, so each file gets the nearest
     /// ancestor `tsconfig.json` that actually claims it.
     ///
@@ -190,55 +185,6 @@ enum Nearest {
     Unusable,
 }
 
-/// The projects that share their `paths`, or have none, for [`TsconfigSource::alias_project`].
-struct AliasProjects {
-    /// Never empty.
-    tsconfigs: Vec<Arc<TsConfig>>,
-    /// The config without its `baseUrl`, so that it maps a request only through an alias.
-    aliases: TsConfig,
-    /// The directory that `paths` are relative to. Those of a reference apply to the files in it.
-    paths_base: PathBuf,
-}
-
-impl AliasProjects {
-    /// The projects a config references, directly or not, nearest first, then the config.
-    fn all(tsconfig: &Arc<TsConfig>) -> Vec<Self> {
-        let mut seen = HashSet::from([tsconfig.path()]);
-        let mut queue = vec![tsconfig];
-        let mut visited = 0;
-        while let Some(&project) = queue.get(visited) {
-            let references = project.references_resolved.iter();
-            queue.extend(references.filter(|reference| seen.insert(reference.path())));
-            visited += 1;
-        }
-        let mut all = Vec::<Self>::new();
-        for reference in queue.into_iter().skip(1) {
-            // Projects that inherit the same `paths` have the same `Arc`, unless `${configDir}`
-            // leads to other files in each of them.
-            let paths_of =
-                |tsconfig: &TsConfig| tsconfig.compiler_options.paths.as_ref().map(Arc::as_ptr);
-            let same = |projects: &&mut Self| paths_of(&projects.aliases) == paths_of(reference);
-            match all.iter_mut().find(same) {
-                Some(projects) => projects.tsconfigs.push(Arc::clone(reference)),
-                None => all.extend(Self::new(reference)),
-            }
-        }
-        all.extend(Self::new(tsconfig));
-        all
-    }
-
-    fn new(tsconfig: &Arc<TsConfig>) -> Option<Self> {
-        // Mapping a request reads nothing else.
-        let mut aliases = TsConfig::default();
-        aliases.compiler_options = tsconfig.compiler_options.clone();
-        // With a `baseUrl`, whatever it is, this is the directory that `paths` are relative to.
-        aliases.compiler_options.base_url = Some(PathBuf::new());
-        let paths_base = base_directory(&aliases)?;
-        aliases.compiler_options.base_url = None;
-        Some(Self { tsconfigs: vec![Arc::clone(tsconfig)], aliases, paths_base })
-    }
-}
-
 impl TsconfigSource {
     /// The `tsconfig.json` that governs `path`, if any, by strict ownership.
     ///
@@ -251,7 +197,7 @@ impl TsconfigSource {
     /// returns `None` for anything else.
     fn for_path(&self, resolver: &Resolver, path: &Path) -> Option<Arc<TsConfig>> {
         match self {
-            Self::Manual(tsconfig, _) => tsconfig.clone(),
+            Self::Manual(tsconfig) => tsconfig.clone(),
             Self::Auto => Self::discover(resolver, path),
         }
     }
@@ -313,7 +259,7 @@ impl TsconfigSource {
         match self {
             // An explicitly named config already applies to every file, so there
             // is nothing for the probe to recover.
-            Self::Manual(tsconfig, _) => tsconfig.clone(),
+            Self::Manual(tsconfig) => tsconfig.clone(),
             Self::Auto => Self::discover(resolver, path)
                 .or_else(|| {
                     Self::probe_as_typescript(path)
@@ -334,79 +280,6 @@ impl TsconfigSource {
                     }
                 }),
         }
-    }
-
-    /// The project of an explicitly named config whose `paths` alias maps a bare request from
-    /// the importer, if any, with the files to look for its code in, in that order. A config
-    /// found by discovery is already the project that claims the importer.
-    ///
-    /// `oxc_resolver` takes the alias of the nearest project the config references that has
-    /// one, for the files the project's `paths` apply to, then the config's own. It does not
-    /// say which project that was, so this repeats its search
-    /// (`TsConfig::resolve_references_then_self_paths`). It looks only at the directory that
-    /// `paths` are relative to, though, which projects share when they inherit them. This one
-    /// prefers the project that the importer is in, with all its [`mapped_files`]. Any other
-    /// project counts only if it has [code for the importer](Self::code_for), with the files
-    /// that lead there. The other ones make no difference, whether they exist or not.
-    fn alias_project(&self, search: &CodeSearch<'_>) -> Option<(&TsConfig, Vec<PathBuf>)> {
-        let Self::Manual(Some(itself), projects) = self else {
-            return None;
-        };
-        let is_itself = |tsconfig: &TsConfig| ptr::eq(tsconfig, itself.as_ref());
-        let mut with_alias = projects
-            .iter()
-            .filter(|projects| {
-                // The config's own `paths` apply to every file.
-                (search.directory.starts_with(&projects.paths_base)
-                    || is_itself(&projects.tsconfigs[0]))
-                    && !projects.aliases.resolve_path_alias_or_base_url(search.name).is_empty()
-            })
-            .flat_map(|projects| projects.tsconfigs.iter().map(AsRef::as_ref))
-            .collect::<Vec<&TsConfig>>();
-        // The nearest one first, and the config itself last.
-        with_alias.sort_by_key(|tsconfig| {
-            Reverse(depth_above(tsconfig, search.directory).filter(|_| !is_itself(tsconfig)))
-        });
-        with_alias.into_iter().find_map(|project| {
-            let files = mapped_files(project, search.name);
-            if is_itself(project) || depth_above(project, search.directory).is_some() {
-                return Some((project, files));
-            }
-            let mut with_code = Vec::new();
-            for file in files {
-                if let Some(code) = self.code_for(search, &file) {
-                    with_code.push(file);
-                    // The importer does not import itself, so what comes after it counts too.
-                    if Some(code.path()) != search.importer {
-                        break;
-                    }
-                }
-            }
-            (!with_code.is_empty()).then_some((project, with_code))
-        })
-    }
-
-    /// The code that a file which another project maps the request to has for the importer: the
-    /// package, also when it is a link to a project, or code outside of every project that the
-    /// importer is not in.
-    fn code_for(&self, search: &CodeSearch<'_>, file: &Path) -> Option<Resolution> {
-        let is_foreign = |file: &Path| self.is_foreign(file, search.directory);
-        search.package_at(file).cloned().or_else(|| {
-            if is_foreign(file) {
-                return None;
-            }
-            search.file(file).filter(|code| !is_foreign(code.path()))
-        })
-    }
-
-    /// Whether the file is in the folder of a project that `directory` is not in.
-    fn is_foreign(&self, file: &Path, directory: &Path) -> bool {
-        let Self::Manual(_, projects) = self else {
-            return false;
-        };
-        projects.iter().flat_map(|projects| &projects.tsconfigs).any(|project| {
-            file.starts_with(project.directory()) && !directory.starts_with(project.directory())
-        })
     }
 
     /// Ask the resolver which `tsconfig.json` claims `path`.
@@ -928,17 +801,6 @@ fn watch_candidates<'a>(missing: impl IntoIterator<Item = &'a PathBuf>) -> Vec<&
     candidates
 }
 
-/// Queue the paths a resolve looked for and did not find: one that is created
-/// can change its result.
-fn report_missing(context: &ResolverContext) {
-    if !watching() {
-        return;
-    }
-    for path in watch_candidates(&context.missing_dependencies) {
-        report_watch_path(path);
-    }
-}
-
 /// The OS file system, recording every tsconfig the resolver reads for watch
 /// mode.
 ///
@@ -949,25 +811,39 @@ fn report_missing(context: &ResolverContext) {
 /// only files that exist, so a failed read is a file some config names, and
 /// creating it must restart too. A unit test pins that; recheck it on each
 /// resolver upgrade.
-struct WatchFs(FileSystemOs);
+struct WatchFs {
+    os: FileSystemOs,
+    /// Whether type declarations are missing, for [`resolver_for_conditions`].
+    hides_declarations: bool,
+}
+
+impl WatchFs {
+    /// Fails for a file that is hidden.
+    fn check(&self, path: &Path) -> io::Result<()> {
+        if self.hides_declarations && is_declaration_file(path) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+}
 
 impl FileSystem for WatchFs {
     #[cfg(not(feature = "yarn_pnp"))]
     fn new() -> Self {
-        Self(<FileSystemOs as FileSystem>::new())
+        Self { os: <FileSystemOs as FileSystem>::new(), hides_declarations: false }
     }
 
     #[cfg(feature = "yarn_pnp")]
     fn new(yarn_pnp: bool) -> Self {
-        Self(<FileSystemOs as FileSystem>::new(yarn_pnp))
+        Self { os: <FileSystemOs as FileSystem>::new(yarn_pnp), hides_declarations: false }
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        FileSystem::read(&self.0, path)
+        FileSystem::read(&self.os, path)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        let text = FileSystem::read_to_string(&self.0, path);
+        let text = FileSystem::read_to_string(&self.os, path);
         // Belt and braces: should a later resolver read package.json as text,
         // the one in every ancestor directory must still not be reported.
         if path.file_name() != Some(OsStr::new("package.json")) {
@@ -984,19 +860,21 @@ impl FileSystem for WatchFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        FileSystem::metadata(&self.0, path)
+        self.check(path)?;
+        FileSystem::metadata(&self.os, path)
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        FileSystem::symlink_metadata(&self.0, path)
+        self.check(path)?;
+        FileSystem::symlink_metadata(&self.os, path)
     }
 
     fn read_link(&self, path: &Path) -> std::result::Result<PathBuf, ResolveError> {
-        FileSystem::read_link(&self.0, path)
+        FileSystem::read_link(&self.os, path)
     }
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        FileSystem::canonicalize(&self.0, path)
+        FileSystem::canonicalize(&self.os, path)
     }
 }
 
@@ -1015,6 +893,8 @@ struct LoaderContext {
     /// resolver caches. Keeping them here prevents one Worker's first resolution
     /// from choosing the tsconfig for other workers.
     condition_resolvers: Mutex<Vec<ConditionResolver>>,
+    /// The base resolver, on a file system without type declarations.
+    without_declarations: OnceLock<Resolver>,
     /// Memoize ancestor walks per importer directory, like the resolver's own
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
@@ -1561,7 +1441,7 @@ fn preserve_symlinks(env: &Env) -> PreserveSymlinks {
 
 /// A resolver for one set of export conditions, one [`ExtensionOrder`] and
 /// one answer to whether symlinks resolve to their real path.
-type ConditionResolver = (Vec<String>, ExtensionOrder, bool, Arc<Resolver>);
+type ConditionResolver = (Vec<String>, ExtensionOrder, bool, bool, Arc<Resolver>);
 
 /// Which file wins when several share a name (`dep.js` beside `dep.ts`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1588,15 +1468,28 @@ fn resolver_for_conditions(
     conditions: &[String],
     order: ExtensionOrder,
     symlinks: bool,
+    declarations: bool,
 ) -> Arc<Resolver> {
     let context = loader_context();
     let mut resolvers = context.condition_resolvers.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((.., resolver)) = resolvers
-        .iter()
-        .find(|(names, o, s, _)| names == conditions && *o == order && *s == symlinks)
-    {
+    if let Some((.., resolver)) = resolvers.iter().find(|(names, o, s, d, _)| {
+        names == conditions && *o == order && *s == symlinks && *d == declarations
+    }) {
         return Arc::clone(resolver);
     }
+    let base = if declarations {
+        base
+    } else {
+        context.without_declarations.get_or_init(|| {
+            let options = base.options().clone();
+            #[cfg(not(feature = "yarn_pnp"))]
+            let mut files = <WatchFs as FileSystem>::new();
+            #[cfg(feature = "yarn_pnp")]
+            let mut files = <WatchFs as FileSystem>::new(options.yarn_pnp);
+            files.hides_declarations = true;
+            Resolver::new_with_file_system(files, options)
+        })
+    };
     let options =
         ResolveOptions { condition_names: conditions.to_vec(), symlinks, ..base.options().clone() };
     let options = match order {
@@ -1608,7 +1501,7 @@ fn resolver_for_conditions(
         }
     };
     let resolver = Arc::new(base.clone_with_options(options));
-    resolvers.push((conditions.to_vec(), order, symlinks, Arc::clone(&resolver)));
+    resolvers.push((conditions.to_vec(), order, symlinks, declarations, Arc::clone(&resolver)));
     resolver
 }
 
@@ -2683,159 +2576,16 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| SOURCE_FIRST_EXTENSIONS.contains(&extension))
 }
 
-/// Whether it is the source of a dependency, which can have its compiled file beside it.
-fn is_dependency_source(resolved: &Resolution) -> bool {
-    in_node_modules(resolved.path()) && is_source(resolved.path())
-}
-
-/// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load.
-/// The TypeScript source of a dependency is only under [`deps_mode`], and a dependency's
-/// addon is left out, as not every Node.js version can `import` it. The counterpart of
+/// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load, which
+/// the TypeScript source of a dependency is only under [`deps_mode`]. The counterpart of
 /// `canLoad` in `packages/core/cjs-resolve.mjs`.
 fn can_load(path: &Path) -> bool {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if is_source(path) {
         !is_declaration_file(path) && (!in_node_modules(path) || deps_mode().transforms(extension))
     } else {
-        matches!(extension, Some("js" | "mjs" | "cjs" | "json"))
-            || extension == Some("node") && !in_node_modules(path)
+        matches!(extension, Some("js" | "mjs" | "cjs" | "json" | "node"))
     }
-}
-
-/// How deep the directory of a config is, if `directory` is in it: of two such configs, the
-/// deeper one is nearer.
-fn depth_above(tsconfig: &TsConfig, directory: &Path) -> Option<usize> {
-    let above = tsconfig.directory();
-    directory.starts_with(above).then(|| above.components().count())
-}
-
-/// The directory of a config's `baseUrl`, if it has one: what it maps `.` to, which never
-/// matches an alias. `compiler_options.base_url` is relative to the wrong config when it is
-/// inherited through `extends`.
-fn base_directory(tsconfig: &TsConfig) -> Option<PathBuf> {
-    tsconfig.resolve_path_alias_or_base_url(".").pop()
-}
-
-/// The files a config maps a bare request to, in the order to try them: the targets of its
-/// `paths` alias, then `baseUrl`. Not checked on disk.
-fn mapped_files(tsconfig: &TsConfig, specifier: &str) -> Vec<PathBuf> {
-    let mut files = tsconfig.resolve_path_alias_or_base_url(specifier);
-    // That adds `baseUrl` only when no alias matches. The resolver also tries it when
-    // an alias's files are all missing.
-    if let Some(base_url) = base_directory(tsconfig) {
-        let file = base_url.join(specifier);
-        if !files.contains(&file) {
-            files.push(file);
-        }
-    }
-    files
-}
-
-/// The folder of the package that the request names, if `file` is the request's subpath in it:
-/// `packages/api` for `packages/api/feature` and `api/feature`. The package's `exports` can lead
-/// to any file in there. Its `package.json` has to have the name, as `./feature` in the folder
-/// around the packages is not in one.
-fn package_folder<'a>(file: &'a Path, specifier: &str) -> Option<&'a Path> {
-    let name_length = if specifier.starts_with('@') { 2 } else { 1 };
-    let mut subpath = Path::new(specifier).components();
-    let name = subpath.by_ref().take(name_length).collect::<PathBuf>();
-    let folder = file.ancestors().nth(subpath.clone().count())?;
-    if folder.join(subpath.as_path()) != file {
-        return None;
-    }
-    let json = fs::read(folder.join("package.json")).ok()?;
-    let json = serde_json::from_slice::<serde_json::Value>(&json).ok()?;
-    (json.get("name")?.as_str().map(Path::new) == Some(&name)).then_some(folder)
-}
-
-/// The search for the code of a request that `paths` map to type declarations.
-struct CodeSearch<'a> {
-    resolver: &'a Resolver,
-    /// Its [`ExtensionOrder::Package`] variant, if `resolver` has another order: a dependency
-    /// runs what it compiled, not the source beside it.
-    package_resolver: Option<Arc<Resolver>>,
-    /// The config of the importer.
-    tsconfig: &'a TsConfig,
-    importer: Option<&'a Path>,
-    /// The directory to resolve from.
-    directory: &'a Path,
-    specifier: &'a str,
-    /// The specifier without the query and the fragment, which are not part of the name.
-    name: &'a str,
-    package: OnceCell<Option<Resolution>>,
-}
-
-impl CodeSearch<'_> {
-    fn find(&self, request: &str, tsconfig: &TsConfig) -> Option<Resolution> {
-        let mut tried = ResolverContext::default();
-        let mut resolve = |resolver: &Resolver| {
-            resolver.resolve_with_context(self.directory, request, Some(tsconfig), &mut tried)
-        };
-        let mut found = resolve(self.resolver);
-        if let Some(package_resolver) = &self.package_resolver
-            && found.as_ref().is_ok_and(is_dependency_source)
-        {
-            found = resolve(package_resolver);
-        }
-        // Any of these files would run instead of what comes after them.
-        report_missing(&tried);
-        found.ok().filter(|found| can_load(found.path()))
-    }
-
-    /// The code that one of the [`mapped_files`] leads to.
-    fn file(&self, file: &Path) -> Option<Resolution> {
-        let request = format!("{MAPPED_FILE}{}", &self.specifier[self.name.len()..]);
-        self.find(&request, &mapped_to(self.tsconfig, file.to_path_buf()))
-    }
-
-    /// The package that the request names.
-    fn package(&self) -> Option<&Resolution> {
-        let find = || self.find(self.specifier, &without_aliases(self.tsconfig));
-        self.package.get_or_init(find).as_ref()
-    }
-
-    /// The package, when one of the [`mapped_files`] is where it has the request: in
-    /// `node_modules` (`"*": ["./types/*", "./node_modules/*"]`), or in the folder that a link
-    /// there leads to, as in a workspace. The counterpart of `packageAt` in
-    /// `packages/core/cjs-resolve.mjs`.
-    fn package_at(&self, file: &Path) -> Option<&Resolution> {
-        if file.ends_with(Path::new("node_modules").join(self.name)) {
-            return self.package();
-        }
-        let folder = package_folder(file, self.name).unwrap_or(file);
-        if !folder.is_dir() {
-            return None;
-        }
-        self.package().filter(|package| {
-            folder.canonicalize().is_ok_and(|folder| {
-                package.path().canonicalize().is_ok_and(|file| file.starts_with(folder))
-            })
-        })
-    }
-}
-
-/// The request that [`mapped_to`] maps to a file. No package has such a name, so the resolver
-/// finds that file or nothing.
-const MAPPED_FILE: &str = "oxc-node mapped file";
-
-/// A copy of the config that only maps [`MAPPED_FILE`] to `file`. A path in a request would lose
-/// its `?` or `#`.
-fn mapped_to(tsconfig: &TsConfig, file: PathBuf) -> TsConfig {
-    let mut copy = without_aliases(tsconfig);
-    let paths = CompilerOptionsPathsMap::from_iter([(MAPPED_FILE.to_owned(), vec![file])]);
-    copy.compiler_options.paths = Some(Arc::new(paths));
-    copy
-}
-
-/// A copy of the config that maps no request to a file. The resolver keeps `customConditions`
-/// and `moduleSuffixes` elsewhere, so they still apply.
-fn without_aliases(tsconfig: &TsConfig) -> TsConfig {
-    let mut copy = tsconfig.clone();
-    // `paths` and `baseUrl`, and the compiled patterns of `paths`, which are private.
-    copy.compiler_options = CompilerOptions::default();
-    // The resolver tries the `paths` of these as well.
-    copy.references_resolved.clear();
-    copy
 }
 
 /// Whether Node.js runs the file as CommonJS whatever its syntax: a `.cts`/`.cjs`
@@ -4943,9 +4693,6 @@ pub struct ResolveFnOutput {
     pub short_circuit: Option<bool>,
     pub url: String,
     pub import_attributes: Option<Either<HashMap<String, String>, Null>>,
-    /// Set by `createResolve` when another file of the importer's directory can get another
-    /// result for the same request: it leads to a file there that does not import itself.
-    pub per_importer: Option<bool>,
 }
 
 #[cfg_attr(not(target_family = "wasm"), napi(object, object_from_js = false, object_to_js = false))]
@@ -4971,12 +4718,9 @@ impl FromNapiValue for OxcResolveOptions {
 /// aliases it resolved as an ES module (#905).
 ///
 /// The config is the one [`create_resolve`] applies to `parent`
-/// ([`TsconfigSource::for_importer`]), or the first project it references whose directory
-/// `parent` is in when it was named explicitly. If [`create_resolve`] takes the alias from
-/// another project then, that project's files come after the first one that leads to type
-/// declarations. As there, nothing maps a request that is not bare ([`is_bare_specifier`])
-/// or a request from inside `node_modules`. `cwd` is only read when this is the loader
-/// context's first resolution.
+/// ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
+/// bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
+/// read when this is the loader context's first resolution.
 #[cfg_attr(feature = "napi", napi)]
 pub fn tsconfig_path_candidates(
     env: Env,
@@ -5003,62 +4747,26 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
     let Some(tsconfig) = tsconfig_source.for_importer(resolver, parent, specifier) else {
         return Vec::new();
     };
-    let importer_project = match tsconfig_source {
-        TsconfigSource::Manual(..) => tsconfig
+    // A config found by discovery is already the referenced project that claims the
+    // file. An explicitly named one maps the aliases of the project it references that
+    // holds the file, as `oxc_resolver` does for it.
+    let project = match tsconfig_source {
+        TsconfigSource::Manual(_) => tsconfig
             .references_resolved
             .iter()
             .find(|project| parent.starts_with(project.directory()))
             .unwrap_or(&tsconfig),
-        // A config found by discovery is already the referenced project that claims the file.
         TsconfigSource::Auto => &tsconfig,
     };
-    let mut candidates = mapped_files(importer_project, specifier);
-    // Without references, or with a config found by discovery, there is no other project to
-    // take an alias from.
-    if candidates.is_empty()
-        || tsconfig.references_resolved.is_empty()
-        || matches!(tsconfig_source, TsconfigSource::Auto)
+    let mut candidates = project.resolve_path_alias_or_base_url(specifier);
+    // That adds `baseUrl` only when no alias matches. The resolver also tries it when
+    // an alias's files are all missing.
+    if let Some(base_url) = project.compiler_options.base_url.as_deref()
+        && base_url.is_absolute()
     {
-        return candidates;
-    }
-    let directory = parent.parent().unwrap_or(parent);
-    // Only the resolver can tell whether the first target that exists leads to type
-    // declarations: with `moduleSuffixes`, `./types/pkg.d.ts` can be `pkg.native.d.ts`, and a
-    // folder can name them as its `main`.
-    let first = candidates.iter().enumerate().find_map(|(index, file)| {
-        let tsconfig = mapped_to(&tsconfig, file.clone());
-        let context = &mut ResolverContext::default();
-        let found = resolver.resolve_with_context(directory, MAPPED_FILE, Some(&tsconfig), context);
-        found.ok().map(|found| (index, is_declaration_file(found.path())))
-    });
-    let Some((types, true)) = first else {
-        return candidates;
-    };
-    // After them, the code is looked for where [`create_resolve`] does, in the project it takes
-    // the alias from, and then in the rest of the importer's project, unless the other one is
-    // nearer to the importer.
-    // The conditions only decide whether there is a package: `register.mjs` finds its file.
-    let conditions = ["node", "require"].map(str::to_owned);
-    let search = CodeSearch {
-        resolver: &resolver_for_conditions(resolver, &conditions, ExtensionOrder::Package, true),
-        package_resolver: None,
-        tsconfig: &tsconfig,
-        importer: Some(parent),
-        directory,
-        specifier,
-        name: specifier,
-        package: OnceCell::new(),
-    };
-    let Some((alias_project, others)) = tsconfig_source.alias_project(&search) else {
-        return candidates;
-    };
-    let mut rest = candidates.split_off(types + 1);
-    if depth_above(alias_project, directory) > depth_above(importer_project, directory) {
-        rest.clear();
-    }
-    for file in others.into_iter().chain(rest) {
-        if !candidates.contains(&file) {
-            candidates.push(file);
+        let path = base_url.join(specifier);
+        if !candidates.contains(&path) {
+            candidates.push(path);
         }
     }
     candidates
@@ -5077,34 +4785,6 @@ pub fn create_resolve<'env>(
         FnArgs<(String, Option<ResolveContext>)>,
         Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
     >,
-) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
-    let per_importer = Cell::new(false);
-    let mut output =
-        resolve_request(env, options, specifier, context, next_resolve, &per_importer)?;
-    // Only a `require()` reads it, and that is never asynchronous.
-    if per_importer.get()
-        && let Either::A(output) = &mut output
-    {
-        output.per_importer = Some(true);
-    }
-    Ok(output)
-}
-
-/// Does the work of [`create_resolve`]. Sets `per_importer` for the field of that name in
-/// [`ResolveFnOutput`].
-#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
-#[allow(clippy::type_complexity)]
-fn resolve_request<'env>(
-    env: &'env Env,
-    options: OxcResolveOptions,
-    specifier: String,
-    context: ResolveContext,
-    next_resolve: Function<
-        'env,
-        FnArgs<(String, Option<ResolveContext>)>,
-        Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
-    >,
-    per_importer: &Cell<bool>,
 ) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
     let _environment = LoaderEnvironmentGuard::from_env(env)?;
     tracing::debug!(specifier = ?specifier, context = ?context);
@@ -5268,7 +4948,8 @@ fn resolve_request<'env>(
     } else {
         Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
     };
-    let resolver = resolver_for_conditions(base_resolver, &context.conditions, order, symlinks);
+    let resolver =
+        resolver_for_conditions(base_resolver, &context.conditions, order, symlinks, true);
     let resolver = resolver.as_ref();
     // The resolved file's URL, with the query and fragment kept back above.
     let url_of = |resolution: &Resolution| {
@@ -5316,12 +4997,15 @@ fn resolve_request<'env>(
     let mut resolution = resolve(resolver);
     // oxc's own answer, before any fallback below.
     let failed = resolution.is_err();
+    let is_dependency_source =
+        |resolved: &Resolution| in_node_modules(resolved.path()) && is_source(resolved.path());
     let package_resolver = || {
         resolver_for_conditions(
             base_resolver,
             &context.conditions,
             ExtensionOrder::Package,
             symlinks,
+            true,
         )
     };
     // TypeScript first is for the project's own files. A package that ships its
@@ -5341,7 +5025,7 @@ fn resolve_request<'env>(
 
     // The config whose `paths` and `baseUrl` apply to the request.
     let importer_tsconfig = || match (tsconfig_source, parent_file, is_absolute_path) {
-        (TsconfigSource::Manual(tsconfig, _), ..) => tsconfig.clone(),
+        (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
         (TsconfigSource::Auto, Some(parent_file), false) => {
             tsconfig_source.for_importer(resolver, parent_file, &specifier)
         }
@@ -5349,51 +5033,44 @@ fn resolve_request<'env>(
     };
 
     // `paths` can map a request to the type declarations written for it
-    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so what runs is what is found
-    // without them: the alias's next targets, then `baseUrl`, then the package. When none has
-    // code, as for an alias to shared types, the declaration file is kept and loads as an
-    // empty module.
+    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the request is resolved as if they
+    // were missing: to the alias's next targets, then `baseUrl`, then the package. When none of
+    // them has code, as for an alias to shared types, the declaration file is kept and loads as
+    // an empty module.
     if let Ok(mapped) = &resolution
         && is_declaration_file(mapped.path())
         && is_bare_specifier(&specifier)
         && !is_declaration_file(Path::new(&specifier))
-        // Nothing maps a request of a dependency.
-        && !parent.is_some_and(in_node_modules)
         && let Some((directory, resolver_specifier)) = &request
         && let Some(tsconfig) = importer_tsconfig()
     {
-        // What the resolver split off as the query and the fragment is not part of the name.
-        let query = mapped.query().into_iter().chain(mapped.fragment()).collect::<String>();
-        let name = specifier.strip_suffix(&query).unwrap_or(&specifier);
-        let search = CodeSearch {
-            resolver,
-            package_resolver: (order != ExtensionOrder::Package).then(package_resolver),
-            tsconfig: &tsconfig,
-            importer: parent_file,
-            directory,
-            specifier: resolver_specifier,
-            name,
-            package: OnceCell::new(),
-        };
-        // One file at a time, so that one that fails to resolve does not keep the next from
-        // being tried. The `baseUrl` is the one of the project that has the alias.
-        let files = tsconfig_source
-            .alias_project(&search)
-            .map_or_else(|| mapped_files(&tsconfig, name), |(_, files)| files);
-        let code = files
-            .into_iter()
-            .find_map(|file| {
-                // A package is loaded by its `exports`, also when a target names its folder.
-                let found = search.package_at(&file).cloned().or_else(|| search.file(&file))?;
-                if found.path().parent() == parent_file.and_then(Path::parent) {
-                    per_importer.set(true);
+        let resolve = |order: ExtensionOrder| {
+            let conditions = &context.conditions;
+            let resolver =
+                resolver_for_conditions(base_resolver, conditions, order, symlinks, false);
+            let tried = &mut ResolverContext::default();
+            let found = resolver.resolve_with_context(
+                directory,
+                resolver_specifier,
+                Some(&tsconfig),
+                tried,
+            );
+            // Any of these files would run instead of what is found.
+            for path in watch_candidates(&tried.missing_dependencies) {
+                if !is_declaration_file(path) {
+                    report_watch_path(path);
                 }
-                // A file that wraps the package it is named after does not import itself.
-                (Some(found.path()) != parent_file).then_some(found)
-            })
-            .or_else(|| search.package().cloned());
-        if let Some(code) = code {
-            resolution = Ok(code);
+            }
+            found
+        };
+        let mut found = resolve(order);
+        if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
+            found = resolve(ExtensionOrder::Package);
+        }
+        if let Ok(found) = found
+            && can_load(found.path())
+        {
+            resolution = Ok(found);
         }
     }
 
@@ -5418,7 +5095,9 @@ fn resolve_request<'env>(
             tsconfig.as_deref(),
             &mut resolve_context,
         );
-        report_missing(&resolve_context);
+        for path in watch_candidates(&resolve_context.missing_dependencies) {
+            report_watch_path(path);
+        }
     }
 
     // JSON modules, resolved with oxc-node's own resolver so that tsconfig `paths`, package
@@ -6425,11 +6104,8 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
     });
 
     let tsconfig_source = match explicit_tsconfig_path {
-        Some((path, _)) => match resolver.resolve_tsconfig(&path) {
-            Ok(tsconfig) => {
-                let projects = AliasProjects::all(&tsconfig);
-                TsconfigSource::Manual(Some(tsconfig), projects)
-            }
+        Some((path, _)) => TsconfigSource::Manual(match resolver.resolve_tsconfig(&path) {
+            Ok(tsconfig) => Some(tsconfig),
             Err(err) => {
                 // A missing or uncheckable file was reported above, with what
                 // named it.
@@ -6446,9 +6122,9 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
                     tsconfig: None,
                     ..resolver.options().clone()
                 });
-                TsconfigSource::Manual(None, Vec::new())
+                None
             }
-        },
+        }),
         None => TsconfigSource::Auto,
     };
 

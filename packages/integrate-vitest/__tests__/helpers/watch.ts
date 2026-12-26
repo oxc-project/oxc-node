@@ -50,14 +50,14 @@ export function project(files: Record<string, string>, opts: { linkCli?: boolean
   mkdirSync(join(root, "node_modules", "@oxc-node"), { recursive: true });
   const links = opts.linkCli ? { core: CORE, cli: CLI_PACKAGE } : { core: CORE };
   for (const [name, target] of Object.entries(links)) {
-    linkFolder(target, join(root, "node_modules", "@oxc-node", name));
+    symlinkSync(
+      target,
+      join(root, "node_modules", "@oxc-node", name),
+      // `junction` is the only link type Windows allows without elevated privileges.
+      POSIX ? "dir" : "junction",
+    );
   }
   return root;
-}
-
-/** Links a folder. `junction` is the only link type Windows allows without elevated privileges. */
-export function linkFolder(target: string, path: string): void {
-  symlinkSync(target, path, POSIX ? "dir" : "junction");
 }
 
 /** For `afterAll`, after `stopAll`: Windows cannot remove a folder that is still watched. */
