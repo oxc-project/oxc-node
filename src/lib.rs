@@ -3544,7 +3544,7 @@ const SSR_DYNAMIC_IMPORT: &str = "__vite_ssr_dynamic_import__";
 /// them at its top level; as CommonJS that would redeclare a parameter or a helper, or
 /// hand the helpers the module's own `Object` or `Symbol` before it is initialized, so
 /// such a module stays an ES module.
-const COMMONJS_RESERVED: [&str; 11] = [
+const COMMONJS_RESERVED: [&str; 10] = [
     "exports",
     "require",
     "module",
@@ -3555,7 +3555,6 @@ const COMMONJS_RESERVED: [&str; 11] = [
     "__exportStar",
     "Object",
     "Symbol",
-    "globalThis",
 ];
 
 /// `tsc`'s helpers, as it emits them without `importHelpers`. A module is taken as-is
