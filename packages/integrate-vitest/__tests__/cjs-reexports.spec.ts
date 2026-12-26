@@ -131,8 +131,16 @@ describe("`.cjs` files without a handler of their own", () => {
 });
 
 describe("`Module._extensions`", () => {
-  const HANDLER =
-    'require("node:module")._extensions[".cjs"] = (module) => { module.exports = "handled"; };\n';
+  // Only for `dep.cjs`: the WASI binding is a `.cjs` file, which this handler loads too.
+  const HANDLER = [
+    'const { _extensions } = require("node:module");',
+    'const js = _extensions[".js"];',
+    '_extensions[".cjs"] = (module, filename) => {',
+    '  if (filename.endsWith("dep.cjs")) module.exports = "handled";',
+    "  else js(module, filename);",
+    "};",
+    "",
+  ].join("\n");
   const FILES = {
     "package.json": "{}",
     "handler.cjs": HANDLER,
