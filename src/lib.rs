@@ -5266,6 +5266,7 @@ pub struct LoadFnOutput {
 #[cfg_attr(feature = "napi", napi)]
 #[allow(clippy::type_complexity)]
 pub fn load<'env>(
+    env: Env,
     url: String,
     context: LoadContext,
     next_load: Function<
@@ -5275,6 +5276,8 @@ pub fn load<'env>(
     >,
     helper_module_name: Option<String>,
 ) -> Result<Either<LoadFnOutput, PromiseRaw<'env, LoadFnOutput>>> {
+    // A worker can have a `process.env` of its own, and the transform reads `OXC_IMPORT_GLOB`.
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
     tracing::debug!(url = ?url, context = ?context, "load");
     if url.starts_with("data:") || {
         match context.format {
@@ -5313,6 +5316,7 @@ pub fn load<'env>(
         // there; the callback outlives this function and must be `'static`.
         Either::B(promise) => promise
             .then(move |ctx| {
+                let _environment = LoaderEnvironmentGuard::from_env(&ctx.env)?;
                 transform_output(
                     url,
                     ctx.value,
