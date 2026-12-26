@@ -81,17 +81,24 @@ test.each([
 test.each(["main.mts", "main.cts", "main.cjs"])(
   "%s loads an alias that has only types",
   (entry) => {
-    const names = ["api-types", "@app/types", "untyped/types", "untyped/style.css"];
+    const packages = ["api-types", "@app/types", "untyped/types", "untyped/style.css"];
+    // The last two are the project's own, through `paths` and through `baseUrl`.
+    const names = [...packages, "styles/theme.css", "src/theme.css"];
     const root = project({
       "package.json": JSON.stringify({ private: true, type: "module" }),
       "tsconfig.json": JSON.stringify({
         compilerOptions: {
           module: "nodenext",
           allowJs: true,
-          paths: Object.fromEntries(names.map((name) => [name, ["./types/api.d.ts"]])),
+          baseUrl: ".",
+          paths: {
+            ...Object.fromEntries(names.map((name) => [name, ["./types/api.d.ts"]])),
+            "styles/theme.css": ["./types/api.d.ts", "./src/theme.css"],
+          },
         },
       }),
       "types/api.d.ts": "export interface User {\n  id: number;\n}\n",
+      "src/theme.css": ".title { color: red }\n",
       "node_modules/@app/types/package.json": JSON.stringify({
         name: "@app/types",
         exports: { ".": { types: "./index.d.ts" } },
@@ -153,7 +160,7 @@ test.each([
       extensionless: [types, "./second"],
       output: [types, "./second.js"],
       "wild/*": ["../types/*.d.ts", "./*"],
-      later: [types, "../types/other.d.ts", "./missing.ts", "./second.ts"],
+      later: [types, "../types/other.d.ts", "./missing.ts", "./style.css", "./second.ts"],
       data: [types, "./data.json"],
       "base-url": [types],
       "paths-first": [types, "./second.ts"],
@@ -170,6 +177,7 @@ test.each([
       "lib/second.ts": 'export const from: string = "second";\n',
       "lib/api.ts": 'export const from: string = "api";\n',
       "lib/data.json": JSON.stringify({ from: "data" }),
+      "lib/style.css": ".title { color: red }\n",
       "lib/base-url.ts": 'export const from: string = "baseUrl";\n',
       "lib/paths-first.ts": 'export const from: string = "baseUrl";\n',
       ...Object.fromEntries(
@@ -229,10 +237,38 @@ test("an import with a query or a fragment loads the code besides a .d.ts file t
   );
 });
 
+// Its source only runs when the loader compiles dependencies.
+test.each(
+  ENTRIES.flatMap((entry) => [
+    [entry, "0", "index.js"],
+    [entry, "typescript", "index.ts"],
+  ]),
+)(
+  "%s with OXC_TRANSFORM_ALL=%s loads %s of a package whose source is an alias target",
+  (entry, transformAll, expected) => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          module: "nodenext",
+          allowJs: true,
+          paths: { untyped: ["./types/api.d.ts", "./node_modules/untyped/src/index.ts"] },
+        },
+      }),
+      "types/api.d.ts": DECLARATION,
+      "node_modules/untyped/package.json": JSON.stringify({ name: "untyped", main: "index.js" }),
+      "node_modules/untyped/index.js": 'exports.from = "index.js";\n',
+      "node_modules/untyped/src/index.ts": 'export const from: string = "index.ts";\n',
+      [entry]: printFrom(entry, ["untyped"]),
+    });
+    expect(run(root, entry, { OXC_TRANSFORM_ALL: transformAll })).toBe(`untyped: ${expected}`);
+  },
+);
+
 // The rules are the ones of every alias, whatever they are, with the .d.ts file left out.
 test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads", (entry) => {
   const extension = entry.slice("main".length);
-  const names = ["wrapped", "folder", "api/typed", "api/code"];
+  const names = ["wrapped", "folder", "tool", "es6", "api/typed", "api/code"];
   if (entry === "main.mts") {
     // A `require()` throws for it.
     names.push("malformed");
@@ -247,6 +283,8 @@ test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads
           paths: {
             wrapped: [...types, `./wrapped${extension}`],
             folder: [...types, "./node_modules/folder"],
+            tool: [...types, "./lib/tool"],
+            es6: [...types, "./lib/code.es6"],
             malformed: [...types, "./malformed"],
           },
         },
@@ -262,6 +300,8 @@ test.each(ENTRIES)("%s: a .d.ts target changes nothing about what an alias loads
       }),
       "tools/tsconfig.json": JSON.stringify({ compilerOptions }),
       "types/api.d.ts": DECLARATION,
+      "lib/tool": 'export const from = "tool";\n',
+      "lib/code.es6": 'export const from = "es6";\n',
       "malformed/package.json": "{",
       "malformed/index.js": 'export const from = "malformed";\n',
       "shared.ts": 'export const from: string = "shared";\n',

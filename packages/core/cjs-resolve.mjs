@@ -54,8 +54,8 @@ export function createResolveFilename(resolveFilename, binding) {
         flush(watch, takeWatchDependencies);
       }
       // An alias can map a request to the type declarations written for it
-      // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so they count as missing, unless
-      // nothing else is found either.
+      // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so they count as missing, as does
+      // every other file that cannot be loaded, unless nothing else is found either.
       let declarations;
       for (const candidate of candidates) {
         let mapped;
@@ -68,10 +68,15 @@ export function createResolveFilename(resolveFilename, binding) {
           }
           continue;
         }
-        if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
+        if (declarations !== undefined) {
+          if (canLoad(mapped, transformsDep)) {
+            return mapped;
+          }
+        } else if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
           return mapped;
+        } else {
+          declarations = mapped;
         }
-        declarations ??= mapped;
       }
       if (declarations !== undefined) {
         try {
@@ -291,10 +296,11 @@ const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
  */
 function canLoad(path, transformsDep) {
   const extension = extname(path);
-  if ([".ts", ".tsx", ".mts", ".cts", ".jsx"].includes(extension)) {
+  if ([".ts", ".tsx", ".mts", ".cts", ".jsx", ".es", ".es6"].includes(extension)) {
     return !DECLARATION_FILE.test(path) && (!inNodeModules(path) || transformsDep(path));
   }
-  return [".js", ".mjs", ".cjs", ".json", ".node"].includes(extension);
+  // Without an extension it is JavaScript, such as a command's file.
+  return ["", ".js", ".mjs", ".cjs", ".json", ".node"].includes(extension);
 }
 
 /**
