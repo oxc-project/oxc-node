@@ -4059,6 +4059,7 @@ fn lower_runner_to_commonjs<'a>(
     if load_hook && REQUIRE_CANNOT_LINK.load(Ordering::Relaxed) {
         prelude.push_str(LINKING_REQUIRE);
     }
+    let helpers_start = prelude.len();
     prelude.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
     let mut cleared = Vec::new();
     let mut assigned_after: HashMap<usize, String> = HashMap::new();
@@ -4227,7 +4228,7 @@ fn lower_runner_to_commonjs<'a>(
             helpers.push('\n');
         }
     }
-    prelude.insert_str(prelude.find("Object.defineProperty").unwrap_or(0), &helpers);
+    prelude.insert_str(helpers_start, &helpers);
 
     let (directives, prelude) = parse_generated(&ast, &prelude);
     let mut body =
