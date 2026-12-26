@@ -415,6 +415,18 @@ function fromEnvFile(value) {
   return false;
 }
 
+/**
+ * The extensions Node.js completes a `require()` with. `.cjs` is one of them, but it is in
+ * `Module._extensions` only while Node.js looks for a file (`removeCjsHandler` in
+ * `register.mjs`).
+ *
+ * @returns {string[]}
+ */
+function requireExtensions() {
+  const extensions = Object.keys(Module._extensions);
+  return extensions.includes(".cjs") ? extensions : [...extensions, ".cjs"];
+}
+
 /** A request that names a directory only: `./foo/`, `.`, `..`. */
 const DIRECTORY_ONLY = /(?:[\\/]|(?:^|[\\/])\.\.?)$/;
 
@@ -531,7 +543,7 @@ function requested(request, filename, resolved) {
   }
   // A symlink Node.js followed: `./dep` found `dep.js`, linking to `build/real.cjs`. The
   // extension it added is the first, in its order, whose file reaches `resolved`.
-  for (const extension of Object.keys(Module._extensions)) {
+  for (const extension of requireExtensions()) {
     const candidate = path + extension;
     try {
       if (isFile(candidate) && realpathSync(candidate) === resolved) {
@@ -595,7 +607,7 @@ function directoryLinkSource(request, filename, resolved) {
     return sourceBeside(main);
   }
   // The index Node.js took, in its extension order.
-  const index = Object.keys(Module._extensions)
+  const index = requireExtensions()
     .map((extension) => join(directory, `index${extension}`))
     .find(linked);
   if (index === undefined) {

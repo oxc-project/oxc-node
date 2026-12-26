@@ -276,7 +276,11 @@ export function reportLoads(load, sink) {
   };
 }
 
-/** The same for what this thread `require()`s, which `module.register()` hooks do not see. */
+/**
+ * The same for what this thread `require()`s, which `module.register()` hooks do not see. Node.js
+ * reports it on the main thread, but not a file whose export names it read before it loaded the
+ * file, as it does for one that an imported CommonJS file re-exports.
+ */
 function reportRequires(sink) {
   const { load } = Module.prototype;
   Module.prototype.load = function (filename) {
@@ -290,12 +294,10 @@ function reportRequires(sink) {
  * `process.send`, so they post into the returned port and the thread that
  * registered them forwards to `sink`. `take` and `takeGlobs` are as for `flush`:
  * what this thread's binding recorded is drained here too, before the process ends.
- * A worker thread also reports the files it `require()`s; Node.js does on the main thread.
+ * The thread also reports the files it `require()`s.
  */
 export function createRelay(sink, take, takeGlobs) {
-  if (!isMainThread) {
-    reportRequires(sink);
-  }
+  reportRequires(sink);
   const { port1, port2 } = new MessageChannel();
   // Delivers what a failed `import()` the app catches recorded.
   port1.on("message", sink);

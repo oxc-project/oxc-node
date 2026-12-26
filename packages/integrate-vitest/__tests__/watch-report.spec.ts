@@ -528,6 +528,29 @@ describe("files Node.js reports late or not at all", () => {
     );
   });
 
+  // To link the import, Node.js reads the names these files export, and then loads each of them
+  // without a report.
+  test.each([
+    ["the main thread", "app.mts", {}],
+    ["a worker", "main.mts", { "main.mts": WORKER }],
+  ])("a CommonJS file that another one re-exports, in %s", async (_, entry, files) => {
+    const root = project({
+      "package.json": ESM,
+      "app.mts": 'import { a, b } from "./lib.cjs";\nconsole.log(a, b);\n',
+      "lib.cjs": 'module.exports = { ...require("./a.cjs"), ...require("./b/index.js") };\n',
+      "a.cjs": 'exports.a = "a";\n',
+      "b/package.json": "{}",
+      "b/index.js": 'exports.b = "b";\n',
+      ...files,
+    });
+    const { paths, code, stderr, stdout } = await spy(root, [...REGISTER, `./${entry}`]);
+    expect(code, stderr).toBe(0);
+    expect(stdout).toBe("a b\n");
+    expect(paths).toEqual(
+      [...new Set(["a.cjs", "app.mts", "b/index.js", "lib.cjs", entry])].sort(),
+    );
+  });
+
   test("what a worker imports and requires, and a worker it starts", async () => {
     const root = project({
       "package.json": ESM,

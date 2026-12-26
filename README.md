@@ -315,8 +315,8 @@ file that fails to load, and one that a worker thread loads. `watchSink()` wraps
 `process.send`, so that a file Node.js reports too is sent once.
 
 `createRelay(sink, take, takeGlobs)` returns a port for hooks registered with
-`module.register()`, which run on a thread with no IPC. In a worker thread it
-also reports the files the thread `require()`s, which those hooks do not see.
+`module.register()`, which run on a thread with no IPC. It also reports the
+files the calling thread `require()`s, which those hooks do not see.
 
 From a CommonJS `--require` preload, `require()` of these two entries works on
 Node.js 22.12 and later, as for `@oxc-node/core/importer`.

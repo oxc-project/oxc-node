@@ -197,6 +197,9 @@ const NODE_MODULES_REGEX = /^(?:.*[\\/])?node_modules(?:[\\/].*)?$/;
 const REQUIRE_ASYNC_MODULE_MESSAGE =
   "require() cannot be used on an ESM graph with top-level await. Use import() instead.";
 
+// A handler that an earlier preload added stays in place, wrapped by `pirates`.
+const hadCjsHandler = Boolean(Module._extensions[".cjs"]);
+
 addHook(
   (code, filename) => {
     let output;
@@ -239,6 +242,46 @@ addHook(
     matcher: (filename) => !NODE_MODULES_REGEX.test(filename) || transformsDep(filename),
   },
 );
+
+/**
+ * Removes the handler that `pirates` added for `.cjs`.
+ *
+ * To link `import { value } from "./lib.cjs"`, Node.js reads the names `lib.cjs` exports. It
+ * follows `module.exports = require("./impl.cjs")` only to a file the `.js` handler loads: a
+ * `.js` file, or one whose extension has no handler. A `.cjs` file still gets transformed,
+ * because `pirates` hooks the `.js` handler too.
+ *
+ * Node.js completes `require("./impl")` with the keys of `Module._extensions`, so `.cjs` is one
+ * of them, at the place it had, while Node.js looks for a file.
+ *
+ * The TypeScript and JSX handlers stay, so Node.js does not follow a re-export of such a file.
+ * Tools read these keys to find out if they must register a loader of their own: webpack-cli 6
+ * stops with an error for a `webpack.config.cts` when `.cts` is missing.
+ */
+function removeCjsHandler() {
+  const position = Object.keys(Module._extensions).indexOf(".cjs");
+  delete Module._extensions[".cjs"];
+  const findPath = Module._findPath;
+  Module._findPath = function (...args) {
+    const extensions = Module._extensions;
+    // Another tool can add a handler later, which stays.
+    if (".cjs" in extensions) {
+      return findPath.apply(this, args);
+    }
+    const entries = Object.entries(extensions);
+    entries.splice(position, 0, [".cjs", extensions[".js"]]);
+    Module._extensions = Object.fromEntries(entries);
+    try {
+      return findPath.apply(this, args);
+    } finally {
+      Module._extensions = extensions;
+    }
+  };
+}
+
+if (!hadCjsHandler) {
+  removeCjsHandler();
+}
 
 /**
  * Whether this request comes from `require()`.
