@@ -772,6 +772,36 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--require", "./patch.cjs"])).toContain("app: 2,one,two\n");
   });
 
+  test.skipIf(RUNS_TYPES)("gives a patched `Module._load` the modules that it asks for", () => {
+    const root = fixture({
+      "patch.cjs":
+        'const Module = require("node:module");\nconst { _load } = Module;\n' +
+        "Module._load = function (request, parent, ...rest) {\n" +
+        '  if (request.endsWith("shared.ts")) parent?.require("./package.json");\n' +
+        "  return _load.call(this, request, parent, ...rest);\n};\n",
+      "shared.ts": 'const name: string = "shared";\nmodule.exports = { name };\n',
+      "app.ts":
+        'import shared from "./shared";\n' +
+        'export const app = [(shared as any).name, module.require("./package.json").name].join();\n',
+      "main.ts": 'import { app } from "./app.ts";\nconsole.log("app:", app);\n',
+    });
+    expect(run(root, "./main.ts", ["--require", "./patch.cjs"])).toContain("app: shared,fx\n");
+  });
+
+  test.skipIf(RUNS_TYPES)("reads a file that replaces `fs.readFileSync` before it runs", () => {
+    const root = fixture({
+      "setup.ts":
+        'const fs = require("node:fs");\nconst original: any = fs.readFileSync;\n' +
+        "exports.restore = () => {\n  fs.readFileSync = original;\n};\n" +
+        'fs.readFileSync = () => "mock";\n',
+      "main.ts":
+        'import setup from "./setup";\n(setup as any).restore();\n' +
+        'import("./setup.ts").then((ns: any) => {\n' +
+        '  console.log("same:", ns.default === setup, typeof ns.restore);\n});\n',
+    });
+    expect(run(root, "./main.ts")).toContain("same: true function\n");
+  });
+
   test("does not call the traps of a proxy in `module.exports`", () => {
     const root = fixture({
       "app.ts":

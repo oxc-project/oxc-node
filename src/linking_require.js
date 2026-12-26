@@ -98,12 +98,19 @@ if (!require.cache) {
     let current;
 
     // Gives the next request from `filename` these results, in place of the other hooks. `loaded`
-    // is a function, because a patched `Module._load` can answer without the file.
-    const provide = (filename, resolved, loaded, commonjs) => {
+    // is a function, because a patched `Module._load` can answer without the file. It can also
+    // make requests of its own first, so a request of the CommonJS loader has to be for `path`.
+    const provide = (filename, resolved, loaded, path) => {
+      const commonjs = path !== undefined;
       let provided = false;
       const hooks = Module.registerHooks({
         resolve(specifier, context, nextResolve) {
-          if (provided || current !== hooks || !isFrom(context, filename, commonjs)) {
+          if (
+            provided ||
+            current !== hooks ||
+            !isFrom(context, filename, commonjs) ||
+            (commonjs && specifier !== path)
+          ) {
             return nextResolve(specifier, context);
           }
           provided = true;
@@ -225,8 +232,10 @@ if (!require.cache) {
               (result.fromDisk || result.source == null) &&
               /^file:[^?#]+\.(?:[cm]?ts|[jt]sx)(?:[?#]|$)/.test(url)
             ) {
-              // The next hooks ran already, so the CommonJS loader gets the text from here.
-              loaded = () => fromDisk(toPath(url));
+              // The next hooks ran already, so the CommonJS loader gets the text from here. This
+              // reads the file once, because the file can replace `fs.readFileSync`.
+              let disk = result.fromDisk ? result : undefined;
+              loaded = () => (disk ??= fromDisk(toPath(url)));
               uncompiled = state.uncompiled[url] = { linked: false };
               throw hooks;
             }
@@ -249,7 +258,7 @@ if (!require.cache) {
           let exports;
           // The resolve hooks of the program ran already. This is not `module.require()`, which the
           // program can replace with the `require()` of this file.
-          current = provide(module.filename, { url: resolved.url }, loaded, true);
+          current = provide(module.filename, { url: resolved.url }, loaded, path);
           try {
             exports = Module._load(path, module);
           } finally {
@@ -259,7 +268,7 @@ if (!require.cache) {
           // to 24.11.0 fail as above if the program has a `load` hook. A `node:` name does not go
           // through `Module._resolveFilename`, which the program can patch.
           if (!uncompiled.linked && Module._cache[path]?.loaded) {
-            current = provide(module.filename, resolved, () => fromDisk(path));
+            current = provide(module.filename, resolved, loaded ?? (() => fromDisk(path)));
             try {
               load(`node:${resolved.url}`);
               uncompiled.linked = true;
