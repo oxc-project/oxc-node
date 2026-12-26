@@ -811,25 +811,44 @@ fn watch_candidates<'a>(missing: impl IntoIterator<Item = &'a PathBuf>) -> Vec<&
 /// only files that exist, so a failed read is a file some config names, and
 /// creating it must restart too. A unit test pins that; recheck it on each
 /// resolver upgrade.
-struct WatchFs(FileSystemOs);
+struct WatchFs {
+    os: FileSystemOs,
+    /// Whether a file that this process cannot load is missing, for
+    /// [`resolver_for_conditions`].
+    only_code: bool,
+}
+
+impl WatchFs {
+    /// Fails for a file that counts as missing.
+    fn check(&self, path: &Path, metadata: FileMetadata) -> io::Result<FileMetadata> {
+        // Its real path, as a linked workspace package is not a dependency.
+        if self.only_code
+            && metadata.is_file()
+            && !can_load(&self.canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(metadata)
+    }
+}
 
 impl FileSystem for WatchFs {
     #[cfg(not(feature = "yarn_pnp"))]
     fn new() -> Self {
-        Self(<FileSystemOs as FileSystem>::new())
+        Self { os: <FileSystemOs as FileSystem>::new(), only_code: false }
     }
 
     #[cfg(feature = "yarn_pnp")]
     fn new(yarn_pnp: bool) -> Self {
-        Self(<FileSystemOs as FileSystem>::new(yarn_pnp))
+        Self { os: <FileSystemOs as FileSystem>::new(yarn_pnp), only_code: false }
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        FileSystem::read(&self.0, path)
+        FileSystem::read(&self.os, path)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        let text = FileSystem::read_to_string(&self.0, path);
+        let text = FileSystem::read_to_string(&self.os, path);
         // Belt and braces: should a later resolver read package.json as text,
         // the one in every ancestor directory must still not be reported.
         if path.file_name() != Some(OsStr::new("package.json")) {
@@ -846,19 +865,19 @@ impl FileSystem for WatchFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        FileSystem::metadata(&self.0, path)
+        self.check(path, FileSystem::metadata(&self.os, path)?)
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        FileSystem::symlink_metadata(&self.0, path)
+        self.check(path, FileSystem::symlink_metadata(&self.os, path)?)
     }
 
     fn read_link(&self, path: &Path) -> std::result::Result<PathBuf, ResolveError> {
-        FileSystem::read_link(&self.0, path)
+        FileSystem::read_link(&self.os, path)
     }
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        FileSystem::canonicalize(&self.0, path)
+        FileSystem::canonicalize(&self.os, path)
     }
 }
 
@@ -877,6 +896,8 @@ struct LoaderContext {
     /// resolver caches. Keeping them here prevents one Worker's first resolution
     /// from choosing the tsconfig for other workers.
     condition_resolvers: Mutex<Vec<ConditionResolver>>,
+    /// The base resolver, for which only files that this process can load exist.
+    code_resolver: OnceLock<Resolver>,
     /// Memoize ancestor walks per importer directory, like the resolver's own
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
@@ -1423,7 +1444,7 @@ fn preserve_symlinks(env: &Env) -> PreserveSymlinks {
 
 /// A resolver for one set of export conditions, one [`ExtensionOrder`] and
 /// one answer to whether symlinks resolve to their real path.
-type ConditionResolver = (Vec<String>, ExtensionOrder, bool, Arc<Resolver>);
+type ConditionResolver = (Vec<String>, ExtensionOrder, bool, bool, Arc<Resolver>);
 
 /// Which file wins when several share a name (`dep.js` beside `dep.ts`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1450,15 +1471,28 @@ fn resolver_for_conditions(
     conditions: &[String],
     order: ExtensionOrder,
     symlinks: bool,
+    only_code: bool,
 ) -> Arc<Resolver> {
     let context = loader_context();
     let mut resolvers = context.condition_resolvers.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((.., resolver)) = resolvers
-        .iter()
-        .find(|(names, o, s, _)| names == conditions && *o == order && *s == symlinks)
-    {
+    if let Some((.., resolver)) = resolvers.iter().find(|(names, o, s, c, _)| {
+        names == conditions && *o == order && *s == symlinks && *c == only_code
+    }) {
         return Arc::clone(resolver);
     }
+    let base = if only_code {
+        context.code_resolver.get_or_init(|| {
+            let options = base.options().clone();
+            #[cfg(not(feature = "yarn_pnp"))]
+            let mut files = <WatchFs as FileSystem>::new();
+            #[cfg(feature = "yarn_pnp")]
+            let mut files = <WatchFs as FileSystem>::new(options.yarn_pnp);
+            files.only_code = true;
+            Resolver::new_with_file_system(files, options)
+        })
+    } else {
+        base
+    };
     let options =
         ResolveOptions { condition_names: conditions.to_vec(), symlinks, ..base.options().clone() };
     let options = match order {
@@ -1470,7 +1504,7 @@ fn resolver_for_conditions(
         }
     };
     let resolver = Arc::new(base.clone_with_options(options));
-    resolvers.push((conditions.to_vec(), order, symlinks, Arc::clone(&resolver)));
+    resolvers.push((conditions.to_vec(), order, symlinks, only_code, Arc::clone(&resolver)));
     resolver
 }
 
@@ -2545,27 +2579,20 @@ fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| SOURCE_FIRST_EXTENSIONS.contains(&extension))
 }
 
-/// Whether the file is JavaScript, TypeScript or JSON that this process can load, which the
-/// TypeScript source of a dependency is only under [`deps_mode`]. The counterpart of
-/// `canLoad` in `packages/core/cjs-resolve.mjs`.
+/// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load, which
+/// the source of a dependency is only under [`deps_mode`]. The counterpart of `canLoad` in
+/// `packages/core/cjs-resolve.mjs`.
 fn can_load(path: &Path) -> bool {
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    if is_source(path) {
+    let Some(extension) = path.extension() else {
+        // JavaScript, such as a command's file.
+        return true;
+    };
+    let extension = extension.to_str();
+    if is_source(path) || matches!(extension, Some("es" | "es6")) {
         !is_declaration_file(path) && (!in_node_modules(path) || deps_mode().transforms(extension))
     } else {
-        matches!(extension, Some("js" | "mjs" | "cjs" | "json"))
+        matches!(extension, Some("js" | "mjs" | "cjs" | "json" | "node"))
     }
-}
-
-/// A copy of the config that maps no request to a file. Its other options, such as
-/// `customConditions`, still apply.
-fn without_aliases(tsconfig: &TsConfig) -> TsConfig {
-    let mut copy = tsconfig.clone();
-    copy.compiler_options.paths = None;
-    copy.compiler_options.base_url = None;
-    // The resolver tries the `paths` of these as well.
-    copy.references_resolved.clear();
-    copy
 }
 
 /// Whether Node.js runs the file as CommonJS whatever its syntax: a `.cts`/`.cjs`
@@ -4928,7 +4955,8 @@ pub fn create_resolve<'env>(
     } else {
         Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
     };
-    let resolver = resolver_for_conditions(base_resolver, &context.conditions, order, symlinks);
+    let resolver =
+        resolver_for_conditions(base_resolver, &context.conditions, order, symlinks, false);
     let resolver = resolver.as_ref();
     // The resolved file's URL, with the query and fragment kept back above.
     let url_of = |resolution: &Resolution| {
@@ -4984,6 +5012,7 @@ pub fn create_resolve<'env>(
             &context.conditions,
             ExtensionOrder::Package,
             symlinks,
+            false,
         )
     };
     // TypeScript first is for the project's own files. A package that ships its
@@ -5010,10 +5039,11 @@ pub fn create_resolve<'env>(
         _ => None,
     };
 
-    // `paths` can map a package to the type declarations written for it
-    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the package runs instead, when
-    // it has code. Otherwise, as for an alias to shared types, the declaration file is kept
-    // and loads as an empty module.
+    // `paths` can map a request to the type declarations written for it
+    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the request is resolved as if they,
+    // and every other file that cannot be loaded, were missing: to the alias's next targets,
+    // then `baseUrl`, then the package. When none of them has code, as for an alias to shared
+    // types, the declaration file is kept and loads as an empty module.
     if let Ok(mapped) = &resolution
         && is_declaration_file(mapped.path())
         && is_bare_specifier(&specifier)
@@ -5021,19 +5051,34 @@ pub fn create_resolve<'env>(
         && let Some((directory, resolver_specifier)) = &request
         && let Some(tsconfig) = importer_tsconfig()
     {
-        let tsconfig = without_aliases(&tsconfig);
-        let resolve = |resolver: &Resolver| {
-            let context = &mut ResolverContext::default();
-            resolver.resolve_with_context(directory, resolver_specifier, Some(&tsconfig), context)
+        let resolve = |order: ExtensionOrder| {
+            let conditions = &context.conditions;
+            let resolver =
+                resolver_for_conditions(base_resolver, conditions, order, symlinks, true);
+            let tried = &mut ResolverContext::default();
+            let found = resolver.resolve_with_context(
+                directory,
+                resolver_specifier,
+                Some(&tsconfig),
+                tried,
+            );
+            // Any of these files would run instead of what is found.
+            for path in watch_candidates(&tried.missing_dependencies) {
+                if can_load(path) {
+                    report_watch_path(path);
+                }
+            }
+            found
         };
-        let mut package = resolve(resolver);
-        if order != ExtensionOrder::Package && package.as_ref().is_ok_and(is_dependency_source) {
-            package = resolve(&package_resolver());
+        let mut found = resolve(order);
+        if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
+            found = resolve(ExtensionOrder::Package);
         }
-        if let Ok(package) = package
-            && can_load(package.path())
-        {
-            resolution = Ok(package);
+        match found {
+            Ok(found) if can_load(found.path()) => resolution = Ok(found),
+            // A malformed `package.json`, which other aliases do not get past either.
+            Err(error @ ResolveError::Json(_)) => resolution = Err(error),
+            _ => {}
         }
     }
 

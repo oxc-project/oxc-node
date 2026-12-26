@@ -53,6 +53,10 @@ export function createResolveFilename(resolveFilename, binding) {
       if (watch) {
         flush(watch, takeWatchDependencies);
       }
+      // An alias can map a request to the type declarations written for it
+      // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so they count as missing, as does
+      // every other file that cannot be loaded, unless nothing else is found either.
+      let declarations;
       for (const candidate of candidates) {
         let mapped;
         try {
@@ -64,16 +68,22 @@ export function createResolveFilename(resolveFilename, binding) {
           }
           continue;
         }
-        if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
+        if (declarations !== undefined) {
+          if (canLoad(mapped, transformsDep)) {
+            return mapped;
+          }
+        } else if (!DECLARATION_FILE.test(mapped) || DECLARATION_FILE.test(request)) {
           return mapped;
+        } else {
+          declarations = mapped;
         }
-        // An alias can map a package to the type declarations written for it. They hold no
-        // code, so the package is loaded instead, when it has code.
+      }
+      if (declarations !== undefined) {
         try {
           const found = resolveUnmapped.call(this, request, parent, isMain, options);
-          return canLoad(found, transformsDep) ? found : mapped;
+          return canLoad(found, transformsDep) ? found : declarations;
         } catch {
-          return mapped;
+          return declarations;
         }
       }
     }
@@ -278,7 +288,7 @@ const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
 const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
 
 /**
- * Whether the file is JavaScript, TypeScript or JSON that a `require()` can load
+ * Whether the file is JavaScript, TypeScript, JSON or an addon that a `require()` can load
  * (`can_load` in `src/lib.rs`).
  *
  * @param {string} path
@@ -286,10 +296,11 @@ const DECLARATION_FILE = /[^/\\]\.d\.(?:[cm]?ts|[^/\\]*\.ts)$/;
  */
 function canLoad(path, transformsDep) {
   const extension = extname(path);
-  if ([".ts", ".tsx", ".mts", ".cts", ".jsx"].includes(extension)) {
+  if ([".ts", ".tsx", ".mts", ".cts", ".jsx", ".es", ".es6"].includes(extension)) {
     return !DECLARATION_FILE.test(path) && (!inNodeModules(path) || transformsDep(path));
   }
-  return [".js", ".mjs", ".cjs", ".json"].includes(extension);
+  // Without an extension it is JavaScript, such as a command's file.
+  return ["", ".js", ".mjs", ".cjs", ".json", ".node"].includes(extension);
 }
 
 /**

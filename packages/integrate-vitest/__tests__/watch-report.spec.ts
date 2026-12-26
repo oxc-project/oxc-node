@@ -332,6 +332,34 @@ describe("paths a failed resolve looked for", () => {
     );
   });
 
+  // Each of them would replace the code of the package.
+  test.each(["main.mts", "main.cts", "main.cjs"])(
+    "%s: the code an alias can have besides its type declarations",
+    async (entry) => {
+      const root = project({
+        "package.json": ESM,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "nodenext",
+            allowJs: true,
+            baseUrl: "./src",
+            paths: { typed: ["../types/typed.d.ts", "../lib/typed.ts"] },
+          },
+        }),
+        "types/typed.d.ts": "export {};\n",
+        "lib/other.ts": "export {};\n",
+        "src/other.ts": "export {};\n",
+        "node_modules/typed/index.js": 'console.log("installed");\n',
+        [entry]: entry.endsWith(".mts") ? 'import "typed";\n' : 'require("typed");\n',
+      });
+      const { paths, stdout, code } = await spy(root, [...REGISTER, `./${entry}`]);
+      expect(code).toBe(0);
+      expect(stdout).toBe("installed\n");
+      expect(paths).toEqual(expect.arrayContaining(["lib/typed.ts", "src/typed.ts"]));
+      expect(paths).not.toContain("types/typed.d.ts");
+    },
+  );
+
   test("a missing JSON module imported with an import attribute", async () => {
     // Plain Node.js reports both. Under the hooks, data.json used to be lost:
     // a request with import attributes returned before the candidates were sent.
