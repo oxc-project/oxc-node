@@ -909,20 +909,8 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         'import plain from "./plain";\nclass Set {}\nclass Error {}\nconst Infinity = 2;\n' +
         'console.log("main:", plain.value, new Set() instanceof Set, new Error() instanceof Error, Infinity);\n',
     });
-    expect(run(root, "./main.ts")).toBe("main: 1 true true 2\n");
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("main: 1 true true 2\n");
   });
-  test.skipIf(RUNS_TYPES)(
-    "loads a file without ES module syntax in a file that declares global names",
-    () => {
-      const root = fixture({
-        "plain.ts": "const value: number = 1;\nmodule.exports = { value };\n",
-        "main.ts":
-          'import plain from "./plain";\nclass Set {}\nclass Error {}\nconst Infinity = 2;\n' +
-          'console.log("main:", plain.value, new Set() instanceof Set, new Error() instanceof Error, Infinity);\n',
-      });
-      expect(run(root, "./main.ts", ["--no-warnings"])).toBe("main: 1 true true 2\n");
-    },
-  );
 
   test("reports a cycle of ES modules to the file that closes it", () => {
     const root = fixture({
