@@ -127,8 +127,9 @@ function toPath(entry) {
  * the pipe holds about 600 reports on macOS until the parent reads them. Only a report of one
  * file and nothing else counts, in the form Node.js' own watcher takes: that one stops reading a
  * message at the first entry it cannot use. Node.js 24 itself sends a URL in `watch:require` for
- * what a file compiled to CommonJS requires: that goes out as a path. Any other call goes out as
- * it is.
+ * what a file compiled to CommonJS requires: that goes out as a path. Some releases (22.24, 24.22)
+ * send `[undefined]` for each file that `require()` has not loaded yet: that does not go out. Any
+ * other call goes out as it is.
  */
 function sendOnce(seen) {
   const send = process.send.bind(process);
@@ -145,7 +146,7 @@ function sendOnce(seen) {
     ) {
       // Node.js' watcher takes URLs in `watch:import` and paths in `watch:require`.
       const entry = imports ? list[0] : toPath(list[0]);
-      if (isPath(entry) === !imports && isNoNews(seen, entry)) {
+      if (entry === undefined || (isPath(entry) === !imports && isNoNews(seen, entry))) {
         return true;
       }
       if (entry !== list[0]) {

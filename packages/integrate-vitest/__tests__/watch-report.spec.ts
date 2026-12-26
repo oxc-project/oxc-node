@@ -759,6 +759,24 @@ describe("files Node.js reports late or not at all", () => {
     ]).toContainEqual(reports[0]);
   });
 
+  // Some Node.js releases (22.24, 24.22) send `[undefined]` for each file that `require()` has not
+  // loaded yet. On Linux a short message takes as much room in the pipe as a path does.
+  test("a report without a file is not sent", async () => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+      "main.cts": 'require("./a.ts");\nrequire("./b.ts");\n',
+      "a.ts": "export const v: number = 1;\n",
+      "b.ts": "export const v: number = 2;\n",
+    });
+    const { messages, code, stderr } = await spy(root, [...REGISTER, "./main.cts"]);
+    expect(code, stderr).toBe(0);
+    // The loader itself starts before it can drop any.
+    const main = messages.findIndex((message) => inside(root, [message]).includes("main.cts"));
+    const reports = messages.slice(main);
+    expect(inside(root, reports)).toEqual(["a.ts", "b.ts", "main.cts"]);
+    expect(reports).not.toContainEqual({ "watch:require": [null] });
+  });
+
   // Newer Node.js releases report a built-in for each module that imports it.
   test("a built-in is reported once at most, whatever the number of its importers", async () => {
     const names = ["a", "b", "c"];
