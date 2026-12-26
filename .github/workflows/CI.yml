@@ -21,8 +21,8 @@ on:
       - "**/*.gitignore"
       - .editorconfig
       - docs/**
-  # A pull request skips the slowest tests, see the `exclude` lists below. A push to `main` runs
-  # all of them, and so does a run started by hand on any branch.
+  # A pull request runs `test-native` in place of the other test jobs. A push to `main` runs those,
+  # and so does a run started by hand on any branch.
   pull_request: null
   workflow_dispatch: null
 
@@ -157,6 +157,13 @@ jobs:
           - host: ubuntu-latest
             target: wasm32-wasip1-threads
             build: pnpm --filter=@oxc-node/core build --target wasm32-wasip1-threads
+        exclude:
+          # `test-native` compiles for 64-bit Windows and WASI on a pull request. Only `main` compiles
+          # for 32-bit Windows.
+          - settings:
+              host: ${{ github.event_name == 'pull_request' && 'windows-latest' || 'none' }}
+          - settings:
+              target: ${{ github.event_name == 'pull_request' && 'wasm32-wasip1-threads' || 'none' }}
     name: stable - ${{ matrix.settings.target }} - node@24
     runs-on: ${{ matrix.settings.host }}
     steps: &build-steps
@@ -168,7 +175,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: oxc-project/setup-rust@3d6fb132fbe7cdcb66bf8ec193911c2945369d12 # v1.0.17
+      - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
         with:
           # napi-cross uses clang for Linux x64; do not restore the previous GCC/CMake cache.
           cache-key: ${{ matrix.settings.target }}-${{ matrix.settings.host }}${{ matrix.settings.target == 'x86_64-unknown-linux-gnu' && '-napi-cross-clang' || '' }}
@@ -223,6 +230,7 @@ jobs:
 
   # Apart from `build`, so that the Linux and Windows tests do not wait for a macOS runner.
   build-macos:
+    if: &not-pull-request ${{ github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
@@ -239,6 +247,7 @@ jobs:
 
   test-freebsd:
     name: Test FreeBSD binding
+    if: *not-pull-request
     runs-on: ubuntu-latest
     needs:
       - build
@@ -273,6 +282,7 @@ jobs:
 
   test-windows-binding:
     name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }} - transform all@${{ matrix.transform_all }}
+    if: *not-pull-request
     needs:
       - build
       - build-cli
@@ -331,6 +341,7 @@ jobs:
 
   test-macos-binding:
     name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }} - transform all@${{ matrix.transform_all }}
+    if: *not-pull-request
     needs:
       - build-macos
       - build-cli
@@ -350,17 +361,12 @@ jobs:
         transform_all:
           - "true"
           - "false"
-        exclude:
-          # Rosetta runs the x64 tests three to four times slower than the arm64 ones.
-          - settings:
-              target: ${{ github.event_name == 'pull_request' && 'x86_64-apple-darwin' }}
-          # The Windows jobs of a pull request test this mode.
-          - transform_all: ${{ github.event_name == 'pull_request' && 'true' || 'none' }}
     runs-on: ${{ matrix.settings.host }}
     steps: *test-binding-steps
 
   test-linux-binding:
     name: Test ${{ matrix.target }} - node@${{ matrix.node }}
+    if: *not-pull-request
     needs:
       - build
       - build-cli
@@ -387,9 +393,6 @@ jobs:
           # `node:26-slim` ships no arm/v7 image either.
           - target: armv7-unknown-linux-gnueabihf
             node: "26"
-          # These two take up to 13 minutes, and `continue-on-error` below hides their failures.
-          - target: ${{ github.event_name == 'pull_request' && 'powerpc64le-unknown-linux-gnu' }}
-          - target: ${{ github.event_name == 'pull_request' && 's390x-unknown-linux-gnu' }}
     # Node.js on qemu segfaults on s390x and arm64v8 when using 24.04
     # See also https://github.com/actions/runner-images/issues/11471
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -460,14 +463,15 @@ jobs:
           options: -v ${{ steps.docker.outputs.PNPM_STORE_PATH }}:${{ steps.docker.outputs.PNPM_STORE_PATH }} -v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}
           # pnpm 12 ships no binary for 32-bit arm, so run the tests with the
           # all-platform dependencies the host installed with --force.
-          # On a pull request, 32-bit arm skips `integrate-vitest`: it takes 12 minutes on qemu.
           run: |
             set -e
-            for dir in packages/integrate-${{ github.event_name == 'pull_request' && startsWith(matrix.target, 'armv7') && '[cm]*' || '*' }}; do
+            for dir in packages/integrate-*; do
               (cd "$dir" && npm run test)
             done
+
   test-wasi:
     name: Test WASI target
+    if: *not-pull-request
     needs:
       - build
       - build-cli
@@ -501,10 +505,108 @@ jobs:
         run: pnpm test
         env:
           NAPI_RS_FORCE_WASI: "true"
+
+  # The tests of a pull request. Each job builds the binding for its own machine and tests it, so
+  # no test waits for another job. The build leaves LTO out, which takes most of the time.
+  test-native:
+    name: Test ${{ matrix.target || matrix.host }} - node@${{ matrix.node }} - transform all@${{ matrix.transform_all }}
+    if: ${{ github.event_name == 'pull_request' }}
+    env: &native-env
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: ubuntu-latest, node: "22", transform_all: "false" }
+          - { host: ubuntu-latest, node: "22", transform_all: "true" }
+          - { host: ubuntu-latest, node: "24", transform_all: "false" }
+          - { host: ubuntu-latest, node: "24", transform_all: "true" }
+          - { host: ubuntu-latest, node: "26", transform_all: "false" }
+          - { host: ubuntu-latest, node: "26", transform_all: "true" }
+          - { host: windows-latest, node: "22", transform_all: "false" }
+          - { host: windows-latest, node: "22", transform_all: "true" }
+          - { host: windows-latest, node: "24", transform_all: "false" }
+          - { host: windows-latest, node: "24", transform_all: "true" }
+          - { host: windows-latest, node: "26", transform_all: "false" }
+          - { host: windows-latest, node: "26", transform_all: "true" }
+          # GitHub runs only five macOS jobs at a time for the whole organization.
+          - { host: namespace-profile-mac-default, node: "22", transform_all: "false" }
+          - { host: namespace-profile-mac-default, node: "24", transform_all: "false" }
+          - { host: namespace-profile-mac-default, node: "26", transform_all: "false" }
+          - { host: ubuntu-24.04-arm, node: "22", transform_all: "false" }
+          - { host: ubuntu-24.04-arm, node: "24", transform_all: "false" }
+          - { host: ubuntu-24.04-arm, node: "26", transform_all: "false" }
+          - { host: windows-11-arm, node: "22", transform_all: "false" }
+          - { host: windows-11-arm, node: "24", transform_all: "false" }
+          - { host: windows-11-arm, node: "26", transform_all: "false" }
+          - {
+              host: ubuntu-latest,
+              target: wasm32-wasip1-threads,
+              node: "24",
+              transform_all: "false",
+            }
+    runs-on: ${{ matrix.host }}
+    steps: &native-steps
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+      - name: Setup rust
+        id: rust
+        background: true
+        uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
+        with:
+          cache-key: native-${{ matrix.target || matrix.host }}
+          save-cache: ${{ github.ref_name == 'main' }}
+      - name: setup pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - name: Setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+          package-manager-cache: false
+      - name: Install dependencies
+        run: pnpm install
+      - name: Build CLI
+        run: pnpm --filter="@oxc-node/cli" build
+      - name: Wait for rust
+        wait: rust
+      - name: Install target
+        if: ${{ matrix.target }}
+        run: rustup target add ${{ matrix.target }}
+      - name: Build
+        run: pnpm --filter=@oxc-node/core build ${{ matrix.target && format('--target {0}', matrix.target) }}
+      - name: Copy OXC Runtime
+        run: pnpm --filter=@oxc-node/core export-oxc-runtime
+      - name: Test bindings
+        if: ${{ github.event_name == 'pull_request' }}
+        run: pnpm test
+        env:
+          OXC_TRANSFORM_ALL: ${{ matrix.transform_all }}
+          NAPI_RS_FORCE_WASI: ${{ matrix.target && 'true' || '' }}
+
+  # Saves the build caches that `test-native` restores: a pull request can read only its own caches
+  # and those of `main`. macOS builds in 35 seconds without one.
+  cache-native:
+    name: Cache ${{ matrix.target || matrix.host }}
+    if: *not-pull-request
+    env: *native-env
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: ubuntu-latest, node: "24" }
+          - { host: ubuntu-24.04-arm, node: "24" }
+          - { host: windows-latest, node: "24" }
+          - { host: windows-11-arm, node: "24" }
+          - { host: ubuntu-latest, target: wasm32-wasip1-threads, node: "24" }
+    runs-on: ${{ matrix.host }}
+    steps: *native-steps
+
   publish:
     name: Publish
     runs-on: ubuntu-latest
-    # List every job here: the first step sees only the results of the jobs in this list.
+    # List every job here: the first step sees only the results of the jobs in this list. The one
+    # exception is `cache-native`, which checks nothing and must not hold back a release.
     needs:
       - lint
       - build
@@ -515,6 +617,7 @@ jobs:
       - test-linux-binding
       - test-freebsd
       - test-wasi
+      - test-native
     # `Publish` is a required check, and GitHub lets a skipped required check pass. Without this
     # condition a failed job above skips `Publish`, and a pull request can merge on red CI.
     if: ${{ !cancelled() }}
@@ -525,29 +628,38 @@ jobs:
       - name: Fail if a needed job failed
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
+      # A pull request has no bindings for macOS and Windows to prepare, so it ends here.
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+        if: *not-pull-request
       - name: setup pnpm
+        if: *not-pull-request
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - name: Setup node
+        if: *not-pull-request
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           package-manager-cache: false
       - name: Install dependencies
+        if: *not-pull-request
         run: pnpm install
       - name: Download all artifacts
+        if: *not-pull-request
         uses: ./.github/actions/download-artifact
         with:
           path: artifacts
       - name: Prepare publish
+        if: *not-pull-request
         run: |
           pnpm napi create-npm-dirs --package-json-path packages/core/package.json
           pnpm napi artifacts --package-json-path packages/core/package.json --build-output-dir packages/core
           pnpm --filter=@oxc-node/core export-oxc-runtime
       - name: List packages
+        if: *not-pull-request
         run: ls -R ./npm
         shell: bash
       - uses: ./.github/actions/download-artifact
+        if: *not-pull-request
         with:
           name: cli
           path: ./packages/cli/dist
