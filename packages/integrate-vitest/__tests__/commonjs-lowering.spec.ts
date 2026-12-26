@@ -865,23 +865,35 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     );
   });
 
-  test("runs a JavaScript file once in a cycle of many files", () => {
+  test.each([
+    ["", ""],
+    [
+      " with an accessor for `Error.prepareStackTrace`",
+      "let next = Error.prepareStackTrace;\nconst record = (error, sites) => next(error, sites);\n" +
+        'Object.defineProperty(Error, "prepareStackTrace", {\n' +
+        "  configurable: true,\n  get: () => record,\n  set(value) { next = value; },\n});\n",
+    ],
+    [" with another `Error`", "globalThis.Error = class extends Error {};\n"],
+  ])("runs a JavaScript file once in a cycle of many files%s", (_, preload) => {
     const files: Record<string, string> = {
+      "preload.cjs": preload,
       "registry.js":
         'console.log("run registry");\nexports.name = "registry";\n' +
         'exports.plugin = require("./file-0").value;\n',
-      "plugin.ts": 'module.exports = `plugin of ${require("./registry.js").name}`;\n',
-      "main.ts": 'import { plugin } from "./registry.js";\nconsole.log("main:", plugin);\n',
+      "plugin.ts": 'import value from "./name";\nexport { value };\n',
+      "name.ts": 'module.exports = `plugin of ${require("./registry.js").name}`;\n',
+      "main.ts":
+        'import { plugin } from "./registry.js";\n' +
+        'console.log("main:", plugin, new Error("boom").stack!.split("\\n")[0]);\n',
     };
+    // Each of them adds five functions to the call stack.
     for (let index = 0; index < 60; index++) {
-      const next =
-        index === 59
-          ? 'import value from "./plugin"'
-          : `import { value } from "./file-${index + 1}"`;
-      files[`file-${index}.ts`] = `${next};\nexport { value };\n`;
+      const next = index === 59 ? "./plugin" : `./file-${index + 1}`;
+      files[`file-${index}.js`] = `exports.value = require("${next}").value;\n`;
     }
-    expect(run(fixture(files), "./main.ts", ["--no-warnings"])).toBe(
-      "run registry\nmain: plugin of registry\n",
+    const args = ["--no-warnings", "--require", "./preload.cjs"];
+    expect(run(fixture(files), "./main.ts", args)).toBe(
+      "run registry\nmain: plugin of registry Error: boom\n",
     );
   });
 
