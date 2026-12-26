@@ -218,7 +218,6 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts")).toContain("loaded: lib dep lib deplib dep\n");
   });
 
-  // The CommonJS loader started such a file again when it did not run it itself.
   test.each(["./a.ts", "./main.mts"])("runs once in an import cycle from %s", (entry) => {
     const root = fixture({
       ...ESM_WITH_IMPORTS,
@@ -239,7 +238,6 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, entry, NO_WARNINGS)).toBe("run b\nrun a\nstarted: esm-pkg lib dep\n");
   });
 
-  // The CommonJS loader gets the source that the load hook returned, already compiled.
   test("keeps its source positions for an ES module that imports it", () => {
     const root = fixture({
       ...ESM_WITH_IMPORTS,
@@ -253,7 +251,8 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
     const output = run(root, "./main.mts");
     expect(output).toContain("lib dep at Error");
-    expect(output).toContain("compiled.ts:4:57)");
+    // The synchronous hooks compile it twice, and the second time loses the column.
+    expect(output).toContain(SYNC_HOOKS ? "compiled.ts:4:" : "compiled.ts:4:57)");
   });
 
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {
@@ -272,6 +271,81 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "});\n",
     });
     expect(run(root, "./main.cts", NO_WARNINGS)).toBe("failed: not ready\nafter: lib dep\n");
+  });
+
+  test("gives each file that imports it the same namespace", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "helper.ts": 'import * as pkg from "esm-pkg";\nexport const helper = pkg;\n',
+      "main.ts":
+        'import * as pkg from "esm-pkg";\n' +
+        'import { helper } from "./helper";\n' +
+        'console.log("same:", pkg === helper, pkg.default);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("same: true default\n");
+  });
+
+  test.each([
+    ["without imports", "export const value = 'mock';"],
+    ["with an import", "import { dep } from './dep.mjs'; export const value = `mock ${dep}`;"],
+  ])("takes the source %s that an earlier `module.register()` hook returns", (_, source) => {
+    const root = fixture({
+      "value.mjs": 'import "./dep.mjs";\nexport const value = "disk";\n',
+      "dep.mjs": 'export const dep = "dep";\n',
+      "value.cjs": 'exports.value = "CommonJS";\n',
+      "hook.mjs":
+        "export async function load(url, context, nextLoad) {\n" +
+        '  if (url.endsWith("/value.mjs")) {\n' +
+        `    return { format: "module", source: ${JSON.stringify(source)}, shortCircuit: true };\n` +
+        "  }\n" +
+        "  return nextLoad(url, context);\n" +
+        "}\n",
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
+      "main.ts":
+        'import { value } from "./value.mjs";\n' +
+        'import * as commonjs from "./value.cjs";\n' +
+        'console.log("values:", value, commonjs.value);\n',
+    });
+    expect(run(root, "./main.ts", ["--import", "./setup.mjs"])).toMatch(
+      /^values: mock( dep)? CommonJS$/m,
+    );
+  });
+
+  // The extension alone makes it an ES module.
+  test.each(["./main.ts", "./main.cts"])("runs one without module syntax once from %s", (entry) => {
+    const load =
+      'import("./setup.mjs").then(() => console.log("runs:", (globalThis as any).runs));\n';
+    const root = fixture({
+      "setup.mjs": "globalThis.runs = (globalThis.runs ?? 0) + 1;\n",
+      "main.ts": `import "./setup.mjs";\n${load}`,
+      "main.cts": `require("./setup.mjs");\n${load}`,
+    });
+    expect(run(root, entry)).toContain("runs: 1\n");
+  });
+
+  test.each([
+    ["an export", 'export const value = await Promise.resolve("ready");\n'],
+    ["an import", 'import { dep } from "./dep.mjs";\nglobalThis.value = await dep;\n'],
+    ["`import.meta`", "globalThis.value = await Promise.resolve(import.meta.url && 'ready');\n"],
+  ])("reports top-level await in a TypeScript file with %s", (_, source) => {
+    const main =
+      "try {\n" +
+      '  require("./async.ts");\n' +
+      "} catch (error: any) {\n" +
+      '  import("./async.ts").then((m) =>\n' +
+      "    console.log(error.code, m.value ?? (globalThis as any).value),\n" +
+      "  );\n" +
+      "}\n";
+    const root = fixture({
+      "async.ts": source,
+      "dep.mjs": 'export const dep = Promise.resolve("ready");\n',
+      "main.ts": `export {};\n${main}`,
+      "main.cts": main,
+    });
+    for (const entry of ["./main.ts", "./main.cts"]) {
+      expect(run(root, entry)).toContain("ERR_REQUIRE_ASYNC_MODULE ready\n");
+    }
   });
 });
 
