@@ -56,7 +56,16 @@ const requireHelper = createRequire(import.meta.url);
 // newest registration first.
 const HELPER_RESOLVERS = Symbol.for("@oxc-node/core:helperResolvers");
 const helperResolvers = (globalThis[HELPER_RESOLVERS] ??= {});
-helperResolvers[HELPER_TAG] = (subpath) => requireHelper.resolve(`@oxc-node/core/${subpath}`);
+// Many files import the same few helpers: look each one up once.
+const helperPaths = new Map();
+helperResolvers[HELPER_TAG] = (subpath) => {
+  let path = helperPaths.get(subpath);
+  if (path === undefined) {
+    path = requireHelper.resolve(`@oxc-node/core/${subpath}`);
+    helperPaths.set(subpath, path);
+  }
+  return path;
+};
 
 function resolveHelperPath(specifier) {
   if (specifier.startsWith(HELPER_TAGGED_PREFIX)) {
@@ -66,7 +75,8 @@ function resolveHelperPath(specifier) {
     }
     const tag = specifier.slice(HELPER_TAGGED_PREFIX.length, helperIndex);
     const subpath = specifier.slice(helperIndex + 1); // "helpers/<name>"
-    return helperResolvers[tag]?.(subpath);
+    // Not `helperResolvers[tag]`: a tag such as `constructor` names an inherited function.
+    return Object.hasOwn(helperResolvers, tag) ? helperResolvers[tag](subpath) : undefined;
   }
   const subpath = specifier.slice("@oxc-node/core/".length); // "helpers/<name>"
   const resolvers = Object.values(helperResolvers).reverse();
