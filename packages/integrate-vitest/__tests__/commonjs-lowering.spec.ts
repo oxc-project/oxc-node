@@ -512,6 +512,109 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--import", "./setup.mjs"])).toContain("runs: 1\n");
   });
 
+  // The CommonJS loader runs the files below the ES module, and `index.ts` is unfinished then.
+  test.each(["./main.ts", "./main.mts"])(
+    "gives a file in an import cycle through an ES module its exports so far from %s",
+    (entry) => {
+      const root = fixture({
+        "index.ts":
+          'export { VERSION } from "./version";\nexport { run } from "./runner.mjs";\n' +
+          "(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n",
+        "version.ts": 'export const VERSION = "1.0.0";\n',
+        "runner.mjs": 'import { banner } from "./banner.ts";\nexport const run = () => banner();\n',
+        "banner.ts":
+          'import { VERSION } from "./index";\nexport const banner = () => `v${VERSION}`;\n',
+        [entry]:
+          'import { run } from "./index.ts";\n' +
+          'console.log("banner:", run(), (globalThis as any).runs);\n',
+      });
+      expect(run(root, entry)).toContain("banner: v1.0.0 1\n");
+    },
+  );
+
+  // Node.js has `shared.ts` linked for `main.mts` before the ES module runs.
+  test("runs a file once that an ES module entry also imports", () => {
+    const root = fixture({
+      "shared.ts":
+        'export { Base } from "./base";\nexport { create } from "./create";\n' +
+        "(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n",
+      "base.ts": "export class Base {}\n",
+      "create.ts": 'import { Base } from "./shared";\nexport const create = () => new Base();\n',
+      "logger.mjs": 'import { create } from "./shared.ts";\nexport const logger = create();\n',
+      "server.ts": 'import { logger } from "./logger.mjs";\nexport const server = logger;\n',
+      "main.mts":
+        'import { server } from "./server.ts";\nimport { Base } from "./shared.ts";\n' +
+        'console.log("shared:", server instanceof Base, (globalThis as any).runs);\n',
+    });
+    expect(run(root, "./main.mts")).toContain("shared: true 1\n");
+  });
+
+  test("loads files while a test replaces `process`", () => {
+    const root = fixture({
+      "platform.ts": 'export const windows = process.platform === "win32";\n',
+      "dep.mjs": 'export const dep = "dep";\n',
+      "lib.mjs": 'import { dep } from "./dep.mjs";\nexport const lib = `lib ${dep}`;\n',
+      "main.ts":
+        "const original = globalThis.process;\n" +
+        'globalThis.process = { env: {}, platform: "win32", cwd: () => "/" } as any;\n' +
+        'const { windows } = require("./platform");\n' +
+        'const { lib } = require("./lib.mjs");\n' +
+        "globalThis.process = original;\n" +
+        'console.log("files:", windows, lib);\nexport {};\n',
+    });
+    expect(run(root, "./main.ts")).toContain("files: true lib dep\n");
+  });
+
+  test("stays CommonJS with its own `globalThis`", () => {
+    const root = fixture({
+      "dep.mjs": 'export const dep = "dep";\n',
+      "lib.mjs": 'import { dep } from "./dep.mjs";\nexport const lib = `lib ${dep}`;\n',
+      "main.ts":
+        'import { lib } from "./lib.mjs";\nconst globalThis = global as any;\n' +
+        'console.log("global:", typeof __dirname, typeof globalThis.setTimeout, lib);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("global: string function lib dep\n");
+  });
+
+  test("gets the JSON that a hook gives for a URL with a query", () => {
+    const root = fixture({
+      "config.json": '{ "name": "disk" }',
+      "preload.cjs": 'require("./config.json");\n',
+      "hook.mjs":
+        "export async function resolve(specifier, context, nextResolve) {\n" +
+        "  const resolved = await nextResolve(specifier, context);\n" +
+        '  if (!specifier.endsWith("/config.json")) return resolved;\n' +
+        "  return { ...resolved, url: `${resolved.url}?mock` };\n" +
+        "}\n" +
+        "export async function load(url, context, nextLoad) {\n" +
+        '  if (!url.endsWith("/config.json?mock")) return nextLoad(url, context);\n' +
+        '  return { format: "json", source: `{ "name": "mock" }`, shortCircuit: true };\n' +
+        "}\n",
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
+      "main.ts": 'import config from "./config.json";\nconsole.log("JSON:", config.name);\n',
+    });
+    const args = ["--require", "./preload.cjs", "--import", "./setup.mjs"];
+    expect(run(root, "./main.ts", args)).toContain("JSON: mock\n");
+  });
+
+  test("gets the modules that a patched `Module._resolveFilename` in the file asks for", () => {
+    const root = fixture({
+      "dep.mjs": 'export const dep = "dep";\n',
+      "lib.mjs": 'import { dep } from "./dep.mjs";\nexport const lib = `lib ${dep}`;\n',
+      "aliases.mjs": 'export const aliases = { "~lib": "./lib.mjs" };\n',
+      "main.ts":
+        'import Module from "node:module";\n' +
+        "const { _resolveFilename } = Module as any;\n" +
+        "(Module as any)._resolveFilename = function (id: string, ...rest: unknown[]) {\n" +
+        '  const alias = id.startsWith("~") ? require("./aliases.mjs").aliases[id] : id;\n' +
+        "  return _resolveFilename.call(this, alias, ...rest);\n" +
+        "};\n" +
+        'console.log("alias:", require("~lib").lib);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("alias: lib dep\n");
+  });
+
   // The extension alone makes it an ES module.
   test.each(["./main.ts", "./main.cts"])("runs one without module syntax once from %s", (entry) => {
     const load =

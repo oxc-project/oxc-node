@@ -7,29 +7,41 @@
 // static import. The CommonJS loader can link: it runs an ES module whose only import is the
 // stopped one, by its URL. This `require()` then finds it linked.
 //
-// The code of the file can declare any name but those in `COMMONJS_RESERVED`, so this uses no
-// other global.
+// The code of the file can declare any name but those in `COMMONJS_RESERVED`, so this uses
+// another global only in a `try`.
 if (!require.cache) {
   require = ((load, Module) => {
-    // The number of ES modules that run an import for this now, in all files.
+    // For all files. The first file gets the built-in modules, before the program can replace
+    // `process`, and not in a hook, which a request for one would call again.
     const key = Symbol.for("@oxc-node/core:linking-require");
-    const state = Module[key] ?? { running: 0 };
-    if (Object.isExtensible(Module)) {
-      Module[key] = state;
+    let state = Module[key];
+    if (state === undefined) {
+      let builtin;
+      try {
+        // Not a request, because the hooks of the program see one.
+        builtin = globalThis.process.getBuiltinModule.bind(undefined);
+      } catch {
+        // The file declares a `globalThis`, or the program replaced `process`.
+      }
+      builtin ??= Module.createRequire(module.filename);
+      state = {
+        // The number of ES modules that run an import for this now.
+        running: 0,
+        toPath: builtin("node:url").fileURLToPath,
+        decoder: new (builtin("node:util").TextDecoder)(),
+        readFile: builtin("node:fs").readFileSync,
+        escape: builtin("node:querystring").escape,
+      };
+      if (Object.isExtensible(Module)) {
+        Module[key] = state;
+      }
     }
-
-    // `process` first, because the hooks of the program see a request.
-    const builtin = (name) =>
-      (globalThis.process?.getBuiltinModule ?? Module.createRequire(module.filename))(name);
-    const toPath = (url) => builtin("node:url").fileURLToPath(url);
+    const { toPath } = state;
 
     // Whether an ES module has the start and the end of a static import or a re-export. Text in
     // a comment can match too, which costs only the import by another module.
     const mayImport = (source) => {
-      const code =
-        typeof source === "string"
-          ? source
-          : new (builtin("node:util").TextDecoder)().decode(source ?? undefined);
+      const code = typeof source === "string" ? source : state.decoder.decode(source ?? undefined);
       return (
         /(?:^|[\n\r\u2028\u2029;})]|\*\/)[^\S\n\r\u2028\u2029]*(?:import(?![\w$]|\s*[(.:=,)])|export\s*[{*/])/.test(
           code,
@@ -55,16 +67,19 @@ if (!require.cache) {
         ) {
           throw error;
         }
-        const source = builtin("node:fs").readFileSync(toPath(url));
-        return { format: "commonjs", source, shortCircuit: true };
+        return { format: "commonjs", source: state.readFile(toPath(url)), shortCircuit: true };
       }
     };
 
-    // Gives the request from `filename` in `run` these results, in place of the other hooks.
-    const provide = (filename, resolved, loaded, run) => {
+    // The hooks for the request that is made now. A patched `Module._resolveFilename` can call
+    // the `require()` of this file, whose request the hooks of the outer one must not take.
+    let current;
+
+    // Gives the next request from `filename` these results, in place of the other hooks.
+    const provide = (filename, resolved, loaded) => {
       const hooks = Module.registerHooks({
         resolve(specifier, context, nextResolve) {
-          if (!isFrom(context, filename)) {
+          if (current !== hooks || !isFrom(context, filename)) {
             return nextResolve(specifier, context);
           }
           if (loaded === undefined) {
@@ -80,85 +95,18 @@ if (!require.cache) {
           return { ...loaded, shortCircuit: true };
         },
       });
-      try {
-        return run();
-      } finally {
-        hooks.deregister();
-      }
+      return hooks;
     };
 
-    let current;
-    const linkingRequire = (id) => {
-      // `load` ends the process for an ES module that the CommonJS loader linked and that still
-      // runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
-      if (state.running > 0) {
-        return module.require(id);
-      }
-      let resolved;
-      let cached;
-      let loaded;
-      // Apart from the `load` hook: with a `resolve` hook, an `import()` that `id` runs puts an
-      // unfinished module where `load` finds it.
-      const resolver = Module.registerHooks({
-        resolve(specifier, context, nextResolve) {
-          // A patched `Module._resolveFilename` can call the `require()` of this file.
-          if (current !== hooks || !isFrom(context, module.filename)) {
-            return nextResolve(specifier, context);
-          }
-          resolver.deregister();
-          resolved = nextResolve(specifier, context);
-          return resolved;
-        },
-      });
-      const hooks = Module.registerHooks({
-        load(url, context, nextLoad) {
-          if (resolved === undefined) {
-            return loadNext(url, context, nextLoad);
-          }
-          hooks.deregister();
-          const result = loadNext(url, context, nextLoad);
-          if (url !== resolved.url) {
-            // Node.js had `id` linked already, and runs it now.
-            return result;
-          }
-          if (context.importAttributes?.type === "json") {
-            // `load` fails for a JSON file that the CommonJS loader read before.
-            cached =
-              result.format === "json" && url.startsWith("file:") && Module._cache[toPath(url)];
-            if (cached?.loaded) {
-              throw hooks;
-            }
-          } else if (result.format === "module" && mayImport(result.source)) {
-            loaded = result;
-            throw hooks;
-          }
-          return result;
-        },
-      });
-      const outer = current;
-      current = hooks;
-      try {
-        return load(id);
-      } catch (error) {
-        if (error !== hooks) {
-          throw error;
-        }
-      } finally {
-        current = outer;
-        resolver.deregister();
-        hooks.deregister();
-      }
-      if (loaded === undefined) {
-        return cached.exports;
-      }
-      const name = builtin("node:querystring").escape(resolved.url);
-      const importer = new Module(`${module.filename}?import=${name}`);
+    // Runs an ES module that imports the module with these results.
+    const link = (resolved, loaded) => {
+      const importer = new Module(`${module.filename}?import=${state.escape(resolved.url)}`);
       importer.filename = importer.id;
+      const hooks = provide(importer.id, resolved, loaded);
+      current = hooks;
       state.running += 1;
       try {
-        provide(importer.id, resolved, loaded, () =>
-          importer._compile('import "linked";', importer.id, "module"),
-        );
+        importer._compile('import "linked";', importer.id, "module");
       } catch (error) {
         // `load` reports it with the name of the module.
         if (error?.code !== "ERR_REQUIRE_ASYNC_MODULE") {
@@ -166,8 +114,89 @@ if (!require.cache) {
         }
       } finally {
         state.running -= 1;
+        hooks.deregister();
       }
-      return provide(module.filename, resolved, undefined, () => load(id));
+    };
+
+    const linkingRequire = (id) => {
+      const before = { current, loaded: module.loaded };
+      // The CommonJS loader runs this file again for a file below `id` that imports it back,
+      // except when it is loaded. Then it gives the exports that exist, as for any cycle.
+      module.loaded = true;
+      try {
+        // `load` ends the process for an ES module that the CommonJS loader linked and that
+        // still runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
+        if (state.running > 0) {
+          return module.require(id);
+        }
+        let resolved;
+        let cached;
+        let loaded;
+        // Apart from the `load` hook: with a `resolve` hook, an `import()` that `id` runs puts
+        // an unfinished module where `load` finds it.
+        const resolver = Module.registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (current !== hooks || !isFrom(context, module.filename)) {
+              return nextResolve(specifier, context);
+            }
+            resolver.deregister();
+            resolved = nextResolve(specifier, context);
+            return resolved;
+          },
+        });
+        const hooks = Module.registerHooks({
+          load(url, context, nextLoad) {
+            if (resolved === undefined) {
+              return loadNext(url, context, nextLoad);
+            }
+            hooks.deregister();
+            const result = loadNext(url, context, nextLoad);
+            if (url !== resolved.url) {
+              // Node.js had `id` linked already, and runs it now.
+              return result;
+            }
+            if (context.importAttributes?.type === "json") {
+              // `load` fails for a JSON file that the CommonJS loader read before. It reads a
+              // file again for a URL with a query or a hash.
+              cached =
+                result.format === "json" && /^file:[^?#]+$/.test(url)
+                  ? Module._cache[toPath(url)]
+                  : undefined;
+              if (cached?.loaded) {
+                throw hooks;
+              }
+            } else if (/^module\b/.test(result.format) && mayImport(result.source)) {
+              loaded = result;
+              throw hooks;
+            }
+            return result;
+          },
+        });
+        current = hooks;
+        try {
+          return load(id);
+        } catch (error) {
+          if (error !== hooks) {
+            throw error;
+          }
+        } finally {
+          resolver.deregister();
+          hooks.deregister();
+        }
+        if (loaded === undefined) {
+          return cached.exports;
+        }
+        link(resolved, loaded);
+        current = provide(module.filename, resolved);
+        try {
+          return load(id);
+        } finally {
+          current.deregister();
+        }
+      } finally {
+        current = before.current;
+        module.loaded = before.loaded;
+      }
     };
     return Object.assign(linkingRequire, load);
   })(require, module.constructor);
