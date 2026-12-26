@@ -46,29 +46,35 @@ const MAX_EXPANSIONS = 64;
  * alternatives: the pattern as it is. `\\` escapes, except on Windows, where it is a separator.
  */
 export function expandBraces(pattern: string, win: boolean): string[] {
-  let depth = 0;
-  let start = -1;
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === "\\" && !win) {
-      i++;
-    } else if (c === "{") {
-      if (depth++ === 0) start = i;
-    } else if (c === "}" && depth > 0 && --depth === 0) {
-      const alts = splitTop(pattern.slice(start + 1, i), win);
-      if (alts.length < 2) continue;
-      const [pre, post] = [pattern.slice(0, start), pattern.slice(i + 1)];
-      const out: string[] = [];
-      for (const alt of alts) {
-        for (const one of expandBraces(pre + alt + post, win)) {
-          out.push(one);
-          if (out.length > MAX_EXPANSIONS) return [pattern];
+  const out: string[] = [];
+  let overflow = false;
+  // Depth-first expansion with a shared output list: stop as soon as the cap is crossed
+  // instead of expanding each recursive subtree to completion first.
+  const expand = (current: string) => {
+    let depth = 0;
+    let start = -1;
+    for (let i = 0; i < current.length; i++) {
+      const c = current[i];
+      if (c === "\\" && !win) {
+        i++;
+      } else if (c === "{") {
+        if (depth++ === 0) start = i;
+      } else if (c === "}" && depth > 0 && --depth === 0) {
+        const alts = splitTop(current.slice(start + 1, i), win);
+        if (alts.length < 2) continue;
+        const [pre, post] = [current.slice(0, start), current.slice(i + 1)];
+        for (const alt of alts) {
+          expand(pre + alt + post);
+          if (overflow) return;
         }
+        return;
       }
-      return out;
     }
-  }
-  return [pattern];
+    out.push(current);
+    if (out.length > MAX_EXPANSIONS) overflow = true;
+  };
+  expand(pattern);
+  return overflow ? [pattern] : out;
 }
 
 // Split a group's body at its own commas, not those of groups inside it.

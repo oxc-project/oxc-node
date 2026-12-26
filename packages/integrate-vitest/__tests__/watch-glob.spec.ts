@@ -395,6 +395,14 @@ describe("makeMatcher", () => {
     expect(expandBraces("src\\{a,b}", true)).toEqual(["src\\a", "src\\b"]);
     const many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
     expect(expandBraces(many, false)).toEqual([many]);
+    // Exactly at the cap still expands; over it returns the whole original pattern, without
+    // leaving partially expanded halves behind first.
+    const atCap = Array(6).fill("{a,b}").join("/");
+    expect(expandBraces(atCap, false)).toHaveLength(64);
+    const overCap = Array(8).fill("{a,b}").join("/");
+    expect(expandBraces(overCap, false)).toEqual([overCap]);
+    const deep = Array(22).fill("{a,b}").join("/");
+    expect(expandBraces(deep, false)).toEqual([deep]);
   });
 
   test("pruneDir with **/dist/**", () => {
