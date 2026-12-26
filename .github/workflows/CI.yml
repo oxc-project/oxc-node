@@ -21,7 +21,10 @@ on:
       - "**/*.gitignore"
       - .editorconfig
       - docs/**
+  # A pull request skips the slowest tests, see the `exclude` lists below. A push to `main` runs
+  # all of them, and so does a run started by hand on any branch.
   pull_request: null
+  workflow_dispatch: null
 
 concurrency:
   # Each push to `main` gets its own group, so a later push cannot cancel a running release or
@@ -102,9 +105,6 @@ jobs:
       fail-fast: false
       matrix:
         settings:
-          - host: macos-latest
-            target: x86_64-apple-darwin
-            build: pnpm --filter=@oxc-node/core build --target x86_64-apple-darwin
           - host: windows-latest
             build: pnpm --filter=@oxc-node/core build --target x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
@@ -117,9 +117,6 @@ jobs:
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
             build: pnpm --filter=@oxc-node/core build --target x86_64-unknown-linux-musl -x
-          - host: macos-latest
-            target: aarch64-apple-darwin
-            build: pnpm --filter=@oxc-node/core build --target aarch64-apple-darwin
           - host: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             build: pnpm --filter=@oxc-node/core build --target aarch64-unknown-linux-gnu --use-napi-cross
@@ -162,7 +159,7 @@ jobs:
             build: pnpm --filter=@oxc-node/core build --target wasm32-wasip1-threads
     name: stable - ${{ matrix.settings.target }} - node@24
     runs-on: ${{ matrix.settings.host }}
-    steps:
+    steps: &build-steps
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
       - name: setup pnpm
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
@@ -224,6 +221,22 @@ jobs:
             ./packages/core/*.wasm
           if-no-files-found: error
 
+  # Apart from `build`, so that the Linux and Windows tests do not wait for a macOS runner.
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: macos-latest
+            target: x86_64-apple-darwin
+            build: pnpm --filter=@oxc-node/core build --target x86_64-apple-darwin
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            build: pnpm --filter=@oxc-node/core build --target aarch64-apple-darwin
+    name: stable - ${{ matrix.settings.target }} - node@24
+    runs-on: ${{ matrix.settings.host }}
+    steps: *build-steps
+
   test-freebsd:
     name: Test FreeBSD binding
     runs-on: ubuntu-latest
@@ -258,7 +271,7 @@ jobs:
           freebsd-version
           node -e "const { OxcTransformer } = require('./packages/core/index.js'); const output = new OxcTransformer().transform('fixture.ts', 'const x: number = 1; console.log(x)'); const source = output.source(); console.log(source); if (!source.includes('const x = 1')) { throw new Error('Unexpected transform output') }"
 
-  test-macOS-windows-binding:
+  test-windows-binding:
     name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }} - transform all@${{ matrix.transform_all }}
     needs:
       - build
@@ -273,13 +286,7 @@ jobs:
           - host: windows-11-arm
             target: aarch64-pc-windows-msvc
             architecture: arm64
-          - host: macos-latest
-            target: x86_64-apple-darwin
-            architecture: x64
-          - host: macos-latest
-            target: aarch64-apple-darwin
-            architecture: arm64
-        node:
+        node: &test-nodes
           - "22"
           - "24"
           # The synchronous `module.registerHooks()` path only runs from v26.2.0 up, so
@@ -289,7 +296,7 @@ jobs:
           - "true"
           - "false"
     runs-on: ${{ matrix.settings.host }}
-    steps:
+    steps: &test-binding-steps
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
       - name: setup pnpm
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
@@ -321,6 +328,37 @@ jobs:
         run: pnpm test
         env:
           OXC_TRANSFORM_ALL: ${{ matrix.transform_all }}
+
+  test-macos-binding:
+    name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }} - transform all@${{ matrix.transform_all }}
+    needs:
+      - build-macos
+      - build-cli
+    strategy:
+      fail-fast: false
+      # The whole organization shares five macOS runners. Leave two of them to other runs.
+      max-parallel: 3
+      matrix:
+        settings:
+          - host: macos-latest
+            target: x86_64-apple-darwin
+            architecture: x64
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            architecture: arm64
+        node: *test-nodes
+        transform_all:
+          - "true"
+          - "false"
+        exclude:
+          # Rosetta runs the x64 tests three to four times slower than the arm64 ones.
+          - settings:
+              target: ${{ github.event_name == 'pull_request' && 'x86_64-apple-darwin' }}
+          # The Windows jobs of a pull request test this mode.
+          - transform_all: ${{ github.event_name == 'pull_request' && 'true' || 'none' }}
+    runs-on: ${{ matrix.settings.host }}
+    steps: *test-binding-steps
+
   test-linux-binding:
     name: Test ${{ matrix.target }} - node@${{ matrix.node }}
     needs:
@@ -349,6 +387,9 @@ jobs:
           # `node:26-slim` ships no arm/v7 image either.
           - target: armv7-unknown-linux-gnueabihf
             node: "26"
+          # These two take up to 13 minutes, and `continue-on-error` below hides their failures.
+          - target: ${{ github.event_name == 'pull_request' && 'powerpc64le-unknown-linux-gnu' }}
+          - target: ${{ github.event_name == 'pull_request' && 's390x-unknown-linux-gnu' }}
     # Node.js on qemu segfaults on s390x and arm64v8 when using 24.04
     # See also https://github.com/actions/runner-images/issues/11471
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -419,9 +460,10 @@ jobs:
           options: -v ${{ steps.docker.outputs.PNPM_STORE_PATH }}:${{ steps.docker.outputs.PNPM_STORE_PATH }} -v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}
           # pnpm 12 ships no binary for 32-bit arm, so run the tests with the
           # all-platform dependencies the host installed with --force.
+          # On a pull request, 32-bit arm skips `integrate-vitest`: it takes 12 minutes on qemu.
           run: |
             set -e
-            for dir in packages/integrate-*; do
+            for dir in packages/integrate-${{ github.event_name == 'pull_request' && startsWith(matrix.target, 'armv7') && '[cm]*' || '*' }}; do
               (cd "$dir" && npm run test)
             done
   test-wasi:
@@ -466,8 +508,10 @@ jobs:
     needs:
       - lint
       - build
+      - build-macos
       - build-cli
-      - test-macOS-windows-binding
+      - test-windows-binding
+      - test-macos-binding
       - test-linux-binding
       - test-freebsd
       - test-wasi
