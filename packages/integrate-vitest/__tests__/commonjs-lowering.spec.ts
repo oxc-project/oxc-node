@@ -845,6 +845,26 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     },
   );
 
+  test("runs a JavaScript file once in a cycle through a file without ES module syntax", () => {
+    const root = fixture({
+      "registry.js":
+        'console.log("run registry");\nexports.name = "registry";\n' +
+        'exports.plugins = require("./plugins").plugins;\n',
+      "plugins.ts": 'import json from "./json";\nexport const plugins = [json.of];\n',
+      "json.ts": 'module.exports = { of: `json ${require("./registry.js").name}` };\n',
+      "main.ts":
+        'import registry from "./registry.js";\n' +
+        'import("./registry.js").then((ns) => {\n' +
+        '  console.log("same:", ns.default === registry, JSON.stringify(registry));\n' +
+        '  console.log("plain:", Object.getPrototypeOf(registry) === Object.prototype);\n});\n',
+    });
+    const output = run(root, "./main.ts");
+    expect(output.match(/run registry/g)).toHaveLength(1);
+    expect(output).toContain(
+      'same: true {"name":"registry","plugins":["json registry"]}\nplain: true\n',
+    );
+  });
+
   test("reports a cycle of ES modules to the file that closes it", () => {
     const root = fixture({
       "app.ts": 'import { lib } from "./lib.mjs";\nexport const app = `app ${lib}`;\n',
