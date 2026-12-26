@@ -332,6 +332,34 @@ describe("paths a failed resolve looked for", () => {
     );
   });
 
+  // Each of them would replace the code of the package.
+  test.each(["main.mts", "main.cts", "main.cjs"])(
+    "%s: the code an alias can have besides its type declarations",
+    async (entry) => {
+      const root = project({
+        "package.json": ESM,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "nodenext",
+            allowJs: true,
+            baseUrl: "./src",
+            paths: { typed: ["../types/typed.d.ts", "../lib/typed.ts"] },
+          },
+        }),
+        "types/typed.d.ts": "export {};\n",
+        "lib/other.ts": "export {};\n",
+        "src/other.ts": "export {};\n",
+        "node_modules/typed/index.js": 'console.log("installed");\n',
+        [entry]: entry.endsWith(".mts") ? 'import "typed";\n' : 'require("typed");\n',
+      });
+      const { paths, stdout, code } = await spy(root, [...REGISTER, `./${entry}`]);
+      expect(code).toBe(0);
+      expect(stdout).toBe("installed\n");
+      expect(paths).toEqual(expect.arrayContaining(["lib/typed.ts", "src/typed.ts"]));
+      expect(paths).not.toContain("types/typed.d.ts");
+    },
+  );
+
   test("a missing JSON module imported with an import attribute", async () => {
     // Plain Node.js reports both. Under the hooks, data.json used to be lost:
     // a request with import attributes returned before the candidates were sent.
@@ -692,6 +720,48 @@ describe("files Node.js reports late or not at all", () => {
     }));
     expect(messages.filter((message) => JSON.stringify(message).includes(".json"))).toEqual(
       reports,
+    );
+  });
+
+  // Vite bundles a config, imports the bundle and deletes it. A watcher that has the bundle takes
+  // the deletion for an edit, on every run (voidzero-dev/vite-plus#4130).
+  test.each([
+    ["the main thread", "load.mjs", {}],
+    ["a worker", "main.mjs", { "main.mjs": WORKER.replace("app.mts", "load.mjs") }],
+  ])("a config bundle Vite imports in %s is not reported", async (_, entry, files) => {
+    const stamp = "timestamp-1766650000000";
+    const root = project({
+      "package.json": ESM,
+      "load.mjs": [
+        'import { mkdirSync, rmSync, writeFileSync } from "node:fs";',
+        'mkdirSync("node_modules/.vite-temp", { recursive: true });',
+        "for (const [file, source] of [",
+        `  ["vite.config.mts.${stamp}-1a2b3c4d5e6f.mjs", 'import "./dep.mjs";'],`,
+        `  ["node_modules/.vite-temp/vite.config.ts.${stamp}-6f5e4d3c2b1a.mjs", ""],`,
+        // Files of the app.
+        `  ["${stamp}-1a2b.mjs", ""],`,
+        `  ["data.${stamp}.mjs", ""],`,
+        `  ["data.${stamp}-1a2b.js", ""],`,
+        "]) {",
+        "  writeFileSync(file, source);",
+        "  await import(new URL(file, import.meta.url).href);",
+        "  rmSync(file);",
+        "}",
+        "",
+      ].join("\n"),
+      "dep.mjs": "",
+      ...files,
+    });
+    const { paths, code, stderr } = await spy(root, [...REGISTER, `./${entry}`]);
+    expect(code, stderr).toBe(0);
+    expect(paths).toEqual(
+      [
+        ...new Set([entry, "load.mjs"]),
+        "dep.mjs",
+        `${stamp}-1a2b.mjs`,
+        `data.${stamp}.mjs`,
+        `data.${stamp}-1a2b.js`,
+      ].sort(),
     );
   });
 

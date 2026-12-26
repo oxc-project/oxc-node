@@ -201,6 +201,10 @@ watcher ignores `SIGHUP`.
   when a file event names the file. It misses the edit if the system drops the
   event, or if the edit comes while the app starts, before oxnode watches the
   folder. Touch the file, press Return, or use `--poll`, which needs no event.
+- **Files the app creates, imports and deletes.** The deletion counts as a change,
+  so each run starts another one. Name such a file with `oxnode watch
+  --exclude`. A config bundle of Vite (`vite.config.ts.timestamp-*.mjs`) does
+  not count as an import.
 - **Globs** need Node 22.5 or later.
 - **Return and stdin.** On a terminal, oxnode and the app both read stdin, so a
   line typed for the app can go to oxnode. If the app reads the terminal (a
@@ -534,8 +538,8 @@ it, `./lib.mjs` finds `lib.mts`, and `./config` finds `config.ts` before
 `paths` and `baseUrl` are tried before `node_modules`, and a package `imports`
 entry or a self-reference that names output finds its source the same way. The
 source is looked for beside the name a request reaches, before a symlink there is
-followed. A `paths` entry that maps a package to a `.d.ts` file only adds types:
-the package is still loaded. The
+followed. A `.d.ts` file that a `paths` entry names only adds types: the entry's
+next targets, `baseUrl` and then the package are still tried for the code. The
 `require()` calls of every TypeScript file outside `node_modules` resolve this
 way, and so do the extensionless ones of a `.js` file compiled from an ES module;
 a file a package ships keeps its compiled `.js`. `require.resolve()` with a

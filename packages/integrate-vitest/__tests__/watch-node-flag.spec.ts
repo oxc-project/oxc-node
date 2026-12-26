@@ -1,5 +1,6 @@
 import { join } from "node:path";
-import { afterAll, afterEach, describe, test } from "vitest";
+import { setTimeout } from "node:timers/promises";
+import { afterAll, afterEach, describe, expect, test } from "vitest";
 
 import { EMULATED, MAJOR, project, removeProjects, startOxnode, stopAll } from "./helpers/watch.js";
 
@@ -97,6 +98,42 @@ ${KEEP}`,
     await o.waitFor(/^RUN 1 \d+\n/m);
     await o.editUntil(join(root, "dep.mjs"), () => "export const v = 2;\n", /^RUN 2 \d+\n/m);
   });
+
+  // As Vite's `loadConfigFromFile()` does. Each run deletes the bundle, which must not start another.
+  // The two waits use up the default timeout of 5 s, which applies in a run from the repository root.
+  test(
+    "a worker that loads a Vite config does not restart without an edit",
+    { timeout: 60_000 },
+    async () => {
+      const root = project({
+        "package.json": ESM,
+        "main.mts": `import { Worker } from "node:worker_threads";
+new Worker(new URL("./worker.mts", import.meta.url));
+${KEEP}`,
+        "worker.mts": `import { rmSync, writeFileSync } from "node:fs";
+import { v } from "./dep.mts";
+const bundle = new URL(
+  \`./vite.config.mts.timestamp-\${Date.now()}-\${Math.random().toString(16).slice(2)}.mjs\`,
+  import.meta.url,
+);
+writeFileSync(bundle, "");
+await import(bundle.href);
+console.log("RUN", v);
+// The watcher has read the reports by then.
+setTimeout(() => rmSync(bundle), 300);
+`,
+        "dep.mts": "export const v: number = 1;\n",
+      });
+      const o = startOxnode(["--watch", "main.mts"], root);
+      await o.waitFor(/^RUN 1\n/m);
+      await o.editUntil(join(root, "dep.mts"), () => "export const v: number = 2;\n", /^RUN 2\n/m);
+      // The events of the files written so far can still bring a restart.
+      await setTimeout(2_000);
+      const runs = o.runs().length;
+      await setTimeout(3_000);
+      expect(o.runs().length, o.output()).toBe(runs);
+    },
+  );
 
   // The first load reports a missing file. Node.js' watcher takes it only if the folder exists,
   // and on Linux before Node.js 26 the file itself.
