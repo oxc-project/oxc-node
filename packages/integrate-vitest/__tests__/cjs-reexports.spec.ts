@@ -1,19 +1,22 @@
 import { spawnSync } from "node:child_process";
-import { symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, readdirSync, symlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 import { cleanEnv, MAJOR, POSIX, project, removeProjects } from "./helpers/watch.js";
 
 /**
  * To link `import { value } from "./lib.cjs"`, Node.js reads the names `lib.cjs` exports. It
- * follows `module.exports = require("./impl.cjs")` only while `Module._extensions` has no
- * handler for `.cjs`, and `pirates` added one, so the import failed: "does not provide an export
- * named 'value'". `register.mjs` removes that handler, and the one for `.js` loads the file.
+ * follows `module.exports = require("./impl.cjs")` only while it finds no handler for `.cjs` in
+ * `Module._extensions`, and `pirates` added one, so the import failed: "does not provide an
+ * export named 'value'". `register.mjs` hides that handler from Node.js, and the one for `.js`
+ * loads the file.
  */
 afterAll(removeProjects);
 
 const REGISTER = ["--import", "@oxc-node/core/register"];
+const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.meta.url)));
 
 function run(root: string, args: string[]): string {
   const result = spawnSync(process.execPath, args, {
@@ -69,7 +72,7 @@ describe("an ES module imports a name that a CommonJS module re-exports from a `
   });
 });
 
-describe("`.cjs` files without a handler of their own", () => {
+describe("`.cjs` files that the `.js` handler loads", () => {
   // Node.js cannot parse a decorator.
   const DECORATED =
     "const tag = (value, context) => class extends value { static tag = context.name; };\n" +
@@ -148,24 +151,45 @@ describe("`Module._extensions`", () => {
     "main.js": 'console.log(require("./dep.cjs"), require("./dep"));\n',
   };
 
-  // Tools read the keys to find out if they must register a loader: webpack-cli 6 stops with an
-  // error for a `webpack.config.cts` when `.cts` is not there.
-  test("has the TypeScript and JSX extensions, and no `.cjs`", () => {
+  // Tools read the keys: tsconfig-paths and require-dir to find files, webpack-cli 6 to find out
+  // if it must register a loader.
+  test("has a function for each extension, in the order as before", () => {
     const root = project({
       ...FILES,
-      "main.js": [
-        'const before = Object.keys(require.extensions).join(" ");',
-        'require("./dep");',
-        "try {",
-        '  require("./missing");',
-        "} catch {}",
-        'console.log(before === Object.keys(require.extensions).join(" "), before);',
+      "main.js":
+        "const { extensions } = require;\n" +
+        'console.log(Object.keys(extensions).join(" "));\n' +
+        'console.log(Object.values(extensions).every((handler) => typeof handler === "function"));\n',
+    });
+    expect(run(root, [...REGISTER, "./main.js"])).toBe(
+      ".js .json .node .jsx .ts .tsx .mjs .mts .cjs .cts .es6 .es\ntrue\n",
+    );
+  });
+
+  // As proxyquire does.
+  test("lets a tool wrap each handler and put it back", () => {
+    const root = project({
+      ...FILES,
+      "impl.cjs": 'exports.value = "impl";\n',
+      "lib.cjs": 'module.exports = require("./impl.cjs");\n',
+      "named.mjs": 'export { value } from "./lib.cjs";\n',
+      "main.cjs": [
+        "const { extensions } = require;",
+        "const originals = { ...extensions };",
+        "const loaded = [];",
+        "for (const [extension, original] of Object.entries(originals)) {",
+        "  extensions[extension] = (module, filename) => {",
+        "    loaded.push(extension);",
+        "    original(module, filename);",
+        "  };",
+        "}",
+        'console.log(require("./dep.cjs"), ...loaded);',
+        "Object.assign(extensions, originals);",
+        'import("./named.mjs").then(({ value }) => console.log(value));',
         "",
       ].join("\n"),
     });
-    expect(run(root, [...REGISTER, "./main.js"])).toBe(
-      "true .js .json .node .jsx .ts .tsx .mjs .mts .cts .es6 .es\n",
-    );
+    expect(run(root, [...REGISTER, "./main.cjs"])).toBe("dep .cjs\nimpl\n");
   });
 
   test("keeps the `.cjs` handler that an earlier preload added", () => {
@@ -177,4 +201,23 @@ describe("`Module._extensions`", () => {
     const root = project({ ...FILES, "main.js": `require("./handler.cjs");\n${FILES["main.js"]}` });
     expect(run(root, [...REGISTER, "./main.js"])).toBe("handled handled\n");
   });
+
+  // `NODE_OPTIONS` can preload one copy and a global `oxnode` another. A copy of the folder has
+  // no WASI binding: that needs packages of the workspace.
+  test.skipIf(!readdirSync(CORE).some((name) => name.endsWith(".node")))(
+    "keeps the order and the re-exported names with two copies of the loader",
+    () => {
+      const root = project({
+        "package.json": "{}",
+        "util.cjs": 'exports.value = "util.cjs";\n',
+        "util.cts": 'exports.value = "util.cts";\n',
+        "lib.cjs": 'module.exports = require("./util");\n',
+        "main.mjs": 'import { value } from "./lib.cjs";\nconsole.log(value);\n',
+      });
+      const copy = join(root, "copy");
+      cpSync(CORE, copy, { recursive: true, dereference: true });
+      const second = pathToFileURL(join(copy, "register.mjs")).href;
+      expect(run(root, [...REGISTER, "--import", second, "./main.mjs"])).toBe("util.cjs\n");
+    },
+  );
 });

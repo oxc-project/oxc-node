@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as NodeModule from "node:module";
 import { pathToFileURL } from "node:url";
+import util from "node:util";
 import { isMainThread } from "node:worker_threads";
 
 import { addHook } from "pirates";
@@ -197,8 +198,9 @@ const NODE_MODULES_REGEX = /^(?:.*[\\/])?node_modules(?:[\\/].*)?$/;
 const REQUIRE_ASYNC_MODULE_MESSAGE =
   "require() cannot be used on an ESM graph with top-level await. Use import() instead.";
 
-// A handler that an earlier preload added stays in place, wrapped by `pirates`.
-const hadCjsHandler = Boolean(Module._extensions[".cjs"]);
+// Marks the `.cjs` handler of each copy of the loader, for the copies registered after it.
+const CJS_HANDLER = Symbol.for("@oxc-node/core:cjsHandler");
+const earlierCjsHandler = Module._extensions[".cjs"];
 
 addHook(
   (code, filename) => {
@@ -244,43 +246,42 @@ addHook(
 );
 
 /**
- * Removes the handler that `pirates` added for `.cjs`.
+ * Hides the handler that `pirates` added for `.cjs` from Node.js, and from nothing else.
  *
  * To link `import { value } from "./lib.cjs"`, Node.js reads the names `lib.cjs` exports. It
  * follows `module.exports = require("./impl.cjs")` only to a file the `.js` handler loads: a
  * `.js` file, or one whose extension has no handler. A `.cjs` file still gets transformed,
  * because `pirates` hooks the `.js` handler too.
  *
- * Node.js completes `require("./impl")` with the keys of `Module._extensions`, so `.cjs` is one
- * of them, at the place it had, while Node.js looks for a file.
+ * Other code needs the key and a function under it. Node.js and tsconfig-paths complete
+ * `require("./impl")` with the keys of `Module._extensions`, in their order. proxyquire wraps
+ * each handler and calls the one it found. The handler it sets is one Node.js must call.
  *
- * The TypeScript and JSX handlers stay, so Node.js does not follow a re-export of such a file.
- * Tools read these keys to find out if they must register a loader of their own: webpack-cli 6
- * stops with an error for a `webpack.config.cts` when `.cts` is missing.
+ * The TypeScript and JSX handlers are not hidden, so Node.js does not follow a re-export of such
+ * a file.
  */
-function removeCjsHandler() {
-  const position = Object.keys(Module._extensions).indexOf(".cjs");
-  delete Module._extensions[".cjs"];
-  const findPath = Module._findPath;
-  Module._findPath = function (...args) {
-    const extensions = Module._extensions;
-    // Another tool can add a handler later, which stays.
-    if (".cjs" in extensions) {
-      return findPath.apply(this, args);
-    }
-    const entries = Object.entries(extensions);
-    entries.splice(position, 0, [".cjs", extensions[".js"]]);
-    Module._extensions = Object.fromEntries(entries);
-    try {
-      return findPath.apply(this, args);
-    } finally {
-      Module._extensions = extensions;
-    }
-  };
+function hideCjsHandler() {
+  let handler = Module._extensions[".cjs"];
+  handler[CJS_HANDLER] = true;
+  Object.defineProperty(Module._extensions, ".cjs", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return handler?.[CJS_HANDLER] && util.getCallSites(2)[1]?.scriptName.startsWith("node:")
+        ? undefined
+        : handler;
+    },
+    set(value) {
+      handler = value;
+    },
+  });
 }
 
-if (!hadCjsHandler) {
-  removeCjsHandler();
+// Node.js versions without `getCallSites` follow a re-export of each `.cjs` file. A handler that
+// an earlier preload added stays visible: `pirates` wrapped it, and the one for `.js` does not
+// call it.
+if (util.getCallSites && (!earlierCjsHandler || earlierCjsHandler[CJS_HANDLER])) {
+  hideCjsHandler();
 }
 
 /**
