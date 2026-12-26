@@ -176,6 +176,44 @@ describe("JSON modules keep working", () => {
     expect(reported(root, "./entry.ts")).toBe(expected);
   });
 
+  // Any of these names is a syntax error as a variable of the generated module (issue #1010).
+  test.each(["json", "eval", "arguments", "$0"])("a key named `%s` has a named export", (key) => {
+    const root = relative(
+      [
+        `import data, { ${key} as value } from "./data.json";`,
+        `console.log("value:", value === "relative" && data.${key} === "relative");`,
+      ].join("\n"),
+      JSON.stringify({ [key]: "relative" }),
+    );
+    expect(reported(root, "./entry.ts")).toBe("true");
+  });
+
+  // In an object literal, `__proto__` sets the prototype instead (issue #1010).
+  test.each([
+    ["at the top level", '{"__proto__":null,"v":1}', "data"],
+    ["in a nested object", '{"nested":{"__proto__":null}}', "data.nested"],
+    ["in an array", '[{"__proto__":null}]', "data[0]"],
+  ])("a `__proto__` key %s is a property", (_name, json, object) => {
+    const root = relative(
+      [
+        'import data from "./data.json";',
+        "const { getPrototypeOf, hasOwn, prototype } = Object;",
+        `const object = ${object};`,
+        'console.log("value:", hasOwn(object, "__proto__"), getPrototypeOf(object) === prototype);',
+      ].join("\n"),
+      json,
+    );
+    expect(reported(root, "./entry.ts")).toBe("true true");
+  });
+
+  test("a `__proto__` key has a named export", () => {
+    const root = relative(
+      'import { __proto__ as value } from "./data.json";\nconsole.log("value:", value);',
+      '{"__proto__":"relative"}',
+    );
+    expect(reported(root, "./entry.ts")).toBe("relative");
+  });
+
   // Every URL is its own module: a `?query` variant must not share state with another.
   test("an object keeps one module instance per URL", () => {
     const root = relative(

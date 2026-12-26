@@ -5535,6 +5535,32 @@ fn source_matches_file(url: &str, source: &Either4<String, Uint8Array, Buffer, N
     std::fs::read(path).is_ok_and(|file| file == bytes)
 }
 
+/// The ES module for a JSON file: its value as the default export, and a named export for each
+/// key of an object that is an identifier.
+///
+/// The text goes through `JSON.parse`, as in an object literal a `__proto__` key sets the
+/// prototype. The variables are never named after a key: `json`, `eval` or `arguments` would be
+/// a syntax error.
+fn json_module(source: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(source)?;
+    let mut module = format!(
+        "const json = JSON.parse({});\nexport default json;\n",
+        serde_json::Value::from(source)
+    );
+    if let serde_json::Value::Object(object) = value {
+        let names = object.keys().filter(|key| {
+            !oxc::syntax::keyword::is_reserved_keyword(key)
+                && oxc::syntax::identifier::is_identifier_name(key)
+        });
+        for (index, name) in names.enumerate() {
+            module.push_str(&format!(
+                "const ${index} = json.{name};\nexport {{ ${index} as {name} }};\n"
+            ));
+        }
+    }
+    Ok(module)
+}
+
 fn transform_output(
     url: String,
     output: LoadFnOutput,
@@ -5657,38 +5683,15 @@ fn transform_output(
             }
 
             if is_json {
-                let source = output.source.as_ref().unwrap().to_source()?;
-                let source_str = &*source;
-                let json: serde_json::Value = serde_json::from_str(source_str)?;
-                if let serde_json::Value::Object(obj) = json {
-                    let obj_len = obj.len();
-                    let mut source = String::with_capacity(obj_len * 24 + source_str.len() * 2);
-                    source.push_str("const json = ");
-                    source.push_str(source_str);
-                    source.push('\n');
-                    source.push_str("export default json\n");
-                    for key in obj.keys() {
-                        if !oxc::syntax::keyword::is_reserved_keyword(key)
-                            && oxc::syntax::identifier::is_identifier_name(key)
-                        {
-                            source.push_str(&format!("export const {key} = json.{key};\n"));
-                        }
-                    }
-                    tracing::debug!("loaded {} format: module", url);
-                    return Ok(LoadFnOutput {
-                        format: "module".to_owned(),
-                        source: Some(Either4::A(source)),
-                        response_url: Some(url),
-                    });
-                }
-                // An array or scalar has no keys to turn into named exports. Keep it an ES
-                // module instead of wrapping it in `module.exports`: `commonjs` output is
-                // cached by filename, so `./data.json?v=1` and `./data.json?v=2` would
-                // collapse into one shared module instead of staying one module per URL.
+                // An array or scalar stays an ES module too, although it has no named exports:
+                // `commonjs` output is cached by filename, so `./data.json?v=1` and
+                // `./data.json?v=2` would collapse into one shared module instead of staying one
+                // module per URL.
+                let source = json_module(&output.source.as_ref().unwrap().to_source()?)?;
                 tracing::debug!("loaded {} format: module", url);
                 return Ok(LoadFnOutput {
                     format: "module".to_owned(),
-                    source: Some(Either4::A(format!("export default {source_str}"))),
+                    source: Some(Either4::A(source)),
                     response_url: Some(url),
                 });
             }
