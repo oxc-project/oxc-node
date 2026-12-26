@@ -36,6 +36,8 @@ if (!require.cache) {
         // Not its `readFileSync`, which a test can replace for a time.
         fs: builtin("node:fs"),
         escape: builtin("node:querystring").escape,
+        // The URLs of the files that the load hook left to the CommonJS loader.
+        uncompiled: Object.create(null),
       };
       if (Object.isExtensible(Module)) {
         Module[key] = state;
@@ -59,9 +61,13 @@ if (!require.cache) {
       ({ description }) => description === "kIsCachedByESMLoader",
     );
 
-    // Other code can make requests too: a hook that loads a module to resolve another one.
-    const isFrom = ({ parentURL }, filename) =>
-      parentURL?.startsWith("file:") && toPath(parentURL) === filename;
+    // Other code can make requests too: a hook that loads a module to resolve another one, or a
+    // patched `Module._resolveFilename` that calls `parent.require()`. The CommonJS loader has no
+    // import attributes.
+    const isFrom = ({ parentURL, importAttributes }, filename, commonjs = false) =>
+      (importAttributes === undefined) === commonjs &&
+      parentURL?.startsWith("file:") &&
+      toPath(parentURL) === filename;
 
     // With a hook like these, Node.js 24.8 to 24.11.0 reject the null source that stands for a
     // CommonJS file on the disk.
@@ -91,10 +97,10 @@ if (!require.cache) {
     let current;
 
     // Gives the next request from `filename` these results, in place of the other hooks.
-    const provide = (filename, resolved, loaded) => {
+    const provide = (filename, resolved, loaded, commonjs) => {
       const hooks = Module.registerHooks({
         resolve(specifier, context, nextResolve) {
-          if (current !== hooks || !isFrom(context, filename)) {
+          if (current !== hooks || !isFrom(context, filename, commonjs)) {
             return nextResolve(specifier, context);
           }
           if (loaded === undefined) {
@@ -133,13 +139,20 @@ if (!require.cache) {
       }
     };
 
-    const exportsPrototype = () => Object.getPrototypeOf(Object(module.exports));
-
-    // The URLs of the files that the CommonJS loader compiles.
-    const uncompiled = [];
+    // With such a prototype, Node.js warns about a name that an unfinished file does not export
+    // yet. It removes the proxy only from a file that the CommonJS loader started.
+    const warns = () => {
+      const { exports } = module;
+      return (
+        Object(exports) === exports &&
+        !state.isProxy(exports) &&
+        Object.isExtensible(exports) &&
+        state.isProxy(Object.getPrototypeOf(exports))
+      );
+    };
 
     const linkingRequire = (id) => {
-      const before = { current, unstarted: module[unstarted], prototype: exportsPrototype() };
+      const before = { current, unstarted: module[unstarted], warns: warns() };
       // Without this, the CommonJS loader runs this file again for a file below `id` that imports
       // it back. It must do that after an error in this file, so this is only for the request.
       if (before.unstarted) {
@@ -152,6 +165,7 @@ if (!require.cache) {
           return module.require(id);
         }
         let resolved;
+        let uncompiled = false;
         let cached;
         let loaded;
         // Apart from the `load` hook: with a `resolve` hook, an `import()` that `id` runs puts
@@ -163,7 +177,9 @@ if (!require.cache) {
             }
             resolver.deregister();
             resolved = nextResolve(specifier, context);
-            if (uncompiled.includes(resolved.url)) {
+            // The CommonJS loader forgets a file that failed, and other code can delete one.
+            if (state.uncompiled[resolved.url] && Module._cache[toPath(resolved.url)]) {
+              uncompiled = true;
               throw hooks;
             }
             return resolved;
@@ -175,13 +191,14 @@ if (!require.cache) {
               return loadNext(url, context, nextLoad);
             }
             hooks.deregister();
+            // The next hooks can change the context.
+            const { importAttributes } = context;
             const result = loadNext(url, context, nextLoad);
-            if (url !== resolved.url || context.importAttributes === undefined) {
-              // Node.js had `id` linked already, and runs it now. The CommonJS loader has no import
-              // attributes.
+            if (url !== resolved.url || importAttributes === undefined) {
+              // Node.js had `id` linked already, and runs it now.
               return result;
             }
-            if (context.importAttributes.type === "json") {
+            if (importAttributes.type === "json") {
               // `load` fails for a JSON file that the CommonJS loader read before. It reads a
               // file again for a URL with a query or a hash.
               cached =
@@ -199,7 +216,8 @@ if (!require.cache) {
               (result.fromDisk || result.source == null) &&
               /^file:[^?#]+\.(?:[cm]?ts|[jt]sx)(?:[?#]|$)/.test(url)
             ) {
-              uncompiled.push(url);
+              state.uncompiled[url] = true;
+              uncompiled = true;
               throw hooks;
             }
             return result;
@@ -216,8 +234,15 @@ if (!require.cache) {
           resolver.deregister();
           hooks.deregister();
         }
-        if (uncompiled.includes(resolved.url)) {
-          return module.require(toPath(resolved.url));
+        if (uncompiled) {
+          // The resolve hooks of the program ran already. This is not `module.require()`, which the
+          // program can replace with the `require()` of this file.
+          current = provide(module.filename, { url: resolved.url }, undefined, true);
+          try {
+            return Module._load(toPath(resolved.url), module);
+          } finally {
+            current.deregister();
+          }
         }
         if (loaded === undefined) {
           return cached.exports;
@@ -233,12 +258,9 @@ if (!require.cache) {
         current = before.current;
         if (before.unstarted) {
           module[unstarted] = true;
-        }
-        // With a proxy, Node.js warns about a name that an unfinished file does not export yet. It
-        // removes the proxy only from a file that the CommonJS loader started.
-        const prototype = exportsPrototype();
-        if (prototype !== before.prototype && state.isProxy(prototype)) {
-          Object.setPrototypeOf(module.exports, before.prototype);
+          if (!before.warns && warns()) {
+            Object.setPrototypeOf(module.exports, Object.prototype);
+          }
         }
       }
     };
