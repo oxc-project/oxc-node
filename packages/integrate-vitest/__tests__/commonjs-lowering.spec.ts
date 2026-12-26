@@ -880,7 +880,9 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
           : `import { value } from "./file-${index + 1}"`;
       files[`file-${index}.ts`] = `${next};\nexport { value };\n`;
     }
-    expect(run(fixture(files), "./main.ts")).toBe("run registry\nmain: plugin of registry\n");
+    expect(run(fixture(files), "./main.ts", ["--no-warnings"])).toBe(
+      "run registry\nmain: plugin of registry\n",
+    );
   });
 
   test("does not give the exports of a file that failed to a later request", () => {
@@ -898,7 +900,9 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         'catch (error: any) { console.log("later:", error.message); }\n',
     });
     // Node.js releases with a fixed `require()` run the file again.
-    expect(run(root, "./main.ts")).toMatch(/^first: no key\nlater: (?:no key|version 1\.0)\n$/);
+    expect(run(root, "./main.ts", ["--no-warnings"])).toMatch(
+      /^first: no key\nlater: (?:no key|version 1\.0)\n$/,
+    );
   });
 
   test.skipIf(RUNS_TYPES)(
@@ -910,7 +914,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
           'import plain from "./plain";\nclass Set {}\nclass Error {}\nconst Infinity = 2;\n' +
           'console.log("main:", plain.value, new Set() instanceof Set, new Error() instanceof Error, Infinity);\n',
       });
-      expect(run(root, "./main.ts")).toBe("main: 1 true true 2\n");
+      expect(run(root, "./main.ts", ["--no-warnings"])).toBe("main: 1 true true 2\n");
     },
   );
 
