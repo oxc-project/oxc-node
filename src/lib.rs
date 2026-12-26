@@ -345,9 +345,9 @@ impl TsconfigSource {
     /// say which project that was, so this repeats its search
     /// (`TsConfig::resolve_references_then_self_paths`). It looks only at the directory that
     /// `paths` are relative to, though, which projects share when they inherit them. This one
-    /// prefers the project that the file is in. The files of any other project end before the
-    /// first one that is [foreign](Self::is_foreign), and such a project is left out if it has
-    /// no code before that.
+    /// prefers the project that the file is in. Any other project counts only if it leads to
+    /// code that is not [foreign](Self::is_foreign), and without its foreign files. So those
+    /// make no difference, whether they exist or not.
     fn alias_project(
         &self,
         resolver: &Resolver,
@@ -371,6 +371,13 @@ impl TsconfigSource {
         with_alias.sort_by_key(|tsconfig| {
             Reverse(depth_above(tsconfig, directory).filter(|_| !is_itself(tsconfig)))
         });
+        let package = LazyCell::new(|| {
+            let tsconfig = without_aliases(itself);
+            let context = &mut ResolverContext::default();
+            let found =
+                resolver.resolve_with_context(directory, specifier, Some(&tsconfig), context);
+            found.ok().filter(|found| can_load(found.path()))
+        });
         let mut tried = ResolverContext::default();
         let found = with_alias.into_iter().find_map(|project| {
             let mut files = mapped_files(project, specifier);
@@ -378,19 +385,20 @@ impl TsconfigSource {
                 return Some((project, files));
             }
             let mut has_code = false;
-            let foreign = files.iter().position(|file| {
+            files.retain(|file| {
+                // The package is for every file, also when it is a link to a project.
+                if package_at(file, specifier, || package.as_ref()).is_some() {
+                    has_code = true;
+                    return true;
+                }
                 let code = resolve_mapped(resolver, itself, directory, file, &mut tried)
                     .filter(|found| can_load(found.path()));
-                // A package in `node_modules` can be a link to a project.
-                let is_foreign = !in_node_modules(file)
-                    && code.as_ref().is_some_and(|code| self.is_foreign(code.path(), directory));
+                let is_foreign =
+                    code.as_ref().is_some_and(|code| self.is_foreign(code.path(), directory));
                 has_code |= code.is_some() && !is_foreign;
-                is_foreign
+                !is_foreign
             });
-            if let Some(foreign) = foreign {
-                files.truncate(foreign);
-            }
-            (foreign.is_none() || has_code).then_some((project, files))
+            has_code.then_some((project, files))
         });
         report_missing(&tried);
         found

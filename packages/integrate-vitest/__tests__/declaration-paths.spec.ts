@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, expect, test } from "vitest";
@@ -417,7 +418,7 @@ test.each(
     [entry, ["./left"]],
   ]),
 )("%s of a project without the alias gets no code of a project in %j", (entry, references) => {
-  const names = ["api", "shared", "fallback"];
+  const names = ["api", "shared", "after", "fallback", "exported"];
   const sibling = (folder: string) => ({
     [`${folder}/tsconfig.json`]: JSON.stringify({ extends: "../tsconfig.base.json" }),
     [`${folder}/types/api.d.ts`]: DECLARATION,
@@ -432,7 +433,10 @@ test.each(
         paths: {
           api: ["${configDir}/types/api.d.ts", "${configDir}/src/api.ts"],
           shared: ["${configDir}/types/api.d.ts", "./shared.ts"],
+          after: ["${configDir}/types/api.d.ts", "${configDir}/src/api.ts", "./shared.ts"],
           fallback: ["${configDir}/types/api.d.ts", "${configDir}/src/api.ts"],
+          // Only the package's `exports` name its file.
+          exported: ["${configDir}/types/api.d.ts", "./node_modules/exported"],
         },
       },
     }),
@@ -440,7 +444,10 @@ test.each(
       compilerOptions: {
         module: "nodenext",
         allowJs: true,
-        paths: { fallback: ["./left/types/api.d.ts", "./shared.ts"] },
+        paths: {
+          fallback: ["./left/types/api.d.ts", "./shared.ts"],
+          exported: ["./left/types/api.d.ts", "./shared.ts"],
+        },
       },
       files: [],
       references: references.map((path) => ({ path })),
@@ -451,17 +458,30 @@ test.each(
     "tools/tsconfig.json": JSON.stringify({ compilerOptions: { composite: true } }),
     [`tools/${entry}`]: printFrom(entry, names),
     ...Object.fromEntries(
-      names.map((name) => [`node_modules/${name}/index.js`, 'exports.from = "installed";\n']),
+      names.map((name) => [`node_modules/${name}/main.js`, 'exports.from = "installed";\n']),
+    ),
+    ...Object.fromEntries(
+      names.map((name) => [
+        `node_modules/${name}/package.json`,
+        JSON.stringify({ name, exports: "./main.js" }),
+      ]),
     ),
   });
   // For a JavaScript file, an installed package comes before the aliases of another project.
   // Without a project of its own, the root's are its own.
   const js = entry === "main.cjs";
-  expect(run(root, `tools/${entry}`, { OXC_TSCONFIG_PATH: "tsconfig.json" }).split("\n")).toEqual([
+  const expected = [
     "api: installed",
     `shared: ${js ? "installed" : "shared"}`,
+    `after: ${js ? "installed" : "shared"}`,
     `fallback: ${js && references.includes("./tools") ? "installed" : "shared"}`,
-  ]);
+    "exported: installed",
+  ];
+  const env = { OXC_TSCONFIG_PATH: "tsconfig.json" };
+  expect(run(root, `tools/${entry}`, env).split("\n")).toEqual(expected);
+  // A file that is not for `tools` makes no difference.
+  rmSync(join(root, "left", "src"), { recursive: true });
+  expect(run(root, `tools/${entry}`, env).split("\n")).toEqual(expected);
 });
 
 // A project's `baseUrl` leads to its own code too, and `web` inherits both.
