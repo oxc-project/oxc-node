@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { GlobMatcher } from "@oxc-node/core";
-import { afterAll, describe, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
 import { DirWatcher, type DirWatcherOptions, type GlobWatch } from "../../cli/src/watch/dirs.js";
 import { globWatch, makeMatcher } from "../../cli/src/watch/glob.js";
@@ -273,6 +273,13 @@ describe("kill tree parsers", () => {
 });
 
 describe("DirWatcher", () => {
+  // The pause after a look is 50 times as long as the look took. On a busy machine one look can take
+  // 400 ms, and the next would come after 20 s: later than `until` waits. So no look takes time here.
+  beforeAll(() => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    return () => now.mockRestore();
+  });
+
   // As long as the e2e helper waits: FSEvents can take seconds on a slow CI machine.
   const until = async (cond: () => boolean, what: string, ms = 20_000) => {
     const end = Date.now() + ms;
