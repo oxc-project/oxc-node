@@ -5411,6 +5411,10 @@ pub fn load<'env>(
     >,
     helper_module_name: Option<String>,
 ) -> Result<Either<LoadFnOutput, PromiseRaw<'env, LoadFnOutput>>> {
+    // A worker can have a `process.env` of its own, and the transform reads `OXC_IMPORT_GLOB`.
+    // The environment comes from the callback: embedders call this without an `Env`.
+    let env = Env::from_raw(next_load.value().env);
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
     tracing::debug!(url = ?url, context = ?context, "load");
     if url.starts_with("data:") || {
         match context.format {
@@ -5449,6 +5453,7 @@ pub fn load<'env>(
         // there; the callback outlives this function and must be `'static`.
         Either::B(promise) => promise
             .then(move |ctx| {
+                let _environment = LoaderEnvironmentGuard::from_env(&ctx.env)?;
                 transform_output(
                     url,
                     ctx.value,

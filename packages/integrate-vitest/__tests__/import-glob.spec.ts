@@ -188,6 +188,35 @@ describe("the forms", () => {
   });
 });
 
+describe("a worker with an `env` of its own", () => {
+  // Issue #1009. The `env` option replaces the parent's variables, it does not add to them.
+  test.each([
+    ["on in the worker only", undefined, "1", "./routes/health.ts"],
+    ["on in the parent only", "1", undefined, "TypeError"],
+  ])("follows its own `OXC_IMPORT_GLOB`: %s", (_name, parent, worker, expected) => {
+    const root = project({
+      "package.json": ESM,
+      "routes/health.ts": HEALTH,
+      "main.mjs": [
+        'import { Worker } from "node:worker_threads";',
+        `const own = ${JSON.stringify({ OXC_IMPORT_GLOB: worker })};`,
+        "const { OXC_IMPORT_GLOB, ...env } = process.env;",
+        'new Worker(new URL("./worker.mjs", import.meta.url), { env: { ...env, ...own } });',
+      ].join("\n"),
+      "worker.mjs": [
+        "try {",
+        '  console.log(Object.keys(import.meta.glob("./routes/*.ts")).join());',
+        "} catch (error) {",
+        "  console.log(error.name);",
+        "}",
+      ].join("\n"),
+    });
+    const result = run(root, "./main.mjs", { OXC_IMPORT_GLOB: parent });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe(expected);
+  });
+});
+
 describe("a match loads its own file", () => {
   // The resolver tries `x.ts` for a handwritten `./x.js`.
   test("with a TypeScript file of the same name beside it, eager and lazy", () => {
