@@ -172,6 +172,105 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
     expect(run(root, "./main.ts")).toContain("format: commonjs meta.ts\n");
   });
+
+  // Node.js 22.22.3 and later, and 24.8 to 24.11, give source from a load hook a
+  // `require()` that cannot link an ES module with imports.
+  const ESM_WITH_IMPORTS = {
+    "lib.mjs": 'import { dep } from "./dep.mjs";\nexport const lib = `lib ${dep}`;\n',
+    "dep.mjs": 'export const dep = "dep";\n',
+    "node_modules/esm-pkg/package.json": JSON.stringify({
+      name: "esm-pkg",
+      type: "module",
+      exports: "./index.js",
+    }),
+    "node_modules/esm-pkg/index.js":
+      'import { name } from "./lib/name.js";\nexport { name };\nexport default "default";\n',
+    "node_modules/esm-pkg/lib/name.js": 'export const name = "esm-pkg";\n',
+  };
+
+  test("loads one that has imports of its own", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "helper.ts":
+        'import fallback, { name } from "esm-pkg";\n' +
+        "export const helper = `${name} ${fallback}`;\n",
+      "main.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        'import { helper } from "./helper";\n' +
+        'console.log("loaded:", lib, helper, require.main === module);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("loaded: lib dep esm-pkg default true\n");
+  });
+
+  test("keeps its named exports for an ES module that imports it", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "compiled.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        "export const value: string = lib;\n" +
+        "export function twice(): string {\n  return value + value;\n}\n",
+      "main.mts":
+        'import { twice, value } from "./compiled.ts";\n' +
+        'console.log("loaded:", value, twice());\n',
+    });
+    expect(run(root, "./main.mts")).toContain("loaded: lib dep lib deplib dep\n");
+  });
+
+  // The CommonJS loader started such a file again when it did not run it itself.
+  test.each(["./a.ts", "./main.mts"])("runs once in an import cycle from %s", (entry) => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "a.ts":
+        'import { b } from "./b";\n' +
+        'import { lib } from "./lib.mjs";\n' +
+        'console.log("run a");\n' +
+        "export function a(): string {\n  return lib;\n}\n" +
+        "export const start = (): string => b();\n" +
+        "setImmediate(() => console.log(`started: ${start()}`));\n",
+      "b.ts":
+        'import { a } from "./a";\n' +
+        'import { name } from "esm-pkg";\n' +
+        'console.log("run b");\n' +
+        "export function b(): string {\n  return `${name} ${a()}`;\n}\n",
+      "main.mts": 'import "./a.ts";\nimport "./b.ts";\n',
+    });
+    expect(run(root, entry)).toBe("run b\nrun a\nstarted: esm-pkg lib dep\n");
+  });
+
+  // The CommonJS loader gets the source that the load hook returned, already compiled.
+  test("keeps its source positions for an ES module that imports it", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "compiled.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        "type Options = { name: string };\n" +
+        "export function where(o: Options, p: Record<string, number> = {}): string {\n" +
+        "  const name: string = o.name; return `${lib} ${name} ${new Error(String(p)).stack}`;\n" +
+        "}\n",
+      "main.mts": 'import { where } from "./compiled.ts";\nconsole.log(where({ name: "at" }));\n',
+    });
+    const output = run(root, "./main.mts");
+    expect(output).toContain("lib dep at Error");
+    expect(output).toContain("compiled.ts:4:57)");
+  });
+
+  test("runs again after it failed, as Node.js runs a CommonJS module", () => {
+    const root = fixture({
+      ...ESM_WITH_IMPORTS,
+      "compiled.ts":
+        'import { lib } from "./lib.mjs";\n' +
+        "export const before = lib;\n" +
+        'if (!process.env.READY) throw new Error("not ready");\n' +
+        "export const after = lib;\n",
+      "main.cts":
+        'import("./compiled.ts").catch((error: Error) => {\n' +
+        '  console.log("failed:", error.message);\n' +
+        '  process.env.READY = "1";\n' +
+        '  console.log("after:", require("./compiled").after);\n' +
+        "});\n",
+    });
+    expect(run(root, "./main.cts")).toBe("failed: not ready\nafter: lib dep\n");
+  });
 });
 
 describe.skipIf(!LOWERS)("an ES module compiled to CommonJS", () => {

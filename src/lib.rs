@@ -2276,6 +2276,13 @@ impl OxcTransformer {
     }
 
     pub fn transform(&self, path: String, source: Either<String, &[u8]>) -> Result<Output> {
+        // Compiled again, its positions would be those of the compiled code.
+        if let Ok(compiled) = source.try_as_str()
+            && memchr::memmem::find(compiled.as_bytes(), RUN_BY_COMMONJS_LOADER.as_bytes())
+                .is_some()
+        {
+            return Ok(Output { code: compiled.to_owned(), map: None });
+        }
         let cwd = PathBuf::from(&self.cwd);
         let src_path = Path::new(&path);
         // Worked out before `cwd` is moved into the initialiser.
@@ -3329,7 +3336,7 @@ fn transform_program<'a>(
             drop_import_awaits(allocator, program);
         }
         if runner.commonjs {
-            lower_runner_to_commonjs(allocator, program);
+            lower_runner_to_commonjs(allocator, program, runner.load_hook);
         }
     }
 
@@ -3397,6 +3404,8 @@ struct ModuleRunner {
     /// Compile the runner's output on to CommonJS (see [`lower_runner_to_commonjs`]).
     /// Needs `sync`.
     commonjs: bool,
+    /// The load hook returns the CommonJS (see [`RUN_BY_COMMONJS_LOADER`]).
+    load_hook: bool,
 }
 
 impl ModuleRunner {
@@ -3512,6 +3521,19 @@ const IMPORT_STAR_HELPER: &str = "var __importStar = function (mod) { if (mod &&
 const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for (const p in m) \
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
+
+/// The first statement of a file that the load hook compiles to CommonJS, as it is printed.
+///
+/// The hook has to return the source: `cjs-module-lexer` reads the named exports from it.
+/// Node.js runs source from an asynchronous hook outside the CommonJS loader, with a
+/// `require()` of its own, and before nodejs/node#62920 also source from a synchronous one.
+/// Before nodejs/node#60380 (22.22.3 and later, 24.8 to 24.11), that `require()` cannot link
+/// an ES module that has imports. It is the only one without a `cache`. The file then goes
+/// through the CommonJS loader. The loader takes the source that Node.js kept, and has to
+/// know the file as one that runs: with only its `require()` here, an import cycle would
+/// run the file twice.
+const RUN_BY_COMMONJS_LOADER: &str = "if (!require.cache) { module.constructor._load(\
+     __filename, void 0, require.main === module); return; }";
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -3767,7 +3789,11 @@ fn top_level_bindings<'s>(statement: &'s Statement<'_>) -> (Vec<&'s str>, bool) 
 ///
 /// Runs after the runner transform has hoisted the imports and exports and dropped the
 /// imports' awaits. The caller has ruled out `import.meta` and top-level await.
-fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+fn lower_runner_to_commonjs<'a>(
+    allocator: &'a Allocator,
+    program: &mut Program<'a>,
+    load_hook: bool,
+) {
     struct Rewrite<'b, 'a> {
         ast: &'b AstBuilder<'a>,
     }
@@ -3983,6 +4009,10 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
     }
 
     let mut prelude = String::from("\"use strict\";\n");
+    if load_hook {
+        prelude.push_str(RUN_BY_COMMONJS_LOADER);
+        prelude.push('\n');
+    }
     prelude.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
     let mut cleared = Vec::new();
     let mut assigned_after: HashMap<usize, String> = HashMap::new();
@@ -5549,7 +5579,7 @@ fn load_commonjs_esm(
             Some(Module::CommonJS),
             false,
             helper_module_name.as_deref(),
-            Some(&mut ModuleRunner::commonjs()),
+            Some(&mut ModuleRunner { load_hook: true, ..ModuleRunner::commonjs() }),
             glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
