@@ -865,6 +865,55 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     );
   });
 
+  test("runs a JavaScript file once in a cycle of many files", () => {
+    const files: Record<string, string> = {
+      "registry.js":
+        'console.log("run registry");\nexports.name = "registry";\n' +
+        'exports.plugin = require("./file-0").value;\n',
+      "plugin.ts": 'module.exports = `plugin of ${require("./registry.js").name}`;\n',
+      "main.ts": 'import { plugin } from "./registry.js";\nconsole.log("main:", plugin);\n',
+    };
+    for (let index = 0; index < 60; index++) {
+      const next =
+        index === 59
+          ? 'import value from "./plugin"'
+          : `import { value } from "./file-${index + 1}"`;
+      files[`file-${index}.ts`] = `${next};\nexport { value };\n`;
+    }
+    expect(run(fixture(files), "./main.ts")).toBe("run registry\nmain: plugin of registry\n");
+  });
+
+  test("does not give the exports of a file that failed to a later request", () => {
+    const root = fixture({
+      "report.ts": 'module.exports = `version ${require("./plugin").version}`;\n',
+      "plugins.ts": "export const plugins: { report(): string }[] = [];\n",
+      "plugin.ts":
+        'import { plugins } from "./plugins";\n' +
+        'plugins.push({ report: () => require("./report") });\n' +
+        'if (plugins.length === 1) throw new Error("no key");\nexport const version = "1.0";\n',
+      "main.ts":
+        'import { plugins } from "./plugins";\n' +
+        'try { require("./plugin"); } catch (error: any) { console.log("first:", error.message); }\n' +
+        'try { console.log("later:", plugins[0].report()); }\n' +
+        'catch (error: any) { console.log("later:", error.message); }\n',
+    });
+    // Node.js releases with a fixed `require()` run the file again.
+    expect(run(root, "./main.ts")).toMatch(/^first: no key\nlater: (?:no key|version 1\.0)\n$/);
+  });
+
+  test.skipIf(RUNS_TYPES)(
+    "loads a file without ES module syntax in a file that declares global names",
+    () => {
+      const root = fixture({
+        "plain.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+        "main.ts":
+          'import plain from "./plain";\nclass Set {}\nclass Error {}\nconst Infinity = 2;\n' +
+          'console.log("main:", plain.value, new Set() instanceof Set, new Error() instanceof Error, Infinity);\n',
+      });
+      expect(run(root, "./main.ts")).toBe("main: 1 true true 2\n");
+    },
+  );
+
   test("reports a cycle of ES modules to the file that closes it", () => {
     const root = fixture({
       "app.ts": 'import { lib } from "./lib.mjs";\nexport const app = `app ${lib}`;\n',

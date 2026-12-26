@@ -34,6 +34,7 @@ if (!require.cache) {
         decoder: new (builtin("node:util").TextDecoder)(),
         isProxy: builtin("node:util").types.isProxy,
         getCallSites: builtin("node:util").getCallSites,
+        Error: builtin("node:vm").runInThisContext("Error"),
         // Not its `readFileSync`, which a test can replace for a time.
         fs: builtin("node:fs"),
         escape: builtin("node:querystring").escape,
@@ -152,9 +153,7 @@ if (!require.cache) {
       );
     };
 
-    // Marks an unfinished file as started, and returns a function that undoes this. Without it,
-    // the CommonJS loader runs the file again for a file below it that imports it back. It must
-    // do that after an error in the file, so this is only for the time of a request.
+    // Marks an unfinished file as started, and returns a function that undoes this.
     const start = (file) => {
       const before = warns(file);
       file[unstarted] = false;
@@ -166,14 +165,52 @@ if (!require.cache) {
       };
     };
 
-    // The same for the files that wait for a request of the CommonJS loader. They can be
+    // The functions on the call stack. `util.getCallSites()` gives no more than 200.
+    const getFrames = () => {
+      const { Error } = state;
+      const { prepareStackTrace, stackTraceLimit } = Error;
+      try {
+        Error.prepareStackTrace = (_, sites) =>
+          sites.map((site) => ({
+            functionName: site.getFunctionName(),
+            scriptName: site.getFileName(),
+          }));
+        try {
+          Error.stackTraceLimit = 1 / 0;
+          const { stack } = new Error();
+          if (typeof stack === "object") {
+            return stack;
+          }
+        } finally {
+          Error.prepareStackTrace = prepareStackTrace;
+          Error.stackTraceLimit = stackTraceLimit;
+        }
+      } catch {
+        // The program froze `Error`.
+      }
+      return state.getCallSites(200, { sourceMap: false });
+    };
+
+    // Marks the files that wait for this request as started. Without it, the CommonJS loader runs
+    // such a file again for a file below it that imports it back. It must do that for a file that
+    // failed, so this looks for the function of Node.js that runs a file. The files can be
     // JavaScript, which does not have this script.
     const startCallers = () => {
-      const files = state
-        .getCallSites(200, { sourceMap: false })
-        .map(({ scriptName }) => Module._cache[scriptName])
-        .filter((file) => file?.[unstarted] && !file.loaded);
-      const undo = [...new Set(files)].map(start);
+      const undo = [];
+      getFrames().forEach(({ functionName, scriptName }, index, frames) => {
+        if (
+          functionName !== "loadCJSModule" ||
+          scriptName !== "node:internal/modules/esm/translators"
+        ) {
+          return;
+        }
+        // Node.js 24.15 and later name the script of a file by its URL.
+        const name = frames[index - 1]?.scriptName;
+        const file = Module._cache[name?.startsWith("file:") ? toPath(name) : name];
+        if (file?.[unstarted] && !file.loaded) {
+          undo.push(start(file));
+        }
+      });
       return () => undo.forEach((restore) => restore());
     };
 
@@ -184,7 +221,6 @@ if (!require.cache) {
       const hooks = provide(importer.id, resolved, loaded);
       current = hooks;
       state.running += 1;
-      const restore = startCallers();
       try {
         importer._compile('import "linked";', importer.id, "module");
       } catch (error) {
@@ -193,7 +229,6 @@ if (!require.cache) {
           throw error;
         }
       } finally {
-        restore();
         state.running -= 1;
         hooks.deregister();
       }
@@ -201,17 +236,12 @@ if (!require.cache) {
 
     const linkingRequire = (id) => {
       const before = current;
-      const undo = module[unstarted] ? start(module) : undefined;
+      const restore = startCallers();
       try {
         // `load` ends the process for an ES module that the CommonJS loader linked and that
         // still runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
         if (state.running > 0) {
-          const restore = startCallers();
-          try {
-            return module.require(id);
-          } finally {
-            restore();
-          }
+          return module.require(id);
         }
         let resolved;
         let uncompiled;
@@ -293,11 +323,9 @@ if (!require.cache) {
           // The resolve hooks of the program ran already. This is not `module.require()`, which the
           // program can replace with the `require()` of this file.
           current = provide(module.filename, { url: resolved.url }, loaded, path);
-          const restore = startCallers();
           try {
             exports = Module._load(path, module);
           } finally {
-            restore();
             current.deregister();
           }
           // An `import()` of the file finds what this `require()` keeps. Without it, Node.js 24.8
@@ -328,7 +356,7 @@ if (!require.cache) {
         }
       } finally {
         current = before;
-        undo?.();
+        restore();
       }
     };
     return Object.assign(linkingRequire, load);
