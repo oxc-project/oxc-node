@@ -941,8 +941,6 @@ function resolveNative(request, filename, conditions, binding) {
  * The file the ES module resolver finds for `target`, a path that an alias in the tsconfig of
  * `filename` maps to.
  *
- * It would map an absolute path again (`"*"` matches it), but not a relative one.
- *
  * @param {string} target
  * @param {string} filename
  * @param {Iterable<string>} conditions
@@ -950,28 +948,25 @@ function resolveNative(request, filename, conditions, binding) {
  * @returns {string | undefined}
  */
 function resolveAliased(target, filename, conditions, binding) {
-  const path = relative(dirname(filename), target);
-  // On another drive of Windows, no relative path leads to it.
-  if (isAbsolute(path)) {
-    return resolveNative(target, filename, conditions, binding);
+  let request = target;
+  // `"*"` or `"/*"` would map the path again. No alias maps a relative request. `baseUrl` maps
+  // the path to itself.
+  const mapsAgain = binding
+    .tsconfigPathCandidates(process.cwd(), filename, target)
+    .some((path) => resolvePath(path) !== resolvePath(target));
+  if (mapsAgain) {
+    const parent = relative(dirname(filename), dirname(target));
+    // On another drive of Windows, no relative path leads to it.
+    if (!isAbsolute(parent)) {
+      // The name stays in the request: `./` for the directory of `filename` would find its index
+      // before a file with the same name beside it.
+      request = `./${join(parent, basename(target)).replaceAll(sep, "/")}`;
+      if (DIRECTORY_ONLY.test(target)) {
+        request += "/";
+      }
+    }
   }
-  const request = `./${sep === "\\" ? path.replaceAll(sep, "/") : path}`;
-  const found = resolveNative(
-    DIRECTORY_ONLY.test(target) ? `${request}/` : request,
-    filename,
-    conditions,
-    binding,
-  );
-  if (
-    found === undefined ||
-    dirname(found) === dirname(target) ||
-    found.startsWith(target.endsWith(sep) ? target : target + sep)
-  ) {
-    return found;
-  }
-  // It is behind a symlink, or in another directory of `rootDirs`, which are only for a relative
-  // request. The absolute path is not found then.
-  return resolveNative(target, filename, conditions, binding) === undefined ? undefined : found;
+  return resolveNative(request, filename, conditions, binding);
 }
 
 /**

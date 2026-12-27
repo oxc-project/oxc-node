@@ -142,3 +142,36 @@ test.each([
     absolute: "missing.ts",
   });
 });
+
+test.each([
+  ["", {}, []],
+  [" after another preload", {}, ["--import", "./other.mjs"]],
+  [" beside a catch-all alias", { "*": ["./src/shim.ts"] }, []],
+  [
+    " beside a catch-all alias after another preload",
+    { "*": ["./src/shim.ts"] },
+    ["--import", "./other.mjs"],
+  ],
+])(
+  "an alias to the directory of the importer finds a file of that name first%s",
+  (_, paths, preload) => {
+    const root = project({
+      "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "commonjs", paths: { "@/*": ["./src/*"], ...paths } },
+      }),
+      "other.mjs": "",
+      "src/foo/main.cts": 'console.log(require("@/foo").from, require("@/foo/").from);\n',
+      "src/foo.ts": 'exports.from = "foo.ts" as string;\n',
+      "src/foo/index.ts": 'exports.from = "foo/index.ts" as string;\n',
+      "src/shim.ts": 'exports.from = "shim.ts" as string;\n',
+    });
+    const r = spawnSync(
+      process.execPath,
+      [...preload, "--import", "@oxc-node/core/register", "src/foo/main.cts"],
+      { cwd: root, env: cleanEnv(), encoding: "utf8" },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("foo.ts foo/index.ts");
+  },
+);
