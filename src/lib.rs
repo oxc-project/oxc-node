@@ -944,6 +944,8 @@ struct LoaderContext {
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
+    /// What [`package_file_format`] found for the `.js` files of each directory.
+    package_formats: Mutex<HashMap<PathBuf, PackageFormat>>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
     /// each with where that scan ends.
     scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
@@ -6617,33 +6619,42 @@ fn node_keeps_url(path: &Path, url: &str) -> bool {
         && !has_encoded_separator(url)
 }
 
-/// The format that Node.js reports for `path`, a JavaScript file in `node_modules`. `Some(None)` is
-/// a `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
+/// The format that Node.js reports for a JavaScript file in `node_modules`. `Some(None)` is a
+/// `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
 /// it loads the file. `None` leaves the answer to Node.js.
-#[allow(clippy::option_option)]
-fn package_file_format(resolver: &Resolver, path: &Path) -> Option<Option<&'static str>> {
+type PackageFormat = Option<Option<&'static str>>;
+
+/// The [`PackageFormat`] of `path`. The resolution that found it describes the package of the
+/// request, and a symbolic link there can lead to a file of another package. So this looks from
+/// the file itself, once for each directory.
+fn package_file_format(resolver: &Resolver, path: &Path) -> PackageFormat {
     match path.extension()?.to_str()? {
-        "mjs" => Some(Some("module")),
-        "cjs" => Some(Some("commonjs")),
-        "js" => {
-            // The resolution that found `path` describes the package of the request, and a symbolic
-            // link there can lead to a file of another package. This one starts from the file.
-            let name = format!("./{}", path.file_name()?.to_str()?);
-            let (directory, specifier) = resolver_request(path.parent()?, &name)?;
-            let file = resolver.resolve(&directory, &specifier).ok()?;
-            // Without a `package.json` in the package, the resolver goes on to the one above
-            // `node_modules`, and Node.js does not.
-            if file.path() != path || file.package_json().is_none() {
-                return None;
-            }
-            Some(match file.module_type() {
-                Some(ModuleType::Module) => Some("module"),
-                Some(ModuleType::CommonJs) => Some("commonjs"),
-                _ => None,
-            })
-        }
-        _ => None,
+        "mjs" => return Some(Some("module")),
+        "cjs" => return Some(Some("commonjs")),
+        "js" => {}
+        _ => return None,
     }
+    let directory = path.parent()?;
+    let context = loader_context();
+    let formats = || context.package_formats.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(format) = formats().get(directory) {
+        return *format;
+    }
+    let name = format!("./{}", path.file_name()?.to_str()?);
+    let (base, specifier) = resolver_request(directory, &name)?;
+    let file = resolver.resolve(&base, &specifier).ok()?;
+    if file.path() != path {
+        return None;
+    }
+    // Without a `package.json` in the package, the resolver goes on to the one above
+    // `node_modules`, and Node.js does not.
+    let format = file.package_json().map(|_| match file.module_type() {
+        Some(ModuleType::Module) => Some("module"),
+        Some(ModuleType::CommonJs) => Some("commonjs"),
+        _ => None,
+    });
+    formats().insert(directory.to_path_buf(), format);
+    format
 }
 
 /// The answer of the resolve hook that needs no `nextResolve`.
