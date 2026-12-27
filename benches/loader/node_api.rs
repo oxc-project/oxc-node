@@ -11,7 +11,9 @@
 use std::{
     cell::RefCell,
     ffi::{CStr, c_char, c_int, c_void},
-    ptr, slice,
+    ptr,
+    rc::Rc,
+    slice,
 };
 
 use napi::{
@@ -30,7 +32,7 @@ pub enum Value {
     Null,
     String(String),
     /// A `Buffer`.
-    Bytes(&'static [u8]),
+    Bytes(Rc<[u8]>),
     Array(Vec<napi_value>),
     Object(Vec<(String, napi_value)>),
     /// Called with its first argument.

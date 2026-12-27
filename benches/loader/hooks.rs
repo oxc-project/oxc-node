@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     hint::black_box,
     path::Path,
+    rc::Rc,
     thread,
 };
 
@@ -35,7 +36,7 @@ struct Import {
 struct Module {
     url: String,
     format: String,
-    source: &'static str,
+    source: Rc<[u8]>,
 }
 
 /// One JavaScript thread that oxc-node is registered on.
@@ -82,12 +83,12 @@ impl Loader {
 
     fn load(&self, module: &Module) -> LoadFnOutput {
         node_api::scope(|| {
-            let source = module.source.as_bytes();
+            let source = Rc::clone(&module.source);
             let format = module.format.clone();
             let next = node_api::function(&self.env, move |url| {
                 node_api::object([
                     ("format", node_api::string(&format)),
-                    ("source", node_api::value(Value::Bytes(source))),
+                    ("source", node_api::value(Value::Bytes(Rc::clone(&source)))),
                     ("responseURL", url),
                 ])
             });
@@ -119,7 +120,7 @@ impl Loader {
 /// A file as the default `load` returns it, with the URL and the format from `resolve`.
 fn module(loader: &Loader, file: &Path) -> Module {
     let (url, format) = loader.resolve(&Import { specifier: url(file), parent: None });
-    Module { url, format: format.unwrap(), source: read(file).leak() }
+    Module { url, format: format.unwrap(), source: read(file).into_bytes().into() }
 }
 
 fn all_modules(project: &Project, loader: &Loader) -> Vec<Module> {
