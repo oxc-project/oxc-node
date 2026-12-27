@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { Module, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -68,6 +68,18 @@ function hasPath(url) {
 }
 
 /**
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Has the CommonJS loader keep the path of a file that it runs for an ES module. It resolves that
  * path again, and for a symbolic link, or a file that is not on the disk, it would not find the
  * module. Such a path is from a `resolve` hook or from `--preserve-symlinks-main`.
@@ -79,17 +91,22 @@ function hasPath(url) {
 export function keepPath(resolveFilename) {
   return /** @type {ResolveFilename} */ (
     function (request, parent, ...rest) {
-      const find = () => Reflect.apply(resolveFilename, this, [request, parent, ...rest]);
+      /** @param {string} path */
+      const find = (path) => Reflect.apply(resolveFilename, this, [path, parent, ...rest]);
       if (parent != null || Module._cache[request]?.loaded !== false) {
-        return find();
+        return find(request);
       }
-      try {
-        const path = find();
-        // Another path is from a patch of the program.
-        return path === realpathSync(request) ? request : path;
-      } catch {
+      if (!isFile(request)) {
+        // The source is from a hook.
         return request;
       }
+      const path = find(request);
+      if (path === request) {
+        return request;
+      }
+      // Node.js can return an earlier target of a link. Another path is from a patch of the program.
+      const target = realpathSync(request);
+      return path === target || find(target) === target ? request : path;
     }
   );
 }
@@ -142,7 +159,8 @@ export function withLoader(load) {
  */
 export function adaptRegister(register) {
   return (specifier, parentURL, options) => {
-    if (parentURL != null && typeof parentURL === "object" && !(parentURL instanceof URL)) {
+    // As in Node.js: the program can have replaced the global `URL`.
+    if (parentURL != null && typeof parentURL === "object" && !("href" in parentURL)) {
       options = parentURL;
       parentURL = options.parentURL;
     }
@@ -171,7 +189,10 @@ export function adaptResolve(resolve) {
       return resolveHookModule(resolve, specifier, context, nextResolve);
     }
     if (parentURL?.startsWith(ADAPTER)) {
-      const found = hookModules.get(specifier);
+      const found =
+        specifier === "./compiled-file.mjs"
+          ? { url: import.meta.url, format: "module" }
+          : hookModules.get(specifier);
       return found ? { ...found, shortCircuit: true } : nextResolve(specifier, context);
     }
     return resolve(specifier, context, nextResolve);
@@ -190,11 +211,9 @@ async function resolveHookModule(resolve, ...[specifier, context, nextResolve]) 
     return found;
   }
   hookModules.set(found.url, found);
-  return {
-    ...found,
-    url: `${ADAPTER}?hook=${encodeURIComponent(found.url)}`,
-    format: "module",
-  };
+  const url = new URL(ADAPTER);
+  url.searchParams.set("hook", found.url);
+  return { ...found, url: url.href, format: "module" };
 }
 
 /**

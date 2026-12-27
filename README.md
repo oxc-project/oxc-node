@@ -485,7 +485,10 @@ CommonJS code read first fails with `ERR_INTERNAL_ASSERTION`.
 Node.js runs the last hook of `module.registerHooks()` first. A `resolve` hook that your
 program registers before `@oxc-node/core/register` gets the URL that oxc-node found, so
 register it after that import. Register a `load` hook that returns TypeScript before the
-import. oxc-node compiles its source until the hooks move to the other thread.
+import. oxc-node compiles its source until the hooks move to the other thread. On the
+releases that always use that thread, a `load` hook from before the import gets the format
+`commonjs-sync` for a file that oxc-node compiles to CommonJS. `tsx` does not know this
+format, so import it after oxc-node there.
 
 ### Decorators
 
