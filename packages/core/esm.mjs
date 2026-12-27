@@ -1,23 +1,27 @@
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
-import { isMainThread, MessageChannel } from "node:worker_threads";
 
 import { adaptResolve, installOnHookThread, withLoader } from "./compiled-file.mjs";
-import {
+import { reportLoads, withFlush } from "./watch-report.mjs";
+
+// Faster than `import`: see `register.mjs`.
+const require = createRequire(import.meta.url);
+const { pathToFileURL } = require("node:url");
+const { isMainThread, MessageChannel } = require("node:worker_threads");
+/** @type {typeof import("./index.js")} */
+const {
   createLastResolve,
   createResolve,
   enableWatchReport,
+  helperTag,
   initTracing,
   initializeLoader,
-  load as oxcLoad,
+  load: oxcLoad,
   setImportGlob,
   setTransformDeps,
   setTsconfigPath,
   takeWatchDependencies,
   takeWatchGlobs,
-} from "./index.js";
-import { reportLoads, withFlush } from "./watch-report.mjs";
+} = require("./index.js");
 
 initTracing();
 
@@ -42,15 +46,8 @@ if (!isMainThread) {
 // be transformed on one thread and have its helpers resolved on the other.
 const HELPER_SPECIFIER_PREFIX = "@oxc-node/core/helpers/";
 const HELPER_TAGGED_PREFIX = "@oxc-node/core@";
-const HELPER_TAG =
-  "c" +
-  createHash("sha256")
-    .update(new URL(".", import.meta.url).href)
-    .digest("hex")
-    .slice(0, 12);
+const HELPER_TAG = helperTag(new URL(".", import.meta.url).href);
 const HELPER_MODULE_NAME = `${HELPER_TAGGED_PREFIX}${HELPER_TAG}`;
-
-const requireHelper = createRequire(import.meta.url);
 
 // Each copy's resolver lives in a realm-wide registry keyed by its tag. Tagged
 // specifiers take exactly their owner's resolver; untagged ones — emitted by older
@@ -63,7 +60,7 @@ const helperPaths = new Map();
 helperResolvers[HELPER_TAG] = (subpath) => {
   let path = helperPaths.get(subpath);
   if (path === undefined) {
-    path = requireHelper.resolve(`@oxc-node/core/${subpath}`);
+    path = require.resolve(`@oxc-node/core/${subpath}`);
     helperPaths.set(subpath, path);
   }
   return path;

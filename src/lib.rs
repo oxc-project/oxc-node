@@ -4,7 +4,9 @@ use std::{
     collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
-    fs, io, iter, mem,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io, iter, mem,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock, PoisonError,
@@ -1452,6 +1454,16 @@ fn first_preload_is(names: &[String], node_options: Option<&str>, exec_argv: &[S
         *first = first.or(value);
     }
     required.or(imported).is_some_and(|first| names.iter().any(|name| name == first))
+}
+
+/// The tag that a copy of the loader puts in the helper imports that it emits, such as `c0123` in
+/// `@oxc-node/core@c0123/helpers/decorate`. It tells the copies in one process apart by their
+/// `directory`, and is the same on each thread.
+#[cfg_attr(feature = "napi", napi)]
+pub fn helper_tag(directory: String) -> String {
+    let mut hasher = DefaultHasher::new();
+    directory.hash(&mut hasher);
+    format!("c{:016x}", hasher.finish())
 }
 
 /// Whether one of `names` is the first module that Node.js preloads in this process, so that no
