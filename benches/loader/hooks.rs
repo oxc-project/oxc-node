@@ -68,7 +68,7 @@ impl Loader {
             let conditions = ["node", "import", "module-sync", "node-addons"];
             let context = ResolveContext {
                 conditions: conditions.map(str::to_owned).into(),
-                import_attributes: HashMap::new(),
+                import_attributes: Either::A(HashMap::new()),
                 parent_url: import.parent.clone(),
             };
             let options = OxcResolveOptions { get_current_directory: None };
