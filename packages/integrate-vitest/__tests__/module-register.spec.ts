@@ -257,3 +257,19 @@ test("TypeScript hooks of `module.register()` use the config of the thread that 
     "too late\napp app\n",
   );
 });
+
+test("`mock.module()` of `node:test` mocks a TypeScript file and a built-in module", () => {
+  const root = project({
+    "package.json": JSON.stringify({ type: "module" }),
+    "value.ts": 'export const value: string = "real";\n',
+    "main.ts":
+      'import { mock } from "node:test";\n' +
+      'mock.module("./value.ts", { namedExports: { value: "mock" } });\n' +
+      'mock.module("node:os", { namedExports: { hostname: () => "mock-host" } });\n' +
+      'const { value } = await import("./value.ts");\n' +
+      'const { hostname } = await import("node:os");\n' +
+      "console.log(value, hostname());\n",
+  });
+  const args = [...REGISTER, "--experimental-test-module-mocks", "./main.ts"];
+  expect(run(root, args)).toBe("mock mock-host\n");
+});

@@ -204,8 +204,11 @@ export interface RequireOutput {
 export interface ResolveContext {
   /** Export conditions of the relevant `package.json` */
   conditions: Array<string>
-  /** An object whose key-value pairs represent the assertions for the module to import */
-  importAttributes: Record<string, string>
+  /**
+   * An object whose key-value pairs represent the assertions for the module to import.
+   * `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+   */
+  importAttributes: Record<string, string> | null
   parentURL?: string
 }
 
@@ -309,9 +312,9 @@ export declare function transformsDep(path: string): boolean
  * aliases it resolved as an ES module (#905).
  *
  * The config is the one [`create_resolve`] applies to `parent`
- * ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
- * bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
- * read when this is the loader context's first resolution.
+ * ([`TsconfigSource::for_importer`]), and as there, nothing maps a relative request or a
+ * request from inside `node_modules`, and `"*"` or `"/*"` also maps an absolute path.
+ * `cwd` is only read when this is the loader context's first resolution.
  */
 export declare function tsconfigPathCandidates(cwd: string, parent: string, specifier: string): Array<string>
 

@@ -172,6 +172,15 @@ function resolveHelperRequest(request, parent, isMain, options) {
   }
   return undefined;
 }
+// Node.js runs the hooks from the last one registered to the first, and then its own resolution.
+// No hook is older than these when this module is the first preload, so none has to see the file
+// that oxc-node found, and `resolveFilename` is Node.js' own function. A worker can run preloads of
+// its parent that `isFirstPreload` does not see. The bare name can be another copy.
+const runsLast =
+  workerThreads.isMainThread &&
+  Object.keys(helperResolvers).length === 1 &&
+  isFirstPreload([import.meta.url, "@oxc-node/core/register"]);
+
 Module._resolveFilename = createResolveFilename(resolveFilename, {
   createResolve,
   resolveHelper: resolveHelperRequest,
@@ -179,6 +188,7 @@ Module._resolveFilename = createResolveFilename(resolveFilename, {
   transformsDep,
   tsconfigPathCandidates,
   watch,
+  wrapsNode: runsLast,
 });
 
 if (typeof setSourceMapsSupport === "function") {
@@ -299,12 +309,13 @@ if (util.getCallSites && (!earlierCjsHandler || earlierCjsHandler[CJS_HANDLER]))
  * The discriminator is `importAttributes`, the field that decides whether the native
  * hooks can run at all: `createResolve` and `load` both take it as a required property
  * and reject a context without it. A CommonJS context never carries it, an ESM context
- * always does — even when empty. `conditions` cannot be used for this: `--conditions`
+ * always does — even when empty, or null from `mock.module()` of `node:test` on older
+ * releases. `conditions` cannot be used for this: `--conditions`
  * appends its values to *every* request, so `--conditions=require` would send imports
  * down the CommonJS path (`ERR_MODULE_NOT_FOUND` for an extensionless specifier) and
  * `--conditions=import` would send `require()` down the ESM one.
  *
- * @param {{ importAttributes?: Record<string, string> } | undefined} context
+ * @param {{ importAttributes?: Record<string, string> | null } | undefined} context
  * @returns {boolean}
  */
 function isCommonJsRequire(context) {
@@ -341,14 +352,6 @@ function callBinding(next, call) {
   }
 }
 
-// Node.js runs the hooks from the last one registered to the first, and then its own resolution.
-// No hook is older than these when this module is the first preload, so none has to see the file
-// that oxc-node found. A worker can run preloads of its parent that `isFirstPreload` does not see.
-// The bare name can be another copy.
-const runsLast =
-  workerThreads.isMainThread &&
-  Object.keys(helperResolvers).length === 1 &&
-  isFirstPreload([import.meta.url, "@oxc-node/core/register"]);
 const oxcResolve = runsLast ? createLastResolve : createResolve;
 
 /**
