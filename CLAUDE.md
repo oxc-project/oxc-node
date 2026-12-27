@@ -6,6 +6,7 @@ Build, test, lint and format commands, as defined in `justfile`, `package.json` 
 - Run the integration tests: `vp run test`
 - Build and then test in one step: `just ready`
 - Run the Rust tests: `cargo test --all-features`
+- Run the Rust benchmarks: `cargo bench` (CI counts their instructions instead, in `.github/workflows/benchmark.yml`)
 - Lint JavaScript and TypeScript: `vp run lint`
 - Lint Rust with warnings denied: `cargo clippy --all-targets --all-features -- -D warnings`
 - Format JavaScript, TypeScript and Rust: `vp run fmt`
