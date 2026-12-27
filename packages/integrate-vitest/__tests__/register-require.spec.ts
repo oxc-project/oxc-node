@@ -79,4 +79,25 @@ describe.runIf(requireEsm)("require('@oxc-node/core/register')", () => {
       expect(result.stdout).toContain("answer: 42");
     },
   );
+
+  // An object with a finalizer can crash a worker thread that ends (nodejs/node#68402).
+  test("the hook gets its results as plain objects", () => {
+    const root = fixture(`const { OxcTransformer } = require("@oxc-node/core");
+const results = [];
+const { constructor, ...methods } = Object.getOwnPropertyDescriptors(OxcTransformer.prototype);
+for (const [name, { value: method }] of Object.entries(methods)) {
+  OxcTransformer.prototype[name] = function (...args) {
+    const result = method.apply(this, args);
+    results.push(result);
+    return result;
+  };
+}
+require("@oxc-node/core/register");
+require("./lib.ts");
+console.log(results.map((result) => Object.getPrototypeOf(result) === Object.prototype));
+`);
+    const result = run(root);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout.trim()).toBe("[ true ]");
+  });
 });
