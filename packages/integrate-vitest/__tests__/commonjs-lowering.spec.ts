@@ -915,20 +915,66 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("lib\n");
   });
 
-  test("runs the source of a hook for a missing `.js` file beside a `.ts` file", () => {
+  test.each([
+    ["a missing `.js` file beside a `.ts` file", "lib.js"],
+    ["a folder whose `main` file is missing", "folder"],
+  ])("runs the source of a hook for %s", (_, name) => {
+    const root = fixture({
+      "hooks.mjs":
+        'import { registerHooks } from "node:module";\n' +
+        `const { href } = new URL("${name}", import.meta.url);\nregisterHooks({\n` +
+        "  resolve: (specifier, context, nextResolve) =>\n" +
+        '    specifier === "lib"\n' +
+        '      ? { url: href, format: "commonjs", shortCircuit: true }\n' +
+        "      : nextResolve(specifier, context),\n" +
+        "  load: (url, context, nextLoad) =>\n" +
+        '    nextLoad(url === href ? new URL("lib.ts", import.meta.url).href : url, context),\n});\n',
+      "folder/package.json": '{ "type": "commonjs", "main": "missing.js" }\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import { lib } from "lib";\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./hooks.mjs")).toBe("lib\n");
+  });
+
+  test("runs the new file of a link that changed its target", () => {
     const root = fixture({
       "hooks.mjs":
         'import { registerHooks } from "node:module";\nregisterHooks({\n' +
         "  resolve: (specifier, context, nextResolve) =>\n" +
-        '    specifier === "./lib.js"\n' +
-        '      ? { url: new URL("lib.js", import.meta.url).href, format: "commonjs", shortCircuit: true }\n' +
-        "      : nextResolve(specifier, context),\n" +
-        '  load: (url, context, nextLoad) => nextLoad(url.replace("/lib.js", "/lib.ts"), context),\n});\n',
-      "lib.ts": 'export const lib: string = "lib";\n',
-      "main.mts": 'import { lib } from "./lib.js";\nconsole.log(lib);\n',
+        '    specifier.startsWith("./link/")\n' +
+        '      ? { url: new URL(specifier, context.parentURL).href, format: "commonjs", shortCircuit: true }\n' +
+        "      : nextResolve(specifier, context),\n});\n",
+      "one/lib.ts": 'export const lib: string = "one";\n',
+      "two/lib.ts": 'export const lib: string = "two";\n',
+      "main.mts":
+        'import { rmSync, symlinkSync } from "node:fs";\nimport { createRequire } from "node:module";\n' +
+        'import { join } from "node:path";\n' +
+        "const { cache } = createRequire(import.meta.url);\n" +
+        "for (const name of [`one`, `two`]) {\n" +
+        "  const target = join(import.meta.dirname, name);\n" +
+        '  const link = join(import.meta.dirname, "link");\n' +
+        "  rmSync(link, { force: true, recursive: true });\n" +
+        '  symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");\n' +
+        "  console.log((await import(`./link/lib.ts?${name}`)).lib);\n" +
+        '  delete cache[join(link, "lib.ts")];\n}\n',
     });
     const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
-    expect(run(root, "./main.mts", args, {}, "./hooks.mjs")).toBe("lib\n");
+    expect(run(root, "./main.mts", args, {}, "./hooks.mjs")).toBe("one\ntwo\n");
+  });
+
+  test("runs the file that a preload finds with a patched `Module._findPath`", () => {
+    const root = fixture({
+      "preload.cjs":
+        'const { Module } = require("node:module");\nconst { _findPath } = Module;\n' +
+        "Module._findPath = (...args) => {\n  const path = _findPath(...args);\n" +
+        '  return path && path.replace("config.js", "config.ts");\n};\n',
+      "config.js": 'console.log("run config.js");\n',
+      "config.ts": 'const name: string = "config.ts";\nconsole.log("run", name);\n',
+      "main.mjs": 'import "./config.js";\n',
+    });
+    const args = ["--no-warnings", "--require", "./preload.cjs"];
+    expect(run(root, "./main.mjs", args)).toBe("run config.ts\n");
   });
 
   test("keeps the error of a preload that hides a file from the CommonJS loader", () => {

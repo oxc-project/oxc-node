@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from "node:fs";
 import { Module, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -67,6 +68,18 @@ function hasPath(url) {
 }
 
 /**
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Has the CommonJS loader keep the path of a file that it runs for an ES module. It resolves that
  * path again, and for a symbolic link, or a file that is not on the disk, it would not find the
  * module. Such a path is from a `resolve` hook or from `--preserve-symlinks-main`.
@@ -78,18 +91,22 @@ function hasPath(url) {
 export function keepPath(resolveFilename) {
   return /** @type {ResolveFilename} */ (
     function (request, parent, ...rest) {
-      const find = () => Reflect.apply(resolveFilename, this, [request, parent, ...rest]);
+      /** @param {string} path */
+      const find = (path) => Reflect.apply(resolveFilename, this, [path, parent, ...rest]);
       if (parent != null || Module._cache[request]?.loaded !== false) {
-        return find();
+        return find(request);
       }
-      // Node.js keeps the result of this function for the call of `find`.
-      const found = Module._findPath(request, [], rest[0]);
-      if (!found) {
+      if (!isFile(request)) {
+        // The source is from a hook.
         return request;
       }
-      const path = find();
-      // Another path is from a patch of the program.
-      return path === found ? request : path;
+      const path = find(request);
+      if (path === request) {
+        return request;
+      }
+      // Node.js can return an earlier target of a link. Another path is from a patch of the program.
+      const target = realpathSync(request);
+      return path === target || find(target) === target ? request : path;
     }
   );
 }
