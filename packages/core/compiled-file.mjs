@@ -1,6 +1,9 @@
-import { realpathSync, statSync } from "node:fs";
-import { Module, syncBuiltinESMExports } from "node:module";
-import { fileURLToPath } from "node:url";
+import { createRequire, Module, syncBuiltinESMExports } from "node:module";
+
+// Faster than `import`: see `register.mjs`.
+const require = createRequire(import.meta.url);
+const { realpathSync, statSync } = require("node:fs");
+const { fileURLToPath } = require("node:url");
 
 // Node.js runs the CommonJS source of an asynchronous `load` hook outside its CommonJS loader,
 // with a `require()` that has defects until 24.18 and 26.2: it runs the TypeScript text on the

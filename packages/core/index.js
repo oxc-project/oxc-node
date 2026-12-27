@@ -907,6 +907,7 @@ module.exports.freezeTsconfig = nativeBinding.freezeTsconfig
 module.exports.getImportGlob = nativeBinding.getImportGlob
 module.exports.getTransformDeps = nativeBinding.getTransformDeps
 module.exports.getTsconfigPath = nativeBinding.getTsconfigPath
+module.exports.helperTag = nativeBinding.helperTag
 module.exports.initializeLoader = nativeBinding.initializeLoader
 module.exports.initTracing = nativeBinding.initTracing
 module.exports.isFirstPreload = nativeBinding.isFirstPreload

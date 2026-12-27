@@ -10,13 +10,16 @@
 // binding (issue #871). It loads no binding: `take` is the caller's
 // `takeWatchDependencies`, and `takeGlobs` its `takeWatchGlobs`. The protocol is
 // in the README, "Embedding the watcher".
-import { randomUUID } from "node:crypto";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { Module } from "node:module";
-import { tmpdir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { isMainThread, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+import { createRequire, Module } from "node:module";
+
+// Faster than `import`, for which Node.js makes an ES module of each built-in module. Node.js
+// before 20.16 and 22.3 has no `getBuiltinModule`, and a copy of this file bundled to CommonJS has
+// no `import.meta.url`.
+const builtin = process.getBuiltinModule?.bind(process) ?? createRequire(import.meta.url);
+const { existsSync, rmSync, writeFileSync } = builtin("node:fs");
+const { isAbsolute, resolve } = builtin("node:path");
+const { fileURLToPath, pathToFileURL } = builtin("node:url");
+const { isMainThread, MessageChannel, receiveMessageOnPort } = builtin("node:worker_threads");
 
 const WATCH_CHANNEL = "@oxc-node/core:watch-deps";
 
@@ -65,6 +68,8 @@ function toFile(globs) {
   if (Buffer.byteLength(json) <= MAX_GLOB_BYTES) {
     return undefined;
   }
+  const { randomUUID } = builtin("node:crypto");
+  const { tmpdir } = builtin("node:os");
   const file = resolve(tmpdir(), `oxnode-globs-${randomUUID()}.json`);
   try {
     writeFileSync(file, json, { flag: "wx", mode: 0o600 });
