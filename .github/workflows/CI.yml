@@ -543,6 +543,12 @@ jobs:
           - {
               host: ubuntu-latest,
               target: wasm32-wasip1-threads,
+              node: "24.17",
+              transform_all: "false",
+            }
+          - {
+              host: ubuntu-latest,
+              target: wasm32-wasip1-threads,
               node: "24",
               transform_all: "false",
             }
