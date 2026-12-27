@@ -968,7 +968,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1 1 1\n");
   });
 
-  // More code before that of a file makes a coverage report without source maps wrong.
+  // More code before that of a file moves the lines of a coverage report without source maps.
   test.skipIf(!REPLACES_REQUIRE)("replaces `require()` only where a file uses it", () => {
     const root = fixture({
       "hooks.mjs":
@@ -1109,6 +1109,82 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "console.log((await import(url)).default);\n",
     });
     expect(run(root, "./main.mts", ["--no-warnings"])).toBe("hello\n");
+  });
+
+  test("gives the error of a file that failed to each importer", () => {
+    const root = fixture({
+      "config.ts":
+        'import { basename } from "node:path";\nexport const name: string = basename("a/config");\n' +
+        'if (name) throw new Error("config failed");\nexport const last: number = 1;\n',
+      "user.ts":
+        'import { last, name } from "./config";\nconsole.log("run user", name, last);\nexport {};\n',
+      "first.ts":
+        'import { basename } from "node:path";\nexport const first = basename("a/first");\n' +
+        "(async () => {\n  await null;\n" +
+        '  try { console.log(require("./config")); } catch (error: any) { console.log(error.message); }\n})();\n',
+      "graph.mts": 'import "./first.ts";\nimport "./config.ts";\n',
+      "parallel.mts":
+        'const files = await Promise.allSettled([import("./config.ts"), import("./user.ts")]);\n' +
+        "for (const file of files) console.log((file as PromiseRejectedResult).reason?.message);\n",
+      "main.mts":
+        'await import("./graph.mts").catch((error) => console.log("graph:", error.message));\n',
+    });
+    expect(run(root, "./parallel.mts", ["--no-warnings"])).toBe("config failed\nconfig failed\n");
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe(
+      "config failed\ngraph: config failed\n",
+    );
+  });
+
+  // Node.js warns about a name that a running file does not export yet, with a prototype.
+  test("does not warn about a missing name after a file in a cycle ran", () => {
+    const root = fixture({
+      "a.ts":
+        'import { basename } from "node:path";\nmodule.exports = { name: basename("x/a") };\nrequire("./b");\n',
+      "b.ts": 'import a from "./a";\nexport const name: string = (a as any).name;\n',
+      "main.mts":
+        'import a from "./a.ts";\n' +
+        "console.log((a as any).name, (a as any).missing, Object.getPrototypeOf(a) === Object.prototype);\n",
+    });
+    const result = spawnSync(
+      process.execPath,
+      ["--import", "@oxc-node/core/register", "./main.mts"],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(result.stdout).toBe("a undefined true\n");
+    expect(result.stderr).not.toContain("circular dependency");
+  });
+
+  test("resolves the file that `require()` loads in a `.js` file", () => {
+    const root = fixture(
+      {
+        "lib.ts": 'export const lib: string = "ts";\n',
+        "lib.js": 'exports.lib = "js";\n',
+        "main.js":
+          'import { lib } from "./lib";\nimport { basename } from "node:path";\n' +
+          'console.log(lib, basename(require.resolve("./lib")));\n',
+      },
+      { ...NODENEXT, allowJs: true },
+    );
+    expect(run(root, "./main.js", ["--no-warnings"])).toBe("ts lib.ts\n");
+  });
+
+  test("adds no function and no branch to a coverage report", () => {
+    const root = fixture({
+      "zero.ts": "export const zero = 0;\n",
+      "lib.ts":
+        'import { zero } from "./zero";\nexport function add(a: number, b: number): number {\n  return a + b + zero;\n}\n',
+      "main.test.ts":
+        'import assert from "node:assert";\nimport test from "node:test";\n' +
+        'test("adds", async () => {\n  const { add } = await import("./lib");\n  assert.equal(add(1, 2), 3);\n});\n',
+    });
+    const coverage = ["--experimental-test-coverage", "--test-coverage-include=lib.ts"];
+    const output = run(root, "./main.test.ts", [
+      "--test",
+      ...coverage,
+      "--test-reporter=lcov",
+      "--test-coverage-branches=100",
+    ]);
+    expect(output.match(/^(?:FNF|BRF|BRH):.*$/gm)).toEqual(["FNF:1", "BRF:2", "BRH:2"]);
   });
 
   test("loads such a file again after an error and after a delete", () => {

@@ -3413,6 +3413,7 @@ fn transform_program<'a>(
     }
 
     let esm = matches!(module_target, Some(Module::Esm));
+    let mut replaces_require = false;
     if let Some(runner) = module_runner.as_deref_mut() {
         runner.esm = esm;
         // Read before the runner transform, whose imports are awaits of their own.
@@ -3427,7 +3428,7 @@ fn transform_program<'a>(
             drop_import_awaits(allocator, program);
         }
         if runner.commonjs {
-            lower_runner_to_commonjs(allocator, program, runner.load_hook);
+            replaces_require = lower_runner_to_commonjs(allocator, program, runner.load_hook);
         }
     }
 
@@ -3435,7 +3436,7 @@ fn transform_program<'a>(
     // [`retain_lines`] cannot join a comment's lines, so one that takes more lines in the
     // output than the source had room for would push the code after it down.
     let print_comments = module_runner.is_none();
-    let CodegenReturn { code, map, .. } = Codegen::new()
+    let CodegenReturn { mut code, map, .. } = Codegen::new()
         .with_options(CodegenOptions {
             comments: CommentOptions {
                 normal: print_comments,
@@ -3447,6 +3448,14 @@ fn transform_program<'a>(
         })
         .build(program);
     let map = map.map(|source_map| source_map.into_owned());
+    // Here, and not in the AST, because the generated code of a block has an indent. The source
+    // map has no positions in the line of [`ORDINARY_REQUIRE`], and nothing follows the end.
+    if replaces_require {
+        let line = code.find("module._compile?.(").expect("the file starts with it");
+        let end = line + code[line..].find('\n').expect("the file has more code");
+        code.insert_str(end, " try {");
+        code.push_str(END_ORDINARY_REQUIRE);
+    }
     if module_runner.is_some() {
         let (code, map) = retain_lines(code, map, esm);
         return Ok(Output { code, map });
@@ -3614,29 +3623,45 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
 
 /// Gives a file that the load hook compiles to CommonJS the ordinary `require()`, in place of the
-/// one of [`REQUIRE_READS_DISK`], the only one without a `cache`. The hook has to return the
-/// source, from which `cjs-module-lexer` reads the named exports.
+/// one of [`REQUIRE_READS_DISK`]. The hook has to return the source, from which
+/// `cjs-module-lexer` reads the named exports.
+///
+/// Node.js makes that `require()` for each code that a module compiles. The code is a string, so
+/// a coverage report does not count its functions and branches as those of the file.
 ///
 /// Node.js marks a file that its ES module loader runs, and the CommonJS loader runs a file with
-/// the mark again. Without the mark, it gives the `exports` of a file that still runs, and also of
-/// one that failed. So this takes the mark away while the file runs.
+/// the mark again. Without the mark, it gives the `exports` of the file so far. So this takes the
+/// mark away while the file runs, and [`END_ORDINARY_REQUIRE`] puts it back.
 ///
 /// Without [`initialize_loader`], a file keeps the `require()` of Node.js, which gets the files
 /// from the load hook: the ordinary one would not compile them.
 ///
-/// The file can declare any name but those in [`COMMONJS_RESERVED`].
-const ORDINARY_REQUIRE: &str = "require = ((mark) => {
-  if (require.cache || !module[mark]) return require;
-  module[mark] = false;
-  (async () => {
-    await null;
-    module[mark] = true;
-  })();
-  return Object.assign(function require(id) {
-    return module.require(id);
-  }, module.constructor.createRequire(module.filename));
-})(Object.getOwnPropertySymbols(module).find((key) => key.description === \"kIsCachedByESMLoader\"));
-";
+/// Another loader can run the source with a `module` of its own, which has no `_compile()`. The
+/// file can declare any name but those in [`COMMONJS_RESERVED`].
+const ORDINARY_REQUIRE: &str = concat!(
+    "({ require } = Object.assign({ require }, module._compile?.(\"",
+    "for (const key of Object.getOwnPropertySymbols(module)) ",
+    "if (key.description === 'kIsCachedByESMLoader' && module[key]) module[key] = null; ",
+    "return { require };",
+    "\", \"\")));\n",
+);
+
+/// Follows the code of a file that starts with [`ORDINARY_REQUIRE`], also when the file throws:
+/// the next request has to run a file that failed again.
+///
+/// After a request for the running file, the prototype of its `exports` can be the proxy with
+/// which Node.js warns about a name that is not there yet. Node.js removes it only from a file
+/// that the CommonJS loader started.
+const END_ORDINARY_REQUIRE: &str = concat!(
+    "\n} finally {\n  module._compile?.(\"",
+    "for (const key of Object.getOwnPropertySymbols(module)) ",
+    "if (key.description === 'kIsCachedByESMLoader') module[key] ??= true; ",
+    "const value = Object(module.exports), prototype = Object.getPrototypeOf(value); ",
+    "if (prototype && prototype !== Object.prototype && value === module.exports) { ",
+    "const isProxy = globalThis.process?.getBuiltinModule?.('util').types.isProxy; ",
+    "if (isProxy?.(prototype) && !isProxy(value)) Reflect.setPrototypeOf(value, Object.prototype); }",
+    "\", \"\");\n}",
+);
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -3892,11 +3917,13 @@ fn top_level_bindings<'s>(statement: &'s Statement<'_>) -> (Vec<&'s str>, bool) 
 ///
 /// Runs after the runner transform has hoisted the imports and exports and dropped the
 /// imports' awaits. The caller has ruled out `import.meta` and top-level await.
+///
+/// Returns whether the program starts with [`ORDINARY_REQUIRE`].
 fn lower_runner_to_commonjs<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     load_hook: bool,
-) {
+) -> bool {
     struct Rewrite<'b, 'a> {
         ast: &'b AstBuilder<'a>,
     }
@@ -4284,12 +4311,26 @@ fn lower_runner_to_commonjs<'a>(
     prelude.insert_str(helpers_start, &helpers);
     let requires = replacements.values().any(|replacement| replacement.contains("require("))
         || scoping.root_unresolved_references().contains_key(&Ident::from("require"));
-    if load_hook
+    let replaces_require = load_hook
         && requires
         && REQUIRE_READS_DISK.load(Ordering::Relaxed)
-        && loader_context().compiles_required_files.load(Ordering::Relaxed)
-    {
+        && loader_context().compiles_required_files.load(Ordering::Relaxed);
+    if replaces_require {
         prelude.insert_str(helpers_start, ORDINARY_REQUIRE);
+        // `cjs-module-lexer` finds such a call only outside a block. These have no effect, and a
+        // call that does not run would be a branch in a coverage report.
+        let mut stars: Vec<_> = replacements
+            .iter()
+            .filter(|(_, replacement)| replacement.starts_with("__exportStar(require("))
+            .collect();
+        if !stars.is_empty() {
+            stars.sort_unstable();
+            let mut calls =
+                String::from("var __importStar = require, __exportStar = require = Object;\n");
+            calls.extend(stars.into_iter().map(|(_, call)| call.as_str()));
+            calls.push_str("require = __importStar;\n");
+            prelude.insert_str(helpers_start, &calls);
+        }
     }
 
     let (directives, prelude) = parse_generated(&ast, &prelude);
@@ -4338,6 +4379,7 @@ fn lower_runner_to_commonjs<'a>(
         RenameDefault { name: allocator.alloc_str(default_name) }.visit_program(program);
     }
     Rewrite { ast: &ast }.visit_program(program);
+    replaces_require
 }
 
 const SSR_EXPORT_DEFAULT: &str = "__vite_ssr_export_default__";

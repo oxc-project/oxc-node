@@ -591,9 +591,8 @@ imports, such as `__vite_ssr_import_0__`.
 
 Importing an ES module — an `.mts` or `.mjs` file, or a `"type": "module"`
 package — from the compiled file is `require()` of an ES module. Node.js loads the
-entry point, test files and files an ES module imports through the module hooks,
-together with the compiled files they `require()`, and `require()` of an ES module
-from a file loaded that way needs
+entry point, test files and files an ES module imports through the module hooks, and
+`require()` of an ES module from a file loaded that way needs
 [nodejs/node#59679](https://github.com/nodejs/node/pull/59679), which the 22.x line
 has from 22.22.3. Earlier releases fail with `TypeError: Cannot read properties of
 undefined (reading 'exports')`.
@@ -606,6 +605,10 @@ with the others, for example `Promise.all()` over the routes of
 and later 24.x releases, and from 26.2, you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks)
 instead. Node.js 26.14 loads most ES modules synchronously
 ([nodejs/node#62530](https://github.com/nodejs/node/pull/62530)), so this is rare there.
+
+On Node.js before 24.18, 25.x, 26.0 and 26.1, the hooks that your program registers with
+`module.register()` do not get the files that a compiled file requires. The hooks of
+`module.registerHooks()` do.
 
 ### Dependencies
 
