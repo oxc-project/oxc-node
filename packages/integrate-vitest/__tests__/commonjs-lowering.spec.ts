@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 import { SYNC_HOOKS } from "./helpers/watch.js";
@@ -2093,6 +2093,23 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, entry)).toContain("runs: 1\n");
   });
 
+  // The flags keep the path of the link, and with it the package.
+  test.skipIf(process.platform === "win32").each([
+    ["--preserve-symlinks", "./app/main.ts"],
+    ["--preserve-symlinks-main", "./app/link.ts"],
+  ])("runs a linked file in the format of the link with `%s`", (flag, entry) => {
+    const root = fixture({
+      "shared/package.json": '{ "type": "module" }',
+      "shared/src/setup.ts": 'const name: string = "setup";\nconsole.log("ran", name);\n',
+      "app/package.json": "{}",
+      "app/main.ts": 'import "./link.ts";\n',
+    });
+    symlinkSync("../shared/src/setup.ts", join(root, "app/link.ts"));
+    // Not through the link of the fixture, from where the WASI binding cannot be found.
+    const register = pathToFileURL(join(CORE, "register.mjs")).href;
+    expect(run(root, entry, [flag], {}, register)).toContain("ran setup\n");
+  });
+
   // Node.js takes the format of such a file from the nearest `package.json`.
   test("keeps the CommonJS files of an ES module package when it compiles dependencies", () => {
     const root = fixture({
@@ -2106,6 +2123,43 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "});\n",
     });
     expect(run(root, "./main.cts", undefined, { OXC_TRANSFORM_ALL: "1" })).toContain("runs: 1\n");
+  });
+
+  test("takes the format of a compiled dependency from that file, not from a `.ts` beside it", () => {
+    const root = fixture({
+      "node_modules/dual/package.json": '{ "type": "module" }',
+      "node_modules/dual/cjs/package.json": '{ "type": "commonjs" }',
+      "node_modules/dual/cjs/setup.jsx": 'console.log("ran setup");\n',
+      "node_modules/dual/cjs/setup.ts": 'throw new Error("the other file");\n',
+      "main.mts": 'import "./node_modules/dual/cjs/setup.jsx";\n',
+    });
+    expect(run(root, "./main.mts", undefined, { OXC_TRANSFORM_ALL: "1" })).toContain("ran setup\n");
+  });
+
+  test.each([
+    ["legacy.es6", 'exports.name = "legacy";\n'],
+    ["legacy.js", 'if (false) {\n  function exports() {}\n}\nexports.name = "legacy";\n'],
+  ])("keeps `exports` in %s of an ES module package", (file, legacy) => {
+    const root = fixture({
+      "esm/package.json": '{ "type": "module" }',
+      [`esm/${file}`]: legacy,
+      "main.cts": `console.log("name:", require("./esm/${file}").name);\n`,
+    });
+    expect(run(root, "./main.cts")).toContain("name: legacy\n");
+  });
+
+  test("keeps the top-level `this` in the decorator of a parameter", () => {
+    const root = fixture(
+      {
+        "esm/package.json": '{ "type": "module" }',
+        "esm/legacy.ts":
+          'const inject = (target: any) => () => {\n  target.name = "legacy";\n};\n' +
+          "class Service {\n  constructor(@inject(this) value: unknown) {}\n}\n",
+        "main.cts": 'console.log("name:", require("./esm/legacy").name);\n',
+      },
+      { ...NODENEXT, experimentalDecorators: true },
+    );
+    expect(run(root, "./main.cts")).toContain("name: legacy\n");
   });
 
   // `import()` runs these files as ES modules, so `require()` has to do the same.
@@ -2154,6 +2208,10 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       ["module.exports", 'module.exports = { name: "legacy" };\n'],
       ["export =", 'const legacy = { name: "legacy" };\nexport = legacy;\n'],
       ["a `var` of the same name", 'var exports = exports || {};\nexports.name = "legacy";\n'],
+      [
+        "a `declare` in a namespace",
+        'namespace Legacy {\n  declare const exports: any;\n  exports.name = "legacy";\n}\n',
+      ],
       ["this", '(function (this: any) {\n  this.name = "legacy";\n}).call(this);\n'],
       [
         "this in a computed key",
@@ -2190,7 +2248,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     test("runs once when it names a variable of CommonJS only in a type", () => {
       const root = fixture({
         [config]: source,
-        "esm/setup.ts": `declare const module: any;\ntype Load = typeof require;\n${setup}`,
+        "esm/setup.ts": `declare const module: any;\ntype Load = typeof require;\ntype Root = typeof this;\n${setup}`,
         "main.cts": `require("./esm/setup");\nimport("./esm/setup.ts").then(() => ${report.trim().slice(0, -1)});\n`,
       });
       expect(run(root, "./main.cts")).toContain("runs: 1\n");

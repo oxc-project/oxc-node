@@ -29,8 +29,8 @@ use oxc::{
             FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
             JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
             PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget, Statement, StringLiteral,
-            TSModuleReference, TaggedTemplateExpression, TemplateLiteral, ThisExpression,
-            VariableDeclaration,
+            TSModuleReference, TSTypeQuery, TaggedTemplateExpression, TemplateLiteral,
+            ThisExpression, VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
     },
@@ -2815,7 +2815,8 @@ fn is_module_by_format(
     context.requires_es_modules.load(Ordering::Relaxed)
         && !has_esm_syntax(program, module_record)
         && imports_as_module(&context, path, compiler_options)
-        && if program.source_type.is_module() {
+        // The parser takes an extension that it does not know, such as `.es6`, for a module.
+        && if program.source_type.is_module() && source_type_from_path(path).is_some() {
             parsed_as_esm(program, module_record)
         } else {
             !uses_commonjs_scope(program)
@@ -2839,20 +2840,19 @@ fn imports_as_module(
     if module.is_some_and(is_es_module_setting) {
         return true;
     }
-    let Some((resolver, _)) = context.resolver_and_tsconfig.get() else { return false };
+    let Some((base, _)) = context.resolver_and_tsconfig.get() else { return false };
     let is_dependency = in_node_modules(path);
     let format = if is_dependency && !deps_mode().resolves_format(extension) {
-        package_file_format(context, resolver, path).flatten()
+        package_file_format(context, &path_resolver(base), path).flatten()
     } else {
-        resolve_own(resolver, path)
-            .and_then(|file| declared_format(context, resolver, &file, is_dependency))
+        declared_format(context, base, path, None, is_dependency)
     };
     format == Some("module")
 }
 
 /// Whether the file reads what only the CommonJS wrapper gives it: one of its variables, or
-/// `this` at the top level. A `declare`d variable and a `var` of the same name are the
-/// variable of the wrapper.
+/// `this` at the top level. A `declare`d variable is the one of the wrapper. A `var` of the same
+/// name is too, until the file assigns it, and so is the name of a function in a block.
 fn uses_commonjs_scope(program: &Program<'_>) -> bool {
     /// Finds `this` and `arguments` outside functions.
     struct WrapperFinder(bool);
@@ -2866,12 +2866,20 @@ fn uses_commonjs_scope(program: &Program<'_>) -> bool {
             self.0 |= it.name == "arguments";
         }
 
+        fn visit_ts_type_query(&mut self, _it: &TSTypeQuery<'a>) {}
+
         fn visit_function(&mut self, _it: &oxc::ast::ast::Function<'a>, _flags: ScopeFlags) {}
 
-        // Only the decorators and the computed keys run outside the class.
+        // Only the decorators, also those of parameters, and the computed keys run outside the
+        // class.
         fn visit_class_element(&mut self, it: &ClassElement<'a>) {
             let decorators = match it {
-                ClassElement::MethodDefinition(method) => &method.decorators,
+                ClassElement::MethodDefinition(method) => {
+                    for parameter in &method.value.params.items {
+                        self.visit_decorators(&parameter.decorators);
+                    }
+                    &method.decorators
+                }
                 ClassElement::PropertyDefinition(property) => &property.decorators,
                 ClassElement::AccessorProperty(accessor) => &accessor.decorators,
                 ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => return,
@@ -2888,17 +2896,21 @@ fn uses_commonjs_scope(program: &Program<'_>) -> bool {
     let mut wrapper = WrapperFinder(false);
     wrapper.visit_program(program);
     wrapper.0 || {
+        // A direct `eval` can read each of the others.
+        let is_wrapper_name = |name: &str| {
+            matches!(name, "require" | "module" | "exports" | "__filename" | "__dirname" | "eval")
+        };
         let scoping = SemanticBuilder::new().build(program).semantic.into_scoping();
-        // A direct `eval` can read each of them.
-        ["require", "module", "exports", "__filename", "__dirname", "eval"].iter().any(|&name| {
-            let unresolved = scoping.root_unresolved_references().get(name);
-            unresolved.is_some_and(|references| {
-                references.iter().any(|&id| scoping.get_reference(id).is_value())
-            }) || scoping.get_root_binding(name.into()).is_some_and(|symbol| {
-                let flags = scoping.symbol_flags(symbol);
-                (flags.is_ambient() || flags.is_function_scoped_declaration())
-                    && scoping.get_resolved_references(symbol).any(Reference::is_value)
-            })
+        scoping.root_unresolved_references().iter().any(|(name, references)| {
+            is_wrapper_name(name)
+                && references.iter().any(|&id| scoping.get_reference(id).is_value())
+        }) || scoping.symbol_ids().any(|symbol| {
+            let flags = scoping.symbol_flags(symbol);
+            let hoists = flags.is_function_scoped_declaration() || flags.is_function();
+            is_wrapper_name(scoping.symbol_name(symbol))
+                && (flags.is_ambient()
+                    || hoists && scoping.symbol_scope_id(symbol) == scoping.root_scope_id())
+                && scoping.get_resolved_references(symbol).any(Reference::is_value)
         })
     }
 }
@@ -2918,22 +2930,28 @@ fn resolve_own(resolver: &Resolver, path: &Path) -> Option<Resolution> {
     resolver.resolve(&directory, &specifier).ok()
 }
 
+/// The resolver for a path that a resolution gave. It finds that file and no other: a link stays
+/// one where Node.js keeps its path, as with `--preserve-symlinks`.
+fn path_resolver(base: &Resolver) -> Arc<Resolver> {
+    resolver_for_conditions(base, &[], ExtensionOrder::Exact, false, false)
+}
+
 /// The format that the `type` of the nearest `package.json` gives a file whose extension does not
-/// name one. `found` is the resolution that led to it.
+/// name one. `found` is the resolution that led to it, if there is one.
 fn declared_format(
     context: &LoaderContext,
-    resolver: &Resolver,
-    found: &Resolution,
+    base: &Resolver,
+    path: &Path,
+    found: Option<&Resolution>,
     is_dependency: bool,
 ) -> Option<&'static str> {
-    let path = found.path();
     // Two files of a directory can differ in `node_modules`, by their extension.
     let formats = (!is_dependency).then_some(&context.declared_formats);
     if let Some(format) = formats.and_then(|formats| formats.get(path)) {
         return format;
     }
-    let own = resolve_own(resolver, path);
-    let file = own.as_ref().unwrap_or(found);
+    let own = resolve_own(&path_resolver(base), path);
+    let file = own.as_ref().or(found)?;
     let format = match file.module_type() {
         Some(ModuleType::Module) => Some("module"),
         Some(ModuleType::CommonJs) => Some("commonjs"),
@@ -3121,8 +3139,8 @@ fn oxc_transform<S: TryAsStr>(
         && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
     let flip_to_module = flip_to_module && !lower_to_commonjs;
     // `pirates` gives Node.js the code without the format of the file, and Node.js runs code
-    // without module syntax as CommonJS, unless the code says that it is a module. Only the
-    // loaders name a helper module, and only `pirates` asks them for CommonJS.
+    // without module syntax as CommonJS. The `export {}` that is added below makes it a module.
+    // Only the loaders name a helper module, and only `pirates` asks them for CommonJS.
     let module_by_format = matches!(module_target, Some(Module::CommonJS))
         && helper_module_name.is_some()
         && is_module_by_format(src_path, compiler_options, &program, &module_record);
@@ -5699,7 +5717,9 @@ fn resolve_file<'env>(
                     // Node's own ESM_FILE_FORMAT also answers with the package `type`
                     // for extensionless files, and the source extensions oxc registers
                     // are treated the same way.
-                    .or_else(|| declared_format(&state, resolver, &resolution, is_dependency))
+                    .or_else(|| {
+                        declared_format(&state, base_resolver, p, Some(&resolution), is_dependency)
+                    })
                     .unwrap_or("commonjs");
                 tracing::debug!(path = ?p, format = ?format);
                 format
