@@ -3,7 +3,7 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io, iter, mem,
@@ -190,7 +190,7 @@ enum Nearest {
 }
 
 /// Where the walk up of [`TsconfigSource::warn_skipped_unreadable`] ends.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 enum ScanEnd {
     /// Below this directory, whose config the lookup returned or failed on.
     Below(PathBuf),
@@ -394,9 +394,6 @@ impl TsconfigSource {
         path: &Path,
         found: &std::result::Result<Option<Arc<TsConfig>>, ResolveError>,
     ) {
-        if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
-            return;
-        }
         let Some(directory) = path.parent() else {
             return;
         };
@@ -405,6 +402,30 @@ impl TsconfigSource {
             Err(ResolveError::TsconfigLoadFailed { path, .. }) => path.parent(),
             Ok(None) | Err(_) => None,
         };
+        // Each import asks for the config of the file that it is in, so almost every call is for
+        // a directory that is done. That is found by the text of the paths, which is much faster
+        // to hash and to compare than their components.
+        let stop_text = stop.map(Path::as_os_str);
+        let context = loader_context();
+        if stop_text == Some(directory.as_os_str())
+            || context
+                .scanned_unreadable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(directory.as_os_str())
+                .is_some_and(|ends| {
+                    ends.iter().any(|end| match end {
+                        ScanEnd::Below(stop) => stop_text == Some(stop.as_os_str()),
+                        ScanEnd::FirstReadable => false,
+                        ScanEnd::Root => stop_text.is_none(),
+                    })
+                })
+        {
+            return;
+        }
+        if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
+            return;
+        }
         let end = match stop {
             // Only a stop in the ancestor chain is one the walk can have reached.
             Some(stop) if directory.starts_with(stop) => ScanEnd::Below(stop.to_path_buf()),
@@ -413,18 +434,19 @@ impl TsconfigSource {
             _ if matches!(found, Ok(Some(_))) => ScanEnd::FirstReadable,
             _ => ScanEnd::Root,
         };
-        let context = loader_context();
         for dir in directory.ancestors() {
             if matches!(&end, ScanEnd::Below(stop) if dir == stop) {
                 return;
             }
-            if !context
-                .scanned_unreadable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((dir.to_path_buf(), end.clone()))
             {
-                return;
+                let mut scanned =
+                    context.scanned_unreadable.lock().unwrap_or_else(PoisonError::into_inner);
+                let ends = scanned.entry(dir.as_os_str().to_owned()).or_default();
+                if ends.contains(&end) {
+                    return;
+                }
+                ends.reserve_exact(1);
+                ends.push(end.clone());
             }
             let candidate = dir.join("tsconfig.json");
             if !is_tsconfig_file(&candidate) {
@@ -460,7 +482,7 @@ impl TsconfigSource {
                 .scanned_unowned
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(dir.to_path_buf())
+                .insert(dir.as_os_str().to_owned())
             {
                 return;
             }
@@ -951,12 +973,12 @@ struct LoaderContext {
     /// What [`package_file_format`] found for the `.js` files of each directory.
     package_formats: DirectoryMap<PackageFormat>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
-    /// each with where that scan ends.
-    scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
+    /// each with where the scans end.
+    scanned_unreadable: Mutex<HashMap<OsString, Vec<ScanEnd>>>,
     /// What [`declared_format`] found for each directory of the project.
     declared_formats: DirectoryMap<Option<&'static str>>,
     /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
-    scanned_unowned: Mutex<HashSet<PathBuf>>,
+    scanned_unowned: Mutex<HashSet<OsString>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
     /// compiled to CommonJS may import: too old, or `--no-require-module`, which a
     /// Worker can set apart from its parent. Off by default, so an embedder compiles.
@@ -971,7 +993,7 @@ struct LoaderContext {
 thread_local! {
     static LOADER_CONTEXT: RefCell<Arc<LoaderContext>> =
         RefCell::new(Arc::new(LoaderContext::default()));
-    static LOADER_ENVIRONMENT: RefCell<Option<LoaderEnvironment>> = const { RefCell::new(None) };
+    static LOADER_ENVIRONMENT: RefCell<Option<EnvironmentSource>> = const { RefCell::new(None) };
 }
 
 /// A value for each directory. The bytes of the path are the key, because the hash of a [`Path`]
@@ -1010,6 +1032,16 @@ fn directory_bytes(file: &Path) -> Option<&[u8]> {
 
 fn loader_context() -> Arc<LoaderContext> {
     LOADER_CONTEXT.with(|context| Arc::clone(&context.borrow()))
+}
+
+/// The environment of an invocation from JavaScript.
+#[derive(Clone)]
+enum EnvironmentSource {
+    Copy(LoaderEnvironment),
+    /// Read when asked, which is rare: a copy takes a quarter of the time of a resolve. The
+    /// function calls [`LoaderEnvironment::read`]: a direct call would make the Rust tests link
+    /// the Node-API.
+    Process(Env, fn(&Env) -> Option<LoaderEnvironment>),
 }
 
 /// Owned values from the calling JavaScript environment. A Worker's `process.env`
@@ -1052,15 +1084,22 @@ impl LoaderEnvironment {
     }
 }
 
-struct LoaderEnvironmentGuard(Option<LoaderEnvironment>);
+struct LoaderEnvironmentGuard(Option<EnvironmentSource>);
 
 impl LoaderEnvironmentGuard {
     fn from_env(env: &Env) -> Result<Self> {
-        Ok(Self::install(LoaderEnvironment::read(env)?))
+        // The first resolve or transform settles all but `OXC_IMPORT_GLOB`. It reads them while
+        // it holds locks, when no getter of a replaced `process.env` can call the loader.
+        let settled = loader_context().resolver_and_tsconfig.get().is_some();
+        Ok(Self::install(if settled {
+            Some(EnvironmentSource::Process(*env, |env| LoaderEnvironment::read(env).ok()?))
+        } else {
+            LoaderEnvironment::read(env)?.map(EnvironmentSource::Copy)
+        }))
     }
 
     /// The environment of an earlier invocation, for work that runs on another thread.
-    fn install(environment: Option<LoaderEnvironment>) -> Self {
+    fn install(environment: Option<EnvironmentSource>) -> Self {
         Self(LOADER_ENVIRONMENT.with(|current| current.replace(environment)))
     }
 }
@@ -1075,10 +1114,18 @@ impl Drop for LoaderEnvironmentGuard {
 
 /// Rust embedders without a JavaScript invocation retain the native environment.
 fn loader_env(name: &str) -> Option<String> {
-    LOADER_ENVIRONMENT.with(|current| match current.borrow().as_ref() {
+    match loader_environment() {
         Some(environment) => environment.var(name),
         None => env::var(name).ok(),
-    })
+    }
+}
+
+fn loader_environment() -> Option<LoaderEnvironment> {
+    // Not borrowed while it reads, because a getter of `process.env` can call the loader.
+    match LOADER_ENVIRONMENT.with(|current| current.borrow().clone())? {
+        EnvironmentSource::Copy(environment) => Some(environment),
+        EnvironmentSource::Process(env, read) => read(&env),
+    }
 }
 
 /// A caller's loader context, captured before submitting work to another thread.
@@ -1098,7 +1145,8 @@ impl CapturedLoaderContext {
     /// The context applies only while the closure runs. Returning a future does
     /// not carry the context into that future's later execution.
     pub fn with<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _environment = LoaderEnvironmentGuard::install(self.environment.clone());
+        let _environment =
+            LoaderEnvironmentGuard::install(self.environment.clone().map(EnvironmentSource::Copy));
         let _context = LoaderContextGuard::enter(Arc::clone(&self.context));
         run()
     }
@@ -2385,10 +2433,7 @@ impl OxcTransformer {
     pub fn capture_context(&self) -> CapturedLoaderContext {
         let _ = select_tsconfig(PathBuf::from(&self.cwd));
         let _ = freeze_transform_deps();
-        CapturedLoaderContext {
-            context: loader_context(),
-            environment: LOADER_ENVIRONMENT.with(|current| current.borrow().clone()),
-        }
+        CapturedLoaderContext { context: loader_context(), environment: loader_environment() }
     }
 
     pub fn transform(&self, path: String, source: Either<String, &[u8]>) -> Result<Output> {

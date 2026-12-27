@@ -107,6 +107,37 @@ describe("the script from the issue", () => {
       expect(result.stderr).toContain("TypeError: (intermediate value).glob is not a function");
     }
   });
+
+  test("on for a file that loads after the program sets OXC_IMPORT_GLOB", () => {
+    const root = project({
+      "package.json": UNTYPED,
+      "main.cjs": [
+        "const load = (file) => {",
+        "  try {",
+        '    return Object.keys(require(file).routes).join() || "none";',
+        "  } catch {",
+        '    return "off";',
+        "  }",
+        "};",
+        'const seen = [load("./before.ts")];',
+        'process.env.OXC_IMPORT_GLOB = "1";',
+        'seen.push(load("./set.ts"));',
+        "delete process.env.OXC_IMPORT_GLOB;",
+        'seen.push(load("./deleted.ts"));',
+        'console.log(seen.join(" "));',
+      ].join("\n"),
+      ...Object.fromEntries(
+        ["before", "set", "deleted"].map((name) => [
+          `${name}.ts`,
+          'export const routes = import.meta.glob("./routes/*.ts");\n',
+        ]),
+      ),
+      "routes/health.ts": HEALTH,
+    });
+    const result = run(root, "./main.cjs", { OXC_IMPORT_GLOB: undefined });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("off ./routes/health.ts off\n");
+  });
 });
 
 describe("the forms", () => {
