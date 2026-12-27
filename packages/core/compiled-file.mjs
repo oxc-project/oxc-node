@@ -194,11 +194,9 @@ async function resolveHookModule(resolve, ...[specifier, context, nextResolve]) 
     return found;
   }
   hookModules.set(found.url, found);
-  return {
-    ...found,
-    url: `${ADAPTER}?hook=${encodeURIComponent(found.url)}`,
-    format: "module",
-  };
+  const url = new URL(ADAPTER);
+  url.searchParams.set("hook", found.url);
+  return { ...found, url: url.href, format: "module" };
 }
 
 /**

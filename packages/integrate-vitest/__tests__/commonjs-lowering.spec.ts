@@ -896,6 +896,25 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("lib\n");
   });
 
+  test("registers a hook from a folder with an apostrophe after a hook that returns only a source", () => {
+    const register = (hook: string) =>
+      `import { register } from "node:module";\nregister("${hook}", import.meta.url);\n`;
+    const root = fixture({
+      "early.mjs": register("./source.mjs"),
+      "source.mjs":
+        "export async function load(url, context, nextLoad) {\n" +
+        "  const { format, source } = await nextLoad(url, context);\n  return { format, source };\n}\n",
+      "setup.mjs": `import "@oxc-node/core/register";\n${register("./it's/hook.mjs")}`,
+      "it's/hook.mjs":
+        "export const resolve = (specifier, context, nextResolve) =>\n" +
+        '  nextResolve(specifier === "lib" ? "./lib.ts" : specifier, context);\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import { lib } from "lib";\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "./early.mjs"];
+    expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("lib\n");
+  });
+
   test("runs the source of a hook for a missing `.js` file beside a `.ts` file", () => {
     const root = fixture({
       "hooks.mjs":
