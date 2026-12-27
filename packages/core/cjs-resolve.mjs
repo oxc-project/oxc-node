@@ -30,8 +30,14 @@ const isBuiltin =
  * @param {import("./cjs-resolve.mjs").CjsResolveBinding} binding
  */
 export function createResolveFilename(resolveFilename, binding) {
-  const { resolveHelper, takeWatchDependencies, transformsDep, tsconfigPathCandidates, watch } =
-    binding;
+  const {
+    resolveHelper,
+    takeWatchDependencies,
+    transformsDep,
+    tsconfigPathCandidates,
+    watch,
+    wrapsNode,
+  } = binding;
   const startConditions = requireConditions();
   return function oxcResolveFilename(request, parent, isMain, options) {
     const helper = resolveHelper?.call(this, request, parent, isMain, options);
@@ -128,6 +134,16 @@ export function createResolveFilename(resolveFilename, binding) {
   function resolveFile(request, parent, isMain, options) {
     const conditions = options?.conditions ?? startConditions;
     const searchedElsewhere = Array.isArray(options?.paths);
+    const sourceFirst = !searchedElsewhere && resolvesSourceFirst(request, parent, transformsDep);
+    // A file that the ES module resolver finds is the answer below, whatever Node.js finds. Node.js
+    // still looks first for a watcher, which it tells the files it misses, and a function that
+    // other code put in its place gets every request.
+    if (wrapsNode && !watch && sourceFirst) {
+      const native = resolveNative(request, parent.filename, conditions, binding);
+      if (native !== undefined && isFile(native)) {
+        return native;
+      }
+    }
     let resolved;
     try {
       resolved = resolveFilename.call(this, request, parent, isMain, options);
@@ -137,6 +153,13 @@ export function createResolveFilename(resolveFilename, binding) {
       // name in its `require()`. Node.js' CommonJS resolution knows only the output, so
       // when it is missing the source is tried instead, as the ES module resolver does.
       if (error?.code === "MODULE_NOT_FOUND") {
+        // The ES module resolver's own answer comes first, as below: it knows `moduleSuffixes`.
+        if (sourceFirst) {
+          const native = resolveNative(request, parent.filename, conditions, binding);
+          if (native !== undefined && isFile(native)) {
+            return resolveFilename.call(this, native, parent, isMain, options);
+          }
+        }
         // Only the file itself: Node.js would complete `./dep.ts` to `dep.ts.json`, where
         // the ES module resolver goes on to `dep.tsx`.
         const base =
@@ -200,7 +223,6 @@ export function createResolveFilename(resolveFilename, binding) {
     // The output may be a symlink: Node.js has followed it, and the source sits beside
     // the name the request reaches, as the ES module resolver looks for it.
     let source;
-    const sourceFirst = !searchedElsewhere && resolvesSourceFirst(request, parent, transformsDep);
     const fromEsm =
       !searchedElsewhere && !sourceFirst && compiledFromEsm(request, parent, transformsDep);
     // The ES module resolver's own answer, when it has one: the file this request found
