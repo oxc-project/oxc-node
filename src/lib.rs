@@ -2066,22 +2066,6 @@ fn loader_requires_esm(major: u32, minor: u32, patch: u32) -> bool {
     }
 }
 
-/// Whether the `require()` that Node.js gives to source from a load hook runs the text on the
-/// disk of a CommonJS file whose source the hook leaves out, with the types of a TypeScript
-/// file. Until 24.12.0 and 25.2.0 it also cannot link an ES module that has imports
-/// (nodejs/node#60380). Set, as above, once `detect_runtime_syntax` runs.
-static REQUIRE_READS_DISK: AtomicBool = AtomicBool::new(false);
-
-/// Whether a Node.js version sets [`REQUIRE_READS_DISK`], among those that
-/// [`loader_requires_esm`] accepts. nodejs/node#62920 fixed it in 24.18.0 and 26.2.0.
-fn loader_reads_disk(major: u32, minor: u32) -> bool {
-    match major {
-        24 => minor < 18,
-        26 => minor < 2,
-        major => major < 26,
-    }
-}
-
 /// With `napi` off nothing invokes this: an embedder that wants native
 /// `using` support must call it from its own `napi(module_exports)` hook,
 /// or `NATIVE_EXPLICIT_RESOURCE_MANAGEMENT` stays `false` and `using` is
@@ -2105,8 +2089,6 @@ pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
     if let Ok(version) = env.get_node_version() {
         NATIVE_EXPLICIT_RESOURCE_MANAGEMENT
             .store(version.major >= NATIVE_EXPLICIT_RESOURCE_MANAGEMENT_SINCE, Ordering::Relaxed);
-        REQUIRE_READS_DISK
-            .store(loader_reads_disk(version.major, version.minor), Ordering::Relaxed);
         context.keeps_es_modules.store(
             !(require_module && loader_requires_esm(version.major, version.minor, version.patch)),
             Ordering::Relaxed,
@@ -2437,7 +2419,7 @@ impl OxcTransformer {
         source: Either<String, &[u8]>,
     ) -> Result<RequireOutput> {
         if let Either::A(code) = &source
-            && code.contains(COMPILED_BY_LOAD_HOOK)
+            && compiled_by_load_hook(code)
         {
             return Ok(RequireOutput { code: code.clone(), map: None });
         }
@@ -3454,7 +3436,6 @@ fn transform_program<'a>(
     }
 
     let esm = matches!(module_target, Some(Module::Esm));
-    let mut replaces_require = false;
     if let Some(runner) = module_runner.as_deref_mut() {
         runner.esm = esm;
         // Read before the runner transform, whose imports are awaits of their own.
@@ -3469,7 +3450,7 @@ fn transform_program<'a>(
             drop_import_awaits(allocator, program);
         }
         if runner.commonjs {
-            replaces_require = lower_runner_to_commonjs(allocator, program, runner.load_hook);
+            lower_runner_to_commonjs(allocator, program);
         }
     }
 
@@ -3477,7 +3458,7 @@ fn transform_program<'a>(
     // [`retain_lines`] cannot join a comment's lines, so one that takes more lines in the
     // output than the source had room for would push the code after it down.
     let print_comments = module_runner.is_none();
-    let CodegenReturn { mut code, map, .. } = Codegen::new()
+    let CodegenReturn { code, map, .. } = Codegen::new()
         .with_options(CodegenOptions {
             comments: CommentOptions {
                 normal: print_comments,
@@ -3489,13 +3470,6 @@ fn transform_program<'a>(
         })
         .build(program);
     let map = map.map(|source_map| source_map.into_owned());
-    // Here, and not in the AST, because the generated code of a block has an indent. The source
-    // map has no positions in the line of [`ORDINARY_REQUIRE`], and nothing follows the end.
-    if replaces_require {
-        let start = code.find(ORDINARY_REQUIRE).expect("the generated code has this line");
-        code.insert_str(start + ORDINARY_REQUIRE.trim_end().len(), " try {");
-        code.push_str(END_ORDINARY_REQUIRE);
-    }
     if module_runner.is_some() {
         let (code, map) = retain_lines(code, map, esm);
         return Ok(Output { code, map });
@@ -3544,8 +3518,6 @@ struct ModuleRunner {
     /// Compile the runner's output on to CommonJS (see [`lower_runner_to_commonjs`]).
     /// Needs `sync`.
     commonjs: bool,
-    /// The load hook returns the CommonJS (see [`ORDINARY_REQUIRE`]).
-    load_hook: bool,
 }
 
 impl ModuleRunner {
@@ -3662,25 +3634,19 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
 
-/// Starts a file that the load hook compiles to CommonJS on a release of [`REQUIRE_READS_DISK`].
-/// `start()` of `compiled-file.mjs` gives the file the ordinary `require()`, in place of the one of
-/// Node.js. The hook has to return the source, from which `cjs-module-lexer` reads the named
-/// exports.
-///
-/// The file keeps its `require()` where nothing installed that function, and under another loader
-/// that runs the source with a `module` of its own. It can declare any name but those in
-/// [`COMMONJS_RESERVED`].
-const ORDINARY_REQUIRE: &str = "({require} = Object.assign({ require }, \
-     module.constructor?.[Symbol.for(\"@oxc-node/core:compiledFile\")]?.start(module)));\n";
-
-/// Follows the code of a file that starts with [`ORDINARY_REQUIRE`], also when the file throws.
-const END_ORDINARY_REQUIRE: &str = "\n} finally {\n  \
-     module.constructor?.[Symbol.for(\"@oxc-node/core:compiledFile\")]?.end(module);\n}";
-
-/// Ends a source that the load hook compiled to CommonJS. When a compiled file requires that file,
-/// Node.js gives the source to the `require()` hook. To compile it again would lose the columns of
-/// the source map.
+/// Ends a source that the load hook compiled to CommonJS, after its source map. When the CommonJS
+/// loader runs that file, Node.js gives the source to the `require()` hook. To compile it again
+/// would lose the columns of the source map. `compiled-file.mjs` has a copy of this.
 const COMPILED_BY_LOAD_HOOK: &str = "\n// Compiled by @oxc-node/core";
+
+/// Whether this source is the output of the load hook. A hook of the program can have added code.
+fn compiled_by_load_hook(source: &str) -> bool {
+    source.rsplit_once(COMPILED_BY_LOAD_HOOK).is_some_and(|(compiled, _)| {
+        let line = compiled.rfind('\n').map_or(0, |end| end + 1);
+        // A file of the program can contain the comment, but not after a source map.
+        compiled[line..].starts_with("//# sourceMappingURL=data:")
+    })
+}
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -3936,13 +3902,7 @@ fn top_level_bindings<'s>(statement: &'s Statement<'_>) -> (Vec<&'s str>, bool) 
 ///
 /// Runs after the runner transform has hoisted the imports and exports and dropped the
 /// imports' awaits. The caller has ruled out `import.meta` and top-level await.
-///
-/// Returns whether the program starts with [`ORDINARY_REQUIRE`].
-fn lower_runner_to_commonjs<'a>(
-    allocator: &'a Allocator,
-    program: &mut Program<'a>,
-    load_hook: bool,
-) -> bool {
+fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
     struct Rewrite<'b, 'a> {
         ast: &'b AstBuilder<'a>,
     }
@@ -4328,25 +4288,6 @@ fn lower_runner_to_commonjs<'a>(
         }
     }
     prelude.insert_str(helpers_start, &helpers);
-    let replaces_require = load_hook && REQUIRE_READS_DISK.load(Ordering::Relaxed);
-    if replaces_require {
-        prelude.insert_str(helpers_start, ORDINARY_REQUIRE);
-        // `cjs-module-lexer` finds such a call only outside a block. These have no effect, and a
-        // call that does not run would be a branch in a coverage report.
-        let mut stars: Vec<_> = replacements
-            .iter()
-            .filter(|(_, replacement)| replacement.starts_with("__exportStar(require("))
-            .collect();
-        if !stars.is_empty() {
-            stars.sort_unstable();
-            let mut calls =
-                String::from("var __importStar = require, __exportStar = require = Object;\n");
-            calls.extend(stars.into_iter().map(|(_, call)| call.as_str()));
-            calls.push_str("require = __importStar;\n");
-            prelude.insert_str(helpers_start, &calls);
-        }
-    }
-
     let (directives, prelude) = parse_generated(&ast, &prelude);
     let mut body =
         oxc::allocator::Vec::with_capacity_in(program.body.len() + prelude.len(), &allocator);
@@ -4393,7 +4334,6 @@ fn lower_runner_to_commonjs<'a>(
         RenameDefault { name: allocator.alloc_str(default_name) }.visit_program(program);
     }
     Rewrite { ast: &ast }.visit_program(program);
-    replaces_require
 }
 
 const SSR_EXPORT_DEFAULT: &str = "__vite_ssr_export_default__";
@@ -5821,11 +5761,11 @@ fn load_commonjs_esm(
             false,
             true,
             helper_module_name.as_deref(),
-            Some(&mut ModuleRunner { load_hook: true, ..ModuleRunner::commonjs() }),
+            Some(&mut ModuleRunner::commonjs()),
             glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
-        let source = code_with_inline_map(transformed) + COMPILED_BY_LOAD_HOOK;
+        let source = code_with_inline_map(transformed, COMPILED_BY_LOAD_HOOK);
         return Ok(Some(LoadFnOutput {
             format: "commonjs".to_owned(),
             source: Some(Either4::A(source)),
@@ -5917,23 +5857,24 @@ fn reject_cts_module_syntax(
 /// calls `uv_async_send()`, which aborts Node.js on Windows when that runs during
 /// environment teardown (nodejs/node#67417).
 fn transformed_source(output: Output) -> Either4<String, Uint8Array, Buffer, Null> {
-    Either4::A(code_with_inline_map(output))
+    Either4::A(code_with_inline_map(output, ""))
 }
 
-/// The generated code with its source map appended as a data URL, if one was produced.
-fn code_with_inline_map(output: Output) -> String {
+/// The generated code with its source map appended as a data URL, if one was produced, and `end`.
+fn code_with_inline_map(output: Output, end: &str) -> String {
     match output.map {
         Some(sm) => {
             let sm = sm.to_data_url();
             const SOURCEMAP_PREFIX: &str = "\n//# sourceMappingURL=";
-            let len = sm.len() + output.code.len() + 22;
+            let len = output.code.len() + SOURCEMAP_PREFIX.len() + sm.len() + end.len();
             let mut output_code = String::with_capacity(len);
             output_code.push_str(&output.code);
             output_code.push_str(SOURCEMAP_PREFIX);
             output_code.push_str(sm.as_str());
+            output_code.push_str(end);
             output_code
         }
-        None => output.code,
+        None => output.code + end,
     }
 }
 
@@ -6034,7 +5975,7 @@ fn transform_output(
                 && let Ok(source) = output.source.as_ref().unwrap().try_as_str()
             {
                 // Another copy of the loader compiled it.
-                if source.contains(COMPILED_BY_LOAD_HOOK) {
+                if compiled_by_load_hook(source) {
                     return Ok(output);
                 }
                 // `.cts` compares before the syntax check: that check rejects module
@@ -7556,23 +7497,6 @@ mod tests {
                 lowers,
                 "{version:?}"
             );
-        }
-    }
-
-    #[test]
-    fn loader_reads_disk_versions() {
-        for (version, reads_disk) in [
-            ((22, 24), true),
-            ((24, 11), true),
-            ((24, 17), true),
-            ((24, 18), false),
-            ((25, 1), true),
-            ((25, 9), true),
-            ((26, 1), true),
-            ((26, 2), false),
-            ((27, 0), false),
-        ] {
-            assert_eq!(super::loader_reads_disk(version.0, version.1), reads_disk, "{version:?}");
         }
     }
 
