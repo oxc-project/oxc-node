@@ -9,6 +9,10 @@ import { cleanEnv, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.j
  */
 afterAll(removeProjects);
 
+const [MAJOR, MINOR] = process.versions.node.split(".", 2).map(Number);
+const REQUIRES_ON_HOOK_THREAD =
+  (MAJOR === 24 && MINOR >= 12) || (MAJOR === 25 && MINOR >= 2) || MAJOR > 25;
+
 const REGISTER = ["--no-warnings", "--import", "@oxc-node/core/register"];
 
 function run(root: string, args: string[], env: Record<string, string> = {}): string {
@@ -91,6 +95,41 @@ describe("a CommonJS program that loads oxc-node after `node:module`", () => {
 
   test.skipIf(!SYNC_HOOKS).each(["", "0", "false"])("keeps the hooks with %j", (value) => {
     expect(run(bootstrap(READ, ""), ARGS, { OXC_ASYNC_HOOKS: value })).toBe("client\n");
+  });
+});
+
+// Elsewhere, Node.js cannot `require()` the loader on the thread of the hooks.
+describe.skipIf(!REQUIRES_ON_HOOK_THREAD)("a `--require` preload, which also runs there", () => {
+  const files = {
+    ...MOCK,
+    "register.cjs":
+      'const { pathToFileURL } = require("node:url");\n' +
+      'require("node:module").register("./hooks.js", pathToFileURL(__filename));\n',
+    "worker.ts":
+      'import { Worker } from "node:worker_threads";\nnew Worker(new URL("./use.ts", import.meta.url));\n',
+  };
+  const OXC_NODE = ["--no-warnings", "--require", "@oxc-node/core/register"];
+  const HOOKS = ["--require", "./register.cjs"];
+
+  test.each<[string, string[], Record<string, string>, string]>([
+    ["only oxc-node", [...OXC_NODE, "./use.ts"], {}, "client\n"],
+    [
+      "only oxc-node, asynchronous",
+      [...OXC_NODE, "./use.ts"],
+      { OXC_ASYNC_HOOKS: "1" },
+      "client\n",
+    ],
+    ["oxc-node, then a hook", [...OXC_NODE, ...HOOKS, "./use.ts"], {}, "mock\n"],
+    ["oxc-node in a worker thread", [...OXC_NODE, "./worker.ts"], {}, "client\n"],
+    [
+      "oxc-node in a worker thread, asynchronous",
+      [...OXC_NODE, "./worker.ts"],
+      { OXC_ASYNC_HOOKS: "1" },
+      "client\n",
+    ],
+    ["both in a worker thread", [...OXC_NODE, ...HOOKS, "./worker.ts"], {}, "mock\n"],
+  ])("%s", (_, args, env, output) => {
+    expect(run(project(files), args, env)).toBe(output);
   });
 });
 

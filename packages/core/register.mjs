@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import * as NodeModule from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import util from "node:util";
-import { isMainThread } from "node:worker_threads";
+// `isInternalThread` is not in Node.js before 22.14, and an ES module cannot import such a name.
+import * as workerThreads from "node:worker_threads";
 
 import { addHook } from "pirates";
 
@@ -26,7 +27,7 @@ import { installSignalAck } from "./signal-ack.mjs";
 import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
 
 // A no-op unless oxnode set OXNODE_SIGNAL_ACK for this process.
-if (isMainThread) {
+if (workerThreads.isMainThread) {
   installSignalAck();
 }
 
@@ -503,7 +504,10 @@ const asyncHooks = !["", "0", "false"].includes(process.env.OXC_ASYNC_HOOKS ?? "
 // `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and
 // runs the hooks on a separate thread. Prefer the synchronous, in-thread
 // `module.registerHooks()` on every runtime that implements it completely.
-if (!asyncHooks && canRegisterSyncHooks()) {
+if (workerThreads.isInternalThread) {
+  // Node.js runs the `--require` preloads again on the thread of `module.register()`. The
+  // thread that started it registers the hooks, and to register them here ends the program.
+} else if (!asyncHooks && canRegisterSyncHooks()) {
   initTracing();
   // A hook records what it read or looked for, and then reports it. Only a load expands
   // globs.
