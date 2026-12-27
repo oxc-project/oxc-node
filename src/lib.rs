@@ -955,8 +955,6 @@ struct LoaderContext {
     keeps_es_modules: AtomicBool,
     /// Whether this environment's `require()` loads an ES module. Off by default.
     requires_es_modules: AtomicBool,
-    /// See [`set_linking_require`]. Off by default.
-    has_linking_require: AtomicBool,
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
@@ -2025,7 +2023,8 @@ fn loader_requires_esm(major: u32, minor: u32, patch: u32) -> bool {
 
 /// Whether the `require()` that Node.js gives to source from a load hook runs the text on the
 /// disk of a CommonJS file whose source the hook leaves out, with the types of a TypeScript
-/// file. Set, as above, once `detect_runtime_syntax` runs.
+/// file. Until 24.12.0 and 25.2.0 it also cannot link an ES module that has imports
+/// (nodejs/node#60380). Set, as above, once `detect_runtime_syntax` runs.
 static REQUIRE_READS_DISK: AtomicBool = AtomicBool::new(false);
 
 /// Whether a Node.js version sets [`REQUIRE_READS_DISK`], among those that
@@ -2035,19 +2034,6 @@ fn loader_reads_disk(major: u32, minor: u32) -> bool {
         24 => minor < 18,
         26 => minor < 2,
         major => major < 26,
-    }
-}
-
-/// Whether that `require()` also cannot link an ES module that has imports.
-static REQUIRE_CANNOT_LINK: AtomicBool = AtomicBool::new(false);
-
-/// Whether a Node.js version sets [`REQUIRE_CANNOT_LINK`], among those that
-/// [`loader_requires_esm`] accepts. nodejs/node#60380 fixed it in 24.12.0 and 25.2.0.
-fn loader_cannot_link(major: u32, minor: u32) -> bool {
-    match major {
-        24 => minor < 12,
-        25 => minor < 2,
-        major => major < 24,
     }
 }
 
@@ -2076,8 +2062,6 @@ pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
             .store(version.major >= NATIVE_EXPLICIT_RESOURCE_MANAGEMENT_SINCE, Ordering::Relaxed);
         REQUIRE_READS_DISK
             .store(loader_reads_disk(version.major, version.minor), Ordering::Relaxed);
-        REQUIRE_CANNOT_LINK
-            .store(loader_cannot_link(version.major, version.minor), Ordering::Relaxed);
         context.keeps_es_modules.store(
             !(require_module && loader_requires_esm(version.major, version.minor, version.patch)),
             Ordering::Relaxed,
@@ -2407,6 +2391,11 @@ impl OxcTransformer {
         path: String,
         source: Either<String, &[u8]>,
     ) -> Result<RequireOutput> {
+        if let Either::A(code) = &source
+            && code.contains(COMPILED_BY_LOAD_HOOK)
+        {
+            return Ok(RequireOutput { code: code.clone(), map: None });
+        }
         let output = self.transform_js(env, path, source)?;
         let map = output.source_map();
         Ok(RequireOutput { code: output.code, map })
@@ -3420,6 +3409,7 @@ fn transform_program<'a>(
     }
 
     let esm = matches!(module_target, Some(Module::Esm));
+    let mut replaces_require = false;
     if let Some(runner) = module_runner.as_deref_mut() {
         runner.esm = esm;
         // Read before the runner transform, whose imports are awaits of their own.
@@ -3434,7 +3424,7 @@ fn transform_program<'a>(
             drop_import_awaits(allocator, program);
         }
         if runner.commonjs {
-            lower_runner_to_commonjs(allocator, program, runner.load_hook);
+            replaces_require = lower_runner_to_commonjs(allocator, program, runner.load_hook);
         }
     }
 
@@ -3442,7 +3432,7 @@ fn transform_program<'a>(
     // [`retain_lines`] cannot join a comment's lines, so one that takes more lines in the
     // output than the source had room for would push the code after it down.
     let print_comments = module_runner.is_none();
-    let CodegenReturn { code, map, .. } = Codegen::new()
+    let CodegenReturn { mut code, map, .. } = Codegen::new()
         .with_options(CodegenOptions {
             comments: CommentOptions {
                 normal: print_comments,
@@ -3454,6 +3444,13 @@ fn transform_program<'a>(
         })
         .build(program);
     let map = map.map(|source_map| source_map.into_owned());
+    // Here, and not in the AST, because the generated code of a block has an indent. The source
+    // map has no positions in the line of [`ORDINARY_REQUIRE`], and nothing follows the end.
+    if replaces_require {
+        let start = code.find(ORDINARY_REQUIRE).expect("the generated code has this line");
+        code.insert_str(start + ORDINARY_REQUIRE.trim_end().len(), " try {");
+        code.push_str(END_ORDINARY_REQUIRE);
+    }
     if module_runner.is_some() {
         let (code, map) = retain_lines(code, map, esm);
         return Ok(Output { code, map });
@@ -3502,7 +3499,7 @@ struct ModuleRunner {
     /// Compile the runner's output on to CommonJS (see [`lower_runner_to_commonjs`]).
     /// Needs `sync`.
     commonjs: bool,
-    /// The load hook returns the CommonJS (see [`LINKING_REQUIRE`]).
+    /// The load hook returns the CommonJS (see [`ORDINARY_REQUIRE`]).
     load_hook: bool,
 }
 
@@ -3620,76 +3617,25 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
 
-/// Lets a file that the load hook compiles to CommonJS load a TypeScript file that the
-/// CommonJS loader compiles, where [`REQUIRE_READS_DISK`] says that its `require()` cannot,
-/// and an ES module that has imports, where [`REQUIRE_CANNOT_LINK`] does. The hook has to
-/// return the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs
-/// that source with a `require()` of its own, the only one without a `cache`.
+/// Starts a file that the load hook compiles to CommonJS on a release of [`REQUIRE_READS_DISK`].
+/// `start()` of `compiled-file.mjs` gives the file the ordinary `require()`, in place of the one of
+/// Node.js. The hook has to return the source, from which `cjs-module-lexer` reads the named
+/// exports.
 ///
-/// This is a function that puts `linking_require.js` on `Module`, for all the files that a
-/// thread runs. `linking-require.mjs` calls it there, and each file then has only
-/// [`CALL_LINKING_REQUIRE`].
-static LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
-    let allocator = Allocator::default();
-    let script = include_str!("linking_require.js");
-    let ParserReturn { program, diagnostics, .. } =
-        Parser::new(&allocator, script, SourceType::script()).parse();
-    debug_assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let CodegenReturn { code, .. } =
-        Codegen::new().with_options(CodegenOptions::minify()).build(&program);
-    format!(
-        "(Module, builtin) => {{
-  const wrap = Module.__oxcNodeRequire ?? ({code})(Module, builtin, {cannot_link});
-  Reflect.defineProperty(Module, \"__oxcNodeRequire\", {{ value: wrap }});
-  return wrap;
-}}",
-        code = code.trim_end().trim_end_matches(';'),
-        cannot_link = REQUIRE_CANNOT_LINK.load(Ordering::Relaxed),
-    )
-});
+/// The file keeps its `require()` where nothing installed that function, and under another loader
+/// that runs the source with a `module` of its own. It can declare any name but those in
+/// [`COMMONJS_RESERVED`].
+const ORDINARY_REQUIRE: &str = "({require} = Object.assign({ require }, \
+     module.constructor?.[Symbol.for(\"@oxc-node/core:compiledFile\")]?.start(module)));\n";
 
-/// Short, because a coverage report without source maps reads the positions in the compiled
-/// file as those in the source.
-const CALL_LINKING_REQUIRE: &str =
-    "require = module.constructor.__oxcNodeRequire(require, module);\n";
+/// Follows the code of a file that starts with [`ORDINARY_REQUIRE`], also when the file throws.
+const END_ORDINARY_REQUIRE: &str = "\n} finally {\n  \
+     module.constructor?.[Symbol.for(\"@oxc-node/core:compiledFile\")]?.end(module);\n}";
 
-/// For a loader that does not call [`LINKING_REQUIRE`] where the program runs. Each file
-/// carries it, because any can be the first to run. It is a string, which costs little to
-/// parse. The file can declare any name but those in [`COMMONJS_RESERVED`], so this reads
-/// another global only in a `try`. It does not `require()` the built-in modules: the hooks of
-/// the program would see the request.
-static INLINE_LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "require = (module.constructor.__oxcNodeRequire ?? ((Module) => {{
-  let builtin;
-  try {{
-    builtin = globalThis.process.getBuiltinModule.bind();
-  }} catch {{}}
-  builtin ??= Module.createRequire(module.filename);
-  return builtin(\"node:vm\").runInThisContext({script}, \"@oxc-node/core/linking_require.js\")(
-    Module, builtin,
-  );
-}})(module.constructor))(require, module);
-",
-        script = serde_json::Value::from(LINKING_REQUIRE.as_str()),
-    )
-});
-
-/// The script of a function that takes `Module` and a function that gives a built-in module by
-/// its `node:` name. A thread that runs files compiled to CommonJS calls it once: it wraps the
-/// `require()` that this version of Node.js gives such a file. Nothing where Node.js needs no
-/// such function. The thread that compiles the files then needs [`set_linking_require`].
-#[cfg_attr(feature = "napi", napi)]
-pub fn get_linking_require() -> Option<String> {
-    REQUIRE_READS_DISK.load(Ordering::Relaxed).then(|| LINKING_REQUIRE.clone())
-}
-
-/// Whether each thread that runs a file that this one compiles has what
-/// [`get_linking_require`] gives. Without it, each file carries the script.
-#[cfg_attr(feature = "napi", napi)]
-pub fn set_linking_require(installed: bool) {
-    loader_context().has_linking_require.store(installed, Ordering::Relaxed);
-}
+/// Ends a source that the load hook compiled to CommonJS. When a compiled file requires that file,
+/// Node.js gives the source to the `require()` hook. To compile it again would lose the columns of
+/// the source map.
+const COMPILED_BY_LOAD_HOOK: &str = "\n// Compiled by @oxc-node/core";
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -3945,11 +3891,13 @@ fn top_level_bindings<'s>(statement: &'s Statement<'_>) -> (Vec<&'s str>, bool) 
 ///
 /// Runs after the runner transform has hoisted the imports and exports and dropped the
 /// imports' awaits. The caller has ruled out `import.meta` and top-level await.
+///
+/// Returns whether the program starts with [`ORDINARY_REQUIRE`].
 fn lower_runner_to_commonjs<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     load_hook: bool,
-) {
+) -> bool {
     struct Rewrite<'b, 'a> {
         ast: &'b AstBuilder<'a>,
     }
@@ -4335,14 +4283,23 @@ fn lower_runner_to_commonjs<'a>(
         }
     }
     prelude.insert_str(helpers_start, &helpers);
-    let requires = replacements.values().any(|replacement| replacement.contains("require("))
-        || scoping.root_unresolved_references().contains_key(&Ident::from("require"));
-    if load_hook && requires && REQUIRE_READS_DISK.load(Ordering::Relaxed) {
-        let installed = loader_context().has_linking_require.load(Ordering::Relaxed);
-        prelude.insert_str(
-            helpers_start,
-            if installed { CALL_LINKING_REQUIRE } else { &INLINE_LINKING_REQUIRE },
-        );
+    let replaces_require = load_hook && REQUIRE_READS_DISK.load(Ordering::Relaxed);
+    if replaces_require {
+        prelude.insert_str(helpers_start, ORDINARY_REQUIRE);
+        // `cjs-module-lexer` finds such a call only outside a block. These have no effect, and a
+        // call that does not run would be a branch in a coverage report.
+        let mut stars: Vec<_> = replacements
+            .iter()
+            .filter(|(_, replacement)| replacement.starts_with("__exportStar(require("))
+            .collect();
+        if !stars.is_empty() {
+            stars.sort_unstable();
+            let mut calls =
+                String::from("var __importStar = require, __exportStar = require = Object;\n");
+            calls.extend(stars.into_iter().map(|(_, call)| call.as_str()));
+            calls.push_str("require = __importStar;\n");
+            prelude.insert_str(helpers_start, &calls);
+        }
     }
 
     let (directives, prelude) = parse_generated(&ast, &prelude);
@@ -4391,6 +4348,7 @@ fn lower_runner_to_commonjs<'a>(
         RenameDefault { name: allocator.alloc_str(default_name) }.visit_program(program);
     }
     Rewrite { ast: &ast }.visit_program(program);
+    replaces_require
 }
 
 const SSR_EXPORT_DEFAULT: &str = "__vite_ssr_export_default__";
@@ -5779,9 +5737,10 @@ fn load_commonjs_esm(
             glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
+        let source = code_with_inline_map(transformed) + COMPILED_BY_LOAD_HOOK;
         return Ok(Some(LoadFnOutput {
             format: "commonjs".to_owned(),
-            source: Some(transformed_source(transformed)),
+            source: Some(Either4::A(source)),
             response_url: Some(url.to_owned()),
         }));
     }
@@ -5986,6 +5945,10 @@ fn transform_output(
                 && output.format == "commonjs"
                 && let Ok(source) = output.source.as_ref().unwrap().try_as_str()
             {
+                // Another copy of the loader compiled it.
+                if source.contains(COMPILED_BY_LOAD_HOOK) {
+                    return Ok(output);
+                }
                 // `.cts` compares before the syntax check: that check rejects module
                 // syntax instead of flipping, so running it on another hook's source
                 // would report the `.cts` verdict where the transform below reports
@@ -7442,22 +7405,6 @@ mod tests {
             ((27, 0), false),
         ] {
             assert_eq!(super::loader_reads_disk(version.0, version.1), reads_disk, "{version:?}");
-        }
-    }
-
-    #[test]
-    fn loader_cannot_link_versions() {
-        for (version, cannot_link) in [
-            ((22, 22), true),
-            ((22, 24), true),
-            ((24, 8), true),
-            ((24, 11), true),
-            ((24, 12), false),
-            ((25, 1), true),
-            ((25, 2), false),
-            ((26, 0), false),
-        ] {
-            assert_eq!(super::loader_cannot_link(version.0, version.1), cannot_link, "{version:?}");
         }
     }
 

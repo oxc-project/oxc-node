@@ -477,6 +477,11 @@ register("./hooks.js", require("node:url").pathToFileURL(__filename));
 
 Absent, empty, `0` and `false` keep the synchronous hooks.
 
+On that thread, Node.js 24.18 and later 24.x releases, and Node.js 26.2 and later, give the
+files that oxc-node [compiles to CommonJS](#es-module-syntax-in-a-commonjs-package) a
+`require()` of their own. It has no `require.cache`, and an import of a JSON file that
+CommonJS code read first fails with `ERR_INTERNAL_ASSERTION`.
+
 Node.js runs the last hook of `module.registerHooks()` first. A `resolve` hook that your
 program registers before `@oxc-node/core/register` gets the URL that oxc-node found, so
 register it after that import. Register a `load` hook that returns TypeScript before the
@@ -591,9 +596,8 @@ imports, such as `__vite_ssr_import_0__`.
 
 Importing an ES module — an `.mts` or `.mjs` file, or a `"type": "module"`
 package — from the compiled file is `require()` of an ES module. Node.js loads the
-entry point, test files and files an ES module imports through the module hooks,
-together with the compiled files they `require()`, and `require()` of an ES module
-from a file loaded that way needs
+entry point, test files and files an ES module imports through the module hooks, and
+`require()` of an ES module from a file loaded that way needs
 [nodejs/node#59679](https://github.com/nodejs/node/pull/59679), which the 22.x line
 has from 22.22.3. Earlier releases fail with `TypeError: Cannot read properties of
 undefined (reading 'exports')`.
@@ -606,6 +610,10 @@ with the others, for example `Promise.all()` over the routes of
 and later 24.x releases, and from 26.2, you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks)
 instead. Node.js 26.14 loads most ES modules synchronously
 ([nodejs/node#62530](https://github.com/nodejs/node/pull/62530)), so this is rare there.
+
+On Node.js before 24.18, 25.x, 26.0 and 26.1, the hooks that your program registers with
+`module.register()` do not get the files that a compiled file requires. The hooks of
+`module.registerHooks()` do.
 
 ### Dependencies
 

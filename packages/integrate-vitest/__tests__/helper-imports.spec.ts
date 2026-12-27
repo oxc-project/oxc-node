@@ -389,6 +389,23 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
     return copy;
   }
 
+  test("a file compiled to CommonJS keeps its source positions", () => {
+    const root = fixture(
+      {
+        "package.json": JSON.stringify({ name: "fx", private: true, type: "commonjs" }),
+        "tsconfig.json": tsconfig("NodeNext"),
+        "entry.ts":
+          'import { sep } from "node:path";\nexport const own = sep;\ninterface Options {\n  name: string;\n}\n' +
+          "if (own) {\n    console.log(new Error((own as string) || (own as never as Options).name).stack);\n}\n",
+      },
+      { linkCore: false },
+    );
+    const imports = ["copy-a", "copy-b"].map(
+      (name) => pathToFileURL(join(copyOfCore(root, name), "register.mjs")).href,
+    );
+    expect(run(root, "./entry.ts", imports)).toMatch(/entry\.ts:7:1\d\)/);
+  });
+
   test("helpers resolve to the copy whose transformer emitted them", () => {
     const root = fixture(
       {

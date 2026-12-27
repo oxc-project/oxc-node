@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as NodeModule from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import util from "node:util";
 // `isInternalThread` is not in Node.js before 22.14, and an ES module cannot import such a name.
 import * as workerThreads from "node:worker_threads";
@@ -8,6 +8,7 @@ import * as workerThreads from "node:worker_threads";
 import { addHook } from "pirates";
 
 import { createResolveFilename } from "./cjs-resolve.mjs";
+import { installCompiledFile } from "./compiled-file.mjs";
 import {
   OxcTransformer,
   createResolve,
@@ -22,7 +23,6 @@ import {
   transformsDep,
   tsconfigPathCandidates,
 } from "./index.js";
-import { installLinkingRequire } from "./linking-require.mjs";
 import { installSignalAck } from "./signal-ack.mjs";
 import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
 
@@ -211,16 +211,8 @@ const REQUIRE_ASYNC_MODULE_MESSAGE =
 const CJS_HANDLER = Symbol.for("@oxc-node/core:cjsHandler");
 const earlierCjsHandler = Module._extensions[".cjs"];
 
-// What the synchronous `load` hook compiled to CommonJS, by path. Node.js gives it to the
-// handler of the file, and to compile it again would lose the columns of its source map.
-const compiled = new Map();
-
 addHook(
   (code, filename) => {
-    if (compiled.get(filename) === code) {
-      compiled.delete(filename);
-      return code;
-    }
     let output;
     try {
       output = transformer.transformForRequire(filename, code);
@@ -438,9 +430,6 @@ function load(url, context, nextLoad) {
     // it incorrectly until https://github.com/nodejs/node/pull/62920.
     return { format: result.format, source: null, responseURL: result.responseURL ?? url };
   }
-  if (result.format === "commonjs" && url.startsWith("file:")) {
-    compiled.set(fileURLToPath(url), result.source);
-  }
   return result;
 }
 
@@ -481,6 +470,7 @@ function canRegisterSyncHooks() {
  * Registers the hooks on the thread of `module.register()`.
  */
 function registerOnHookThread() {
+  installCompiledFile();
   // The hook thread has its own loader context, both natively and under WASI.
   // Freeze the effective settings here so a later setter cannot make CommonJS
   // and ESM use different configs. Send explicit discovery too: the hook thread's
@@ -490,7 +480,6 @@ function registerOnHookThread() {
   register("@oxc-node/core/esm", {
     parentURL: import.meta.url,
     data: {
-      linkingRequire: installLinkingRequire(),
       tsconfig: freezeTsconfig(process.cwd()),
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
