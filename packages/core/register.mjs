@@ -11,12 +11,14 @@ import { createResolveFilename } from "./cjs-resolve.mjs";
 import { installCompiledFile } from "./compiled-file.mjs";
 import {
   OxcTransformer,
+  createLastResolve,
   createResolve,
   enableWatchReport,
   freezeTsconfig,
   freezeTransformDeps,
   getImportGlob,
   initTracing,
+  isFirstPreload,
   load as oxcLoad,
   takeWatchDependencies,
   takeWatchGlobs,
@@ -347,6 +349,16 @@ function callBinding(next, call) {
   }
 }
 
+// Node.js runs the hooks from the last one registered to the first, and then its own resolution.
+// No hook is older than these when this module is the first preload, so none has to see the file
+// that oxc-node found. A worker can run preloads of its parent that `isFirstPreload` does not see.
+// The bare name can be another copy.
+const runsLast =
+  workerThreads.isMainThread &&
+  Object.keys(helperResolvers).length === 1 &&
+  isFirstPreload([import.meta.url, "@oxc-node/core/register"]);
+const oxcResolve = runsLast ? createLastResolve : createResolve;
+
 /**
  * @type {import('node:module').ResolveHook}
  */
@@ -385,7 +397,7 @@ function resolve(specifier, context, nextResolve) {
     }
   }
   return callBinding(nextResolve, (next) =>
-    createResolve(
+    oxcResolve(
       {
         getCurrentDirectory: () => process.cwd(),
       },
@@ -484,6 +496,7 @@ function registerOnHookThread() {
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
       importGlob: getImportGlob(),
+      runsLast,
       watchPort,
     },
     transferList: watchPort ? [watchPort] : [],
