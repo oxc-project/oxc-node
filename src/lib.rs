@@ -9,7 +9,7 @@ use std::{
     io, iter, mem,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -58,6 +58,7 @@ use oxc_resolver::{
 };
 use oxc_sourcemap::{SourceMap, Token};
 use phf::Set;
+use rustc_hash::FxHashMap;
 
 #[cfg(all(
     not(target_arch = "x86"),
@@ -947,10 +948,12 @@ struct LoaderContext {
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
     /// What [`package_file_format`] found for the `.js` files of each directory.
-    package_formats: Mutex<HashMap<PathBuf, PackageFormat>>,
+    package_formats: DirectoryMap<PackageFormat>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
     /// each with where that scan ends.
     scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
+    /// What [`declared_format`] found for each directory of the project.
+    declared_formats: DirectoryMap<Option<&'static str>>,
     /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
     scanned_unowned: Mutex<HashSet<PathBuf>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
@@ -968,6 +971,40 @@ thread_local! {
     static LOADER_CONTEXT: RefCell<Arc<LoaderContext>> =
         RefCell::new(Arc::new(LoaderContext::default()));
     static LOADER_ENVIRONMENT: RefCell<Option<LoaderEnvironment>> = const { RefCell::new(None) };
+}
+
+/// A value for each directory. The bytes of the path are the key, because the hash of a [`Path`]
+/// is slow, and each resolve looks a directory up.
+struct DirectoryMap<T>(Mutex<FxHashMap<Box<[u8]>, T>>);
+
+impl<T> Default for DirectoryMap<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Copy> DirectoryMap<T> {
+    /// The value for the directory of `file`.
+    fn get(&self, file: &Path) -> Option<T> {
+        self.lock().get(directory_bytes(file)?).copied()
+    }
+
+    fn insert(&self, file: &Path, value: T) {
+        if let Some(directory) = directory_bytes(file) {
+            self.lock().insert(directory.into(), value);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FxHashMap<Box<[u8]>, T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The path of `file` up to its last separator.
+fn directory_bytes(file: &Path) -> Option<&[u8]> {
+    let bytes = file.as_os_str().as_encoded_bytes();
+    let is_separator = |byte: &u8| *byte == b'/' || cfg!(windows) && *byte == b'\\';
+    bytes.iter().rposition(is_separator).map(|separator| &bytes[..separator])
 }
 
 fn loader_context() -> Arc<LoaderContext> {
@@ -2783,16 +2820,49 @@ fn is_module_file(path: &Path) -> bool {
 /// The `type` of the nearest `package.json`, once the resolver is set up.
 fn package_type(path: &Path) -> Option<PackageType> {
     let context = loader_context();
-    let (Some((resolver, _)), Some(directory), Some(name)) = (
-        context.resolver_and_tsconfig.get(),
-        path.parent(),
-        path.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return None;
+    let (resolver, _) = context.resolver_and_tsconfig.get()?;
+    resolve_own(resolver, path)?.package_json()?.r#type()
+}
+
+/// Resolves a file by its own path. The resolution that found it describes the package of the
+/// request, and a symbolic link there can lead to a file of another package.
+fn resolve_own(resolver: &Resolver, path: &Path) -> Option<Resolution> {
+    let name = format!("./{}", path.file_name()?.to_str()?);
+    let (directory, specifier) = resolver_request(path.parent()?, &name)?;
+    resolver.resolve(&directory, &specifier).ok()
+}
+
+/// The format that the `type` of the nearest `package.json` gives a file whose extension does not
+/// name one. `found` is the resolution that led to it.
+fn declared_format(
+    context: &LoaderContext,
+    resolver: &Resolver,
+    found: &Resolution,
+    is_dependency: bool,
+) -> Option<&'static str> {
+    let path = found.path();
+    // Two files of a directory can differ in `node_modules`, by their extension.
+    let formats = (!is_dependency).then_some(&context.declared_formats);
+    if let Some(format) = formats.and_then(|formats| formats.get(path)) {
+        return format;
+    }
+    let own = resolve_own(resolver, path);
+    let file = own.as_ref().unwrap_or(found);
+    let format = match file.module_type() {
+        Some(ModuleType::Module) => Some("module"),
+        Some(ModuleType::CommonJs) => Some("commonjs"),
+        // The resolver reads the `type` for `.js` and `.ts` files only.
+        _ => {
+            file.package_json().and_then(|package_json| package_json.r#type()).map(|ty| match ty {
+                PackageType::Module => "module",
+                PackageType::CommonJs => "commonjs",
+            })
+        }
     };
-    resolver_request(directory, &format!("./{name}"))
-        .and_then(|(directory, specifier)| resolver.resolve(&directory, &specifier).ok())
-        .and_then(|resolution| resolution.package_json().and_then(|json| json.r#type()))
+    if let Some(formats) = formats {
+        formats.insert(path, format);
+    }
+    format
 }
 
 /// Whether `program` awaits at its top level: an `await`, a `for await` or an
@@ -5515,9 +5585,8 @@ fn resolve_file<'env>(
         // `.wasm`, addons) stay deferred either way.
         let transformable_dependency =
             || deps_mode().resolves_format(p.extension().and_then(|ext| ext.to_str()));
-        if !p.to_str().map(|p| p.contains(NODE_MODULES_PATH)).unwrap_or(false)
-            || transformable_dependency()
-        {
+        let is_dependency = p.to_str().is_some_and(|p| p.contains(NODE_MODULES_PATH));
+        if !is_dependency || transformable_dependency() {
             let format = {
                 let ext = p.extension().and_then(|ext| ext.to_str());
 
@@ -5536,39 +5605,19 @@ fn resolve_file<'env>(
                             {
                                 return Some(default_module);
                             }
-                            match resolution.module_type() {
-                                Some(ModuleType::Module) => Some("module"),
-                                Some(ModuleType::CommonJs) => Some("commonjs"),
+                            match ext {
+                                "js" | "ts" | "jsx" | "tsx" | "es" | "es6" => None,
                                 // `.wasm` and other non-JavaScript formats have their
-                                // own answer; keep the previous CommonJS default
-                                // rather than reclassify them by package type.
-                                Some(_) => Some("commonjs"),
-                                // `esm_file_format` consults the package `type` only
-                                // for `.js`/`.ts`, and Node's own ESM_FILE_FORMAT
-                                // also answers with it for extensionless files.
-                                // Extend the fallback to the other source
-                                // extensions oxc registers; every other extension
-                                // keeps the CommonJS default.
-                                None => match ext {
-                                    "js" | "ts" | "jsx" | "tsx" | "es" | "es6" => None,
-                                    _ => Some("commonjs"),
-                                },
+                                // own answer; keep the CommonJS default rather than
+                                // reclassify them by package type.
+                                _ => Some("commonjs"),
                             }
                         }
                     })
-                    // Extensions the loader accepts but the resolver does not
-                    // classify (`.jsx`/`.tsx`/`.es`/`.es6`), plus extensionless
-                    // files, fall back to the resolved package.json `type`:
-                    // `"type": "module"` files run as ESM.
-                    .or_else(|| {
-                        resolution
-                            .package_json()
-                            .and_then(|package_json| package_json.r#type())
-                            .map(|ty| match ty {
-                                PackageType::Module => "module",
-                                PackageType::CommonJs => "commonjs",
-                            })
-                    })
+                    // Node's own ESM_FILE_FORMAT also answers with the package `type`
+                    // for extensionless files, and the source extensions oxc registers
+                    // are treated the same way.
+                    .or_else(|| declared_format(&state, resolver, &resolution, is_dependency))
                     .unwrap_or("commonjs");
                 tracing::debug!(path = ?p, format = ?format);
                 format
@@ -5578,7 +5627,7 @@ fn resolve_file<'env>(
             }
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
-            if settled && let Some(format) = package_file_format(&package_resolver(), p) {
+            if settled && let Some(format) = package_file_format(&state, &package_resolver(), p) {
                 return Ok(Either::A(settled_output(url, format)));
             }
             return add_short_circuit(url, None, context, next_resolve);
@@ -6651,22 +6700,18 @@ type PackageFormat = Option<Option<&'static str>>;
 /// The [`PackageFormat`] of `path`. The resolution that found it describes the package of the
 /// request, and a symbolic link there can lead to a file of another package. So this looks from
 /// the file itself, once for each directory.
-fn package_file_format(resolver: &Resolver, path: &Path) -> PackageFormat {
+fn package_file_format(context: &LoaderContext, resolver: &Resolver, path: &Path) -> PackageFormat {
     match path.extension()?.to_str()? {
         "mjs" => return Some(Some("module")),
         "cjs" => return Some(Some("commonjs")),
         "js" => {}
         _ => return None,
     }
-    let directory = path.parent()?;
-    let context = loader_context();
-    let formats = || context.package_formats.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(format) = formats().get(directory) {
-        return *format;
+    let formats = &context.package_formats;
+    if let Some(format) = formats.get(path) {
+        return format;
     }
-    let name = format!("./{}", path.file_name()?.to_str()?);
-    let (base, specifier) = resolver_request(directory, &name)?;
-    let file = resolver.resolve(&base, &specifier).ok()?;
+    let file = resolve_own(resolver, path)?;
     if file.path() != path {
         return None;
     }
@@ -6677,7 +6722,7 @@ fn package_file_format(resolver: &Resolver, path: &Path) -> PackageFormat {
         Some(ModuleType::CommonJs) => Some("commonjs"),
         _ => None,
     });
-    formats().insert(directory.to_path_buf(), format);
+    formats.insert(path, format);
     format
 }
 

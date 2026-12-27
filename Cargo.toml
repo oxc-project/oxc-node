@@ -93,6 +93,7 @@ oxc = { version = "0.164.0", features = [
 oxc_resolver = { version = "11.25.0" }
 oxc_sourcemap = "11"
 phf = { version = "0.14", features = ["macros"] }
+rustc-hash = "2"
 serde_json = "1"
 simdutf8 = "0.1"
 tracing = "0.1"
