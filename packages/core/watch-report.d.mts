@@ -87,6 +87,13 @@ export declare function reportLoads<F extends (url: string, ...args: any[]) => a
 ): F;
 
 /**
+ * Reports each file that this thread `require()`s to `sink`. The `load` hook of
+ * `module.registerHooks()` does not get a native addon, and Node.js does not report one that a
+ * worker thread loads.
+ */
+export declare function reportRequires(sink: WatchSink): void;
+
+/**
  * For `module.register()`: a port to pass to the hooks thread, whose reports the
  * calling thread forwards to `sink`. It also drains `take` and `takeGlobs` before the
  * process ends, and reports the files the calling thread `require()`s, which the hooks do

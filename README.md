@@ -457,9 +457,9 @@ extension rewriting.
 
 ### Module hooks
 
-`@oxc-node/core/register` uses the synchronous `module.registerHooks()` on Node.js 24.18
-and later 24.x releases, and from 26.2. Other releases run the hooks on the thread of
-`module.register()`.
+`@oxc-node/core/register` uses the synchronous `module.registerHooks()` on Node.js 22.22.3
+and later 22.x releases, 24.11.1 and later 24.x releases, and from 26.0. Other releases run
+the hooks on the thread of `module.register()`.
 
 When your program calls `module.register()`, oxc-node first moves its own hooks to that
 thread. Your hook then gets each specifier as the program wrote it, and can be a

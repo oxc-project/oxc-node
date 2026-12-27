@@ -15,7 +15,14 @@ import {
   runWithCommonJsLoader,
   withLoader,
 } from "./compiled-file.mjs";
-import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
+import {
+  createRelay,
+  flush,
+  reportLoads,
+  reportRequires,
+  watchSink,
+  withFlush,
+} from "./watch-report.mjs";
 
 export { isCompiledToCommonJs, runWithCommonJsLoader } from "./compiled-file.mjs";
 
@@ -551,6 +558,10 @@ export function registerInThread(options) {
   const { takeWatchDependencies, takeWatchGlobs } = options.binding;
   const { load, resolve } = createSyncHooks(options);
   const watch = watchSink();
+  if (watch && !workerThreads.isMainThread) {
+    // No `load` hook gets a native addon, and Node.js reports it only on the main thread.
+    reportRequires(watch);
+  }
   // A hook records what it read or looked for, and then reports it. Only a load expands
   // globs.
   const hooks = registerHooks(

@@ -273,3 +273,21 @@ test("`mock.module()` of `node:test` mocks a TypeScript file and a built-in modu
   const args = [...REGISTER, "--experimental-test-module-mocks", "./main.ts"];
   expect(run(root, args)).toBe("mock mock-host\n");
 });
+
+// On Node.js 22, the hooks of `mock.module()` run after those of `module.registerHooks()`, and tell
+// the mocks of a file apart by the URL that they resolve it to.
+test("`mock.module()` of `node:test` applies to one test only", () => {
+  const mocks =
+    'test("mock", async (t) => {\n' +
+    '  t.mock.module("./value.ts", { namedExports: { value: "mock" } });\n  await print();\n});\n';
+  const root = project({
+    "package.json": JSON.stringify({ type: "module" }),
+    "value.ts": 'export const value: string = "real";\n',
+    "main.ts":
+      'import { test } from "node:test";\n' +
+      'const print = async () => console.log("value:", (await import("./value.ts")).value);\n' +
+      `test("real", print);\n${mocks}test("real again", print);\n${mocks}`,
+  });
+  const args = [...REGISTER, "--experimental-test-module-mocks", "./main.ts"];
+  expect(run(root, args).match(/(?<=value: )\w+/g)).toEqual(["real", "mock", "real", "mock"]);
+});

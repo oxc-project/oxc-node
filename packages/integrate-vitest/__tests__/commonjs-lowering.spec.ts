@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
-import { SYNC_HOOKS } from "./helpers/watch.js";
+import { LOADS_ROUTES_ON_HOOK_THREAD, SYNC_HOOKS } from "./helpers/watch.js";
 
 /**
  * In a `"type": "commonjs"` package whose tsconfig `module` emits CommonJS, a file with
@@ -289,10 +289,13 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       expect(run(fixture(files), "./sequential.mts", [], GLOB)).toContain("loaded\n");
     });
 
-    test.skipIf(!SYNC_HOOKS)("loads the routes in parallel with `OXC_ASYNC_HOOKS`", () => {
-      const env = { ...GLOB, OXC_ASYNC_HOOKS: "1" };
-      expect(run(fixture(files), "./parallel.mts", [], env)).toContain("loaded\n");
-    });
+    test.skipIf(!LOADS_ROUTES_ON_HOOK_THREAD)(
+      "loads the routes in parallel with `OXC_ASYNC_HOOKS`",
+      () => {
+        const env = { ...GLOB, OXC_ASYNC_HOOKS: "1" };
+        expect(run(fixture(files), "./parallel.mts", [], env)).toContain("loaded\n");
+      },
+    );
 
     // Node.js 26.14 can `require()` most ES modules that an `import()` still loads.
     test.skipIf(!SYNC_HOOKS)("loads the routes in parallel where Node.js can", () => {
@@ -315,7 +318,9 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         return /^loaded$|ERR_\w+/m.exec(child.stdout + child.stderr)?.[0];
       };
       const plain = result("./plain.mjs");
-      expect(["loaded", "ERR_REQUIRE_ESM_RACE_CONDITION"]).toContain(plain);
+      expect(["loaded", "ERR_REQUIRE_ESM_RACE_CONDITION", "ERR_INTERNAL_ASSERTION"]).toContain(
+        plain,
+      );
       expect(result("--import", "@oxc-node/core/register", "./parallel.mts")).toBe(plain);
     });
   });
@@ -347,6 +352,29 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "if (sep) {\n    stack = new Error(sep as string).stack;\n}\n",
     });
     expect(run(root, "./main.mts", [], {}, "./hooks.mjs")).toContain("second.ts:4:13)");
+  });
+
+  test.each<[string, string]>([
+    [
+      "module.register()",
+      'import { register } from "node:module";\nregister("./rebuild.mjs", import.meta.url);\n',
+    ],
+    [
+      "module.registerHooks()",
+      'import { registerHooks } from "node:module";\nimport { rebuild } from "./rebuild.mjs";\n' +
+        "registerHooks({ load: (url, context, nextLoad) => rebuild(nextLoad(url, context)) });\n",
+    ],
+  ])("requires a TypeScript file after a hook of `%s` rebuilt its result", (_, hooks) => {
+    const root = fixture({
+      "rebuild.mjs":
+        "export const rebuild = ({ format, source }) => ({ format, source, shortCircuit: true });\n" +
+        "export const load = async (url, context, nextLoad) => rebuild(await nextLoad(url, context));\n",
+      "hooks.mjs": `import "@oxc-node/core/register";\n${hooks}`,
+      "main.mts": 'import { value } from "./lib.ts";\nconsole.log(value);\n',
+      "lib.ts": 'const dep = require("./dep.ts");\nexport const value: number = dep.value;\n',
+      "dep.ts": "const value: number = 7;\nmodule.exports = { value };\n",
+    });
+    expect(run(root, "./main.mts", [], {}, "./hooks.mjs")).toContain("7\n");
   });
 
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {

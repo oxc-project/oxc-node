@@ -298,12 +298,19 @@ export function reportLoads(load, sink) {
   };
 }
 
+let reportsRequires = false;
+
 /**
- * The same for what this thread `require()`s, which `module.register()` hooks do not see. Node.js
- * reports it on the main thread, but not a file whose export names it read before it loaded the
- * file, as it does for one that an imported CommonJS file re-exports.
+ * The same for what this thread `require()`s, which `module.register()` hooks do not see, and the
+ * hooks of `module.registerHooks()` not for a native addon. Node.js reports it on the main thread,
+ * but not a file whose export names it read before it loaded the file, as it does for one that an
+ * imported CommonJS file re-exports.
  */
-function reportRequires(sink) {
+export function reportRequires(sink) {
+  if (reportsRequires) {
+    return;
+  }
+  reportsRequires = true;
   const { load } = Module.prototype;
   Module.prototype.load = function (filename) {
     sink({ "watch:import": [pathToFileURL(filename).href] });
