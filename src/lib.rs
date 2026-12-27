@@ -955,8 +955,9 @@ struct LoaderContext {
     keeps_es_modules: AtomicBool,
     /// Whether this environment's `require()` loads an ES module. Off by default.
     requires_es_modules: AtomicBool,
-    /// See [`set_linking_require`]. Off by default.
-    has_linking_require: AtomicBool,
+    /// Whether `require()` compiles files on the thread that runs them, which
+    /// [`initialize_loader`] says. Off by default.
+    compiles_required_files: AtomicBool,
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
@@ -1129,7 +1130,12 @@ pub fn set_tsconfig_path(path: Option<String>) -> Result<()> {
 
 /// Initialize a loader from its JavaScript environment, already resolved by its
 /// wrapper. `None` selects discovery, without reading the parent process's env.
+///
+/// The wrapper also has to compile the files that `require()` loads, on the thread that runs
+/// them: a file that the load hook compiles to CommonJS can get the ordinary `require()` (see
+/// [`ORDINARY_REQUIRE`]).
 pub fn initialize_loader(path: Option<String>) -> Result<()> {
+    loader_context().compiles_required_files.store(true, Ordering::Relaxed);
     set_tsconfig_override(path, false, "setTsconfigPath()")
 }
 
@@ -1145,6 +1151,7 @@ pub fn initialize_loader_js(path: Option<String>, source: Option<String>) -> Res
         Some("OXC_TSCONFIG_PATH") => "OXC_TSCONFIG_PATH",
         _ => return Err(Error::new(Status::InvalidArg, "Invalid tsconfig source")),
     };
+    loader_context().compiles_required_files.store(true, Ordering::Relaxed);
     set_tsconfig_override(path, false, source)
 }
 
@@ -2025,7 +2032,8 @@ fn loader_requires_esm(major: u32, minor: u32, patch: u32) -> bool {
 
 /// Whether the `require()` that Node.js gives to source from a load hook runs the text on the
 /// disk of a CommonJS file whose source the hook leaves out, with the types of a TypeScript
-/// file. Set, as above, once `detect_runtime_syntax` runs.
+/// file. Until 24.12.0 and 25.2.0 it also cannot link an ES module that has imports
+/// (nodejs/node#60380). Set, as above, once `detect_runtime_syntax` runs.
 static REQUIRE_READS_DISK: AtomicBool = AtomicBool::new(false);
 
 /// Whether a Node.js version sets [`REQUIRE_READS_DISK`], among those that
@@ -2035,19 +2043,6 @@ fn loader_reads_disk(major: u32, minor: u32) -> bool {
         24 => minor < 18,
         26 => minor < 2,
         major => major < 26,
-    }
-}
-
-/// Whether that `require()` also cannot link an ES module that has imports.
-static REQUIRE_CANNOT_LINK: AtomicBool = AtomicBool::new(false);
-
-/// Whether a Node.js version sets [`REQUIRE_CANNOT_LINK`], among those that
-/// [`loader_requires_esm`] accepts. nodejs/node#60380 fixed it in 24.12.0 and 25.2.0.
-fn loader_cannot_link(major: u32, minor: u32) -> bool {
-    match major {
-        24 => minor < 12,
-        25 => minor < 2,
-        major => major < 24,
     }
 }
 
@@ -2076,8 +2071,6 @@ pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
             .store(version.major >= NATIVE_EXPLICIT_RESOURCE_MANAGEMENT_SINCE, Ordering::Relaxed);
         REQUIRE_READS_DISK
             .store(loader_reads_disk(version.major, version.minor), Ordering::Relaxed);
-        REQUIRE_CANNOT_LINK
-            .store(loader_cannot_link(version.major, version.minor), Ordering::Relaxed);
         context.keeps_es_modules.store(
             !(require_module && loader_requires_esm(version.major, version.minor, version.patch)),
             Ordering::Relaxed,
@@ -3502,7 +3495,7 @@ struct ModuleRunner {
     /// Compile the runner's output on to CommonJS (see [`lower_runner_to_commonjs`]).
     /// Needs `sync`.
     commonjs: bool,
-    /// The load hook returns the CommonJS (see [`LINKING_REQUIRE`]).
+    /// The load hook returns the CommonJS (see [`ORDINARY_REQUIRE`]).
     load_hook: bool,
 }
 
@@ -3620,76 +3613,30 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
 
-/// Lets a file that the load hook compiles to CommonJS load a TypeScript file that the
-/// CommonJS loader compiles, where [`REQUIRE_READS_DISK`] says that its `require()` cannot,
-/// and an ES module that has imports, where [`REQUIRE_CANNOT_LINK`] does. The hook has to
-/// return the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs
-/// that source with a `require()` of its own, the only one without a `cache`.
+/// Gives a file that the load hook compiles to CommonJS the ordinary `require()`, in place of the
+/// one of [`REQUIRE_READS_DISK`], the only one without a `cache`. The hook has to return the
+/// source, from which `cjs-module-lexer` reads the named exports.
 ///
-/// This is a function that puts `linking_require.js` on `Module`, for all the files that a
-/// thread runs. `linking-require.mjs` calls it there, and each file then has only
-/// [`CALL_LINKING_REQUIRE`].
-static LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
-    let allocator = Allocator::default();
-    let script = include_str!("linking_require.js");
-    let ParserReturn { program, diagnostics, .. } =
-        Parser::new(&allocator, script, SourceType::script()).parse();
-    debug_assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let CodegenReturn { code, .. } =
-        Codegen::new().with_options(CodegenOptions::minify()).build(&program);
-    format!(
-        "(Module, builtin) => {{
-  const wrap = Module.__oxcNodeRequire ?? ({code})(Module, builtin, {cannot_link});
-  Reflect.defineProperty(Module, \"__oxcNodeRequire\", {{ value: wrap }});
-  return wrap;
-}}",
-        code = code.trim_end().trim_end_matches(';'),
-        cannot_link = REQUIRE_CANNOT_LINK.load(Ordering::Relaxed),
-    )
-});
-
-/// Short, because a coverage report without source maps reads the positions in the compiled
-/// file as those in the source.
-const CALL_LINKING_REQUIRE: &str =
-    "require = module.constructor.__oxcNodeRequire(require, module);\n";
-
-/// For a loader that does not call [`LINKING_REQUIRE`] where the program runs. Each file
-/// carries it, because any can be the first to run. It is a string, which costs little to
-/// parse. The file can declare any name but those in [`COMMONJS_RESERVED`], so this reads
-/// another global only in a `try`. It does not `require()` the built-in modules: the hooks of
-/// the program would see the request.
-static INLINE_LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "require = (module.constructor.__oxcNodeRequire ?? ((Module) => {{
-  let builtin;
-  try {{
-    builtin = globalThis.process.getBuiltinModule.bind();
-  }} catch {{}}
-  builtin ??= Module.createRequire(module.filename);
-  return builtin(\"node:vm\").runInThisContext({script}, \"@oxc-node/core/linking_require.js\")(
-    Module, builtin,
-  );
-}})(module.constructor))(require, module);
-",
-        script = serde_json::Value::from(LINKING_REQUIRE.as_str()),
-    )
-});
-
-/// The script of a function that takes `Module` and a function that gives a built-in module by
-/// its `node:` name. A thread that runs files compiled to CommonJS calls it once: it wraps the
-/// `require()` that this version of Node.js gives such a file. Nothing where Node.js needs no
-/// such function. The thread that compiles the files then needs [`set_linking_require`].
-#[cfg_attr(feature = "napi", napi)]
-pub fn get_linking_require() -> Option<String> {
-    REQUIRE_READS_DISK.load(Ordering::Relaxed).then(|| LINKING_REQUIRE.clone())
-}
-
-/// Whether each thread that runs a file that this one compiles has what
-/// [`get_linking_require`] gives. Without it, each file carries the script.
-#[cfg_attr(feature = "napi", napi)]
-pub fn set_linking_require(installed: bool) {
-    loader_context().has_linking_require.store(installed, Ordering::Relaxed);
-}
+/// Node.js marks a file that its ES module loader runs, and the CommonJS loader runs a file with
+/// the mark again. Without the mark, it gives the `exports` of a file that still runs, and also of
+/// one that failed. So this takes the mark away while the file runs.
+///
+/// Without [`initialize_loader`], a file keeps the `require()` of Node.js, which gets the files
+/// from the load hook: the ordinary one would not compile them.
+///
+/// The file can declare any name but those in [`COMMONJS_RESERVED`].
+const ORDINARY_REQUIRE: &str = "require = ((mark) => {
+  if (require.cache || !module[mark]) return require;
+  module[mark] = false;
+  (async () => {
+    await null;
+    module[mark] = true;
+  })();
+  return Object.assign(function require(id) {
+    return module.require(id);
+  }, module.constructor.createRequire(module.filename));
+})(Object.getOwnPropertySymbols(module).find((key) => key.description === \"kIsCachedByESMLoader\"));
+";
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -4337,12 +4284,12 @@ fn lower_runner_to_commonjs<'a>(
     prelude.insert_str(helpers_start, &helpers);
     let requires = replacements.values().any(|replacement| replacement.contains("require("))
         || scoping.root_unresolved_references().contains_key(&Ident::from("require"));
-    if load_hook && requires && REQUIRE_READS_DISK.load(Ordering::Relaxed) {
-        let installed = loader_context().has_linking_require.load(Ordering::Relaxed);
-        prelude.insert_str(
-            helpers_start,
-            if installed { CALL_LINKING_REQUIRE } else { &INLINE_LINKING_REQUIRE },
-        );
+    if load_hook
+        && requires
+        && REQUIRE_READS_DISK.load(Ordering::Relaxed)
+        && loader_context().compiles_required_files.load(Ordering::Relaxed)
+    {
+        prelude.insert_str(helpers_start, ORDINARY_REQUIRE);
     }
 
     let (directives, prelude) = parse_generated(&ast, &prelude);
@@ -7442,22 +7389,6 @@ mod tests {
             ((27, 0), false),
         ] {
             assert_eq!(super::loader_reads_disk(version.0, version.1), reads_disk, "{version:?}");
-        }
-    }
-
-    #[test]
-    fn loader_cannot_link_versions() {
-        for (version, cannot_link) in [
-            ((22, 22), true),
-            ((22, 24), true),
-            ((24, 8), true),
-            ((24, 11), true),
-            ((24, 12), false),
-            ((25, 1), true),
-            ((25, 2), false),
-            ((26, 0), false),
-        ] {
-            assert_eq!(super::loader_cannot_link(version.0, version.1), cannot_link, "{version:?}");
         }
     }
 

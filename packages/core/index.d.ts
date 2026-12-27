@@ -96,14 +96,6 @@ export interface FrozenTsconfig {
 export declare function getImportGlob(): boolean
 
 /**
- * The script of a function that takes `Module` and a function that gives a built-in module by
- * its `node:` name. A thread that runs files compiled to CommonJS calls it once: it wraps the
- * `require()` that this version of Node.js gives such a file. Nothing where Node.js needs no
- * such function. The thread that compiles the files then needs [`set_linking_require`].
- */
-export declare function getLinkingRequire(): string | null
-
-/**
  * The mode last passed to [`set_transform_deps`] — `"off"`, `"typescript"`
  * or `"all"` — or `null` when there is no override, including after it was
  * cleared. An explicit `"off"` round-trips: returning `null` for it would
@@ -207,12 +199,6 @@ export interface ResolveFnOutput {
  * context starts without the override.
  */
 export declare function setImportGlob(enabled: boolean): void
-
-/**
- * Whether each thread that runs a file that this one compiles has what
- * [`get_linking_require`] gives. Without it, each file carries the script.
- */
-export declare function setLinkingRequire(installed: boolean): void
 
 /**
  * Transform `node_modules` dependencies too, as `OXC_TRANSFORM_ALL` does, but
