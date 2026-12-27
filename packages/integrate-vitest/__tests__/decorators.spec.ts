@@ -195,8 +195,8 @@ export {};
   test.each([
     ["an ES module", { type: "module" }, 'import * as m from "./lib.ts";'],
     // Without a `"type"`, `lib.ts` runs as an ES module, whatever the tsconfig's `module`.
-    // Below Node.js 26.2 the main thread transforms it and the hook thread resolves the
-    // helpers it imports.
+    // With `module.register()`, the main thread transforms it and the hook thread resolves
+    // the helpers it imports.
     ["an ES module loaded by require()", {}, 'const m = require("./lib.ts");'],
     [
       "a file compiled to CommonJS",

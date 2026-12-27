@@ -407,14 +407,14 @@ function load(url, context, nextLoad) {
  * - Until https://github.com/nodejs/node/pull/62920 `require()` inside an imported
  *   CommonJS module short-circuited incorrectly whenever a synchronous load hook handed
  *   back source for it, so a `.ts` entry point in a CommonJS package could not
- *   `require()` its own files. Fixed in v26.2.0. The `load` hook above only defers a
- *   CommonJS result when its source is the file itself — when another hook, or a
- *   fileless URL, supplies the source it is transformed and returned — so this defect
- *   can still reach it. v26.2.0 stays the floor anyway: it is the first release where
- *   the synchronous hooks are complete regardless of what a hook returns, and every
- *   runtime below it keeps exactly the behaviour it has today.
+ *   `require()` its own files. Fixed in v24.18.0 and v26.2.0, and never in a 22.x or 25.x
+ *   release. The `load` hook above only defers a CommonJS result when its source is the
+ *   file itself. When another hook, or a fileless URL, supplies the source, it is
+ *   transformed and returned, so this defect can still reach it. The releases with the
+ *   fix are therefore the floor: there the synchronous hooks are complete regardless of
+ *   what a hook returns.
  *
- * Below v26.2.0 `module.register()` therefore stays in use, deprecation warning included.
+ * Every other release keeps `module.register()`, deprecation warning included.
  *
  * @returns {boolean}
  */
@@ -423,7 +423,7 @@ function canRegisterSyncHooks() {
     return false;
   }
   const [major, minor] = process.versions.node.split(".", 2).map(Number);
-  return major > 26 || (major === 26 && minor >= 2);
+  return major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
 }
 
 // `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and

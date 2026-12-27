@@ -8,8 +8,8 @@ import { afterAll, describe, expect, test } from "vitest";
 /**
  * `import.meta.glob`, expanded by the transform as Vite expands it, once
  * `OXC_IMPORT_GLOB` turns it on. Each case runs a script under the register
- * hooks: the in-thread hooks on Node.js 26.2 and later, the `module.register()`
- * thread before that, and the `pirates` hook for `require()`.
+ * hooks: the in-thread hooks on Node.js 24.18 and 26.2 or later, the `module.register()`
+ * thread on the other releases, and the `pirates` hook for `require()`.
  */
 const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.meta.url)));
 // By its real path, as in watch-report.spec.ts: the binding package is found from there.

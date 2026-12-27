@@ -297,10 +297,10 @@ jobs:
             target: aarch64-pc-windows-msvc
             architecture: arm64
         node: &test-nodes
+          # The hooks run with `module.register()` on 22, and with `module.registerHooks()`
+          # on 24 and 26.
           - "22"
           - "24"
-          # The synchronous `module.registerHooks()` path only runs from v26.2.0 up, so
-          # without a 26 job nothing here exercises it.
           - "26"
         transform_all:
           - "true"
@@ -384,8 +384,6 @@ jobs:
         node:
           - "22"
           - "24"
-          # The synchronous `module.registerHooks()` path only runs from v26.2.0 up, so
-          # without a 26 job no Linux target exercises it.
           - "26"
         exclude:
           - target: armv7-unknown-linux-gnueabihf
@@ -520,6 +518,8 @@ jobs:
         include:
           - { host: ubuntu-latest, node: "22", transform_all: "false" }
           - { host: ubuntu-latest, node: "22", transform_all: "true" }
+          # The last release of Node.js 24 that runs the hooks with `module.register()`.
+          - { host: ubuntu-latest, node: "24.17", transform_all: "false" }
           - { host: ubuntu-latest, node: "24", transform_all: "false" }
           - { host: ubuntu-latest, node: "24", transform_all: "true" }
           - { host: ubuntu-latest, node: "26", transform_all: "false" }
