@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use url::Url;
+
 /// What a project is written in. Its name is also the one of its directory and its benchmarks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -112,7 +114,7 @@ fn copy(from: &Path, to: &Path, extension: &str, files: &mut Vec<PathBuf>) {
 }
 
 /// Leaves a file alone that is there already: another process may be reading it.
-fn write(path: &Path, text: &str) {
+pub fn write(path: &Path, text: &str) {
     if fs::read_to_string(path).is_ok_and(|written| written == text) {
         return;
     }
@@ -120,17 +122,9 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-/// The specifiers that a file of RxJS imports from. Each of its declarations is on one line, or
-/// ends on a line that starts with the `}` of its names.
-pub fn imports(source: &str) -> impl Iterator<Item = &str> {
-    source
-        .lines()
-        .filter(|line| ["import ", "export ", "}"].iter().any(|start| line.starts_with(start)))
-        .filter_map(|line| line.split_once(" from '")?.1.split_once('\'').map(|(name, _)| name))
-}
-
+/// The `file:` URL of a path. `resolve` may escape more characters, so its URL is a module's name.
 pub fn url(path: &Path) -> String {
-    format!("file://{}", path.to_str().unwrap())
+    Url::from_file_path(path).unwrap().into()
 }
 
 pub fn read(path: &Path) -> String {

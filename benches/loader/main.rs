@@ -10,9 +10,11 @@
 //! cargo bench
 //! ```
 //!
+//! On Windows this runs `transform` and `module-runner` only: see [`bench_hooks`].
+//!
 //! The JavaScript of `packages/core` does not run here. `packages/bench` measures it, by time.
 
-use criterion::{criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 
 mod hooks;
 mod node_api;
@@ -26,11 +28,17 @@ fn expect<T>(result: napi::Result<T>) -> T {
     result.unwrap_or_else(|error| panic!("{}", error.reason))
 }
 
-criterion_group!(
-    benches,
-    transform::bench_transform,
-    hooks::bench_resolve,
-    hooks::bench_load,
-    hooks::bench_startup,
-);
+/// With MSVC, napi-sys does not link to Node-API: it looks each function up in the exports of the
+/// running program, and those of `node_api.rs` are not there.
+fn bench_hooks(criterion: &mut Criterion) {
+    if cfg!(target_env = "msvc") {
+        eprintln!("Skipped `resolve`, `load` and `startup`: they do not run on Windows");
+        return;
+    }
+    hooks::bench_resolve(criterion);
+    hooks::bench_load(criterion);
+    hooks::bench_startup(criterion);
+}
+
+criterion_group!(benches, transform::bench_transform, bench_hooks);
 criterion_main!(benches);

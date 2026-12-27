@@ -122,6 +122,7 @@ idna = "1.1.0"
 [dev-dependencies]
 criterion2 = { version = "3.2.0", default-features = false }
 idna = "1.1.0"
+url = "2"
 
 [build-dependencies]
 napi-build = "2"

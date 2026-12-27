@@ -2,14 +2,19 @@
 
 use std::{
     cell::LazyCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hint::black_box,
-    path::{Component, Path, PathBuf},
+    path::Path,
     thread,
 };
 
 use criterion::Criterion;
 use napi::{Env, bindgen_prelude::*};
+use oxc::{
+    allocator::Allocator,
+    parser::{ParseOptions, Parser},
+    span::SourceType,
+};
 use oxc_node::{
     CapturedLoaderContext, LoadContext, LoadFnOutput, OxcResolveOptions, OxcTransformer,
     ResolveContext, create_resolve, load,
@@ -18,7 +23,7 @@ use oxc_node::{
 use crate::{
     HELPERS, expect,
     node_api::{self, Value},
-    project::{Kind, Project, imports, read, url},
+    project::{Kind, Project, read, url, write},
 };
 
 struct Import {
@@ -111,58 +116,45 @@ impl Loader {
     }
 }
 
-/// Every import of the project's files, each with what `specifier` makes of it.
-fn all_imports(project: &Project, specifier: impl Fn(&Path, &str) -> String) -> Vec<Import> {
-    project
-        .files
-        .iter()
-        .flat_map(|file| {
-            imports(&read(file))
-                .map(|import| Import {
-                    specifier: specifier(file, import),
-                    parent: Some(url(file)),
-                })
-                .collect::<Vec<_>>()
-        })
+/// A file as the default `load` returns it, with the URL and the format from `resolve`.
+fn module(loader: &Loader, file: &Path) -> Module {
+    let (url, format) = loader.resolve(&Import { specifier: url(file), parent: None });
+    Module { url, format: format.unwrap(), source: read(file).leak() }
+}
+
+fn all_modules(project: &Project, loader: &Loader) -> Vec<Module> {
+    project.files.iter().map(|file| module(loader, file)).collect()
+}
+
+/// What Node.js asks for when it links a module: each specifier in the compiled code once, in
+/// order. An import of nothing but types is not in there.
+fn imports(loader: &Loader, module: &Module) -> Vec<Import> {
+    let Some(Either4::A(source)) = loader.load(module).source else { panic!("{}", module.url) };
+    let allocator = Allocator::default();
+    let options = ParseOptions { build_module_record: true, ..ParseOptions::default() };
+    let parsed = Parser::new(&allocator, &source, SourceType::mjs()).with_options(options).parse();
+    let record = parsed.module_record.unwrap();
+    let mut requests: Vec<_> =
+        record.requested_modules.iter().map(|(name, uses)| (uses[0].span.start, name)).collect();
+    requests.sort_unstable_by_key(|(start, _)| *start);
+    requests
+        .into_iter()
+        .map(|(_, name)| Import { specifier: name.to_string(), parent: Some(module.url.clone()) })
         .collect()
 }
 
 /// A relative import as one of the tsconfig's `@/*` alias.
-fn alias(project: &Project, file: &Path, specifier: &str) -> String {
-    let mut path = PathBuf::new();
-    for component in file.parent().unwrap().join(specifier).components() {
-        match component {
-            Component::ParentDir => {
-                path.pop();
-            }
-            Component::CurDir => {}
-            _ => path.push(component),
-        }
-    }
-    format!("@/{}", path.strip_prefix(project.root.join("src")).unwrap().to_str().unwrap())
+fn alias(loader: &Loader, import: Import) -> Import {
+    let (url, _) = loader.resolve(&import);
+    let path = url.rsplit_once("/src/").and_then(|(_, path)| path.strip_suffix(".ts")).unwrap();
+    Import { specifier: format!("@/{path}"), ..import }
 }
 
-/// The project's files as the default `load` returns them, with the format from `resolve`.
-fn all_modules(project: &Project, loader: &Loader) -> Vec<Module> {
-    project
-        .files
-        .iter()
-        .map(|file| {
-            let (url, format) = loader.resolve(&Import { specifier: url(file), parent: None });
-            Module { url, format: format.unwrap(), source: read(file).leak() }
-        })
-        .collect()
-}
-
-/// Packages and built-in modules, imported from each of the project's files.
-fn package_imports(project: &Project) -> Vec<Import> {
-    let specifiers = ["node:fs", "path", "conditions", "conditions/features/one", "@scope/main"];
-    let import = |file: &PathBuf| {
-        let parent = Some(url(file));
-        specifiers
-            .map(|specifier| Import { specifier: specifier.to_owned(), parent: parent.clone() })
-    };
-    project.files.iter().flat_map(import).collect()
+/// Packages and built-in modules, imported from a module.
+fn package_imports(module: &Module) -> [Import; 5] {
+    ["node:fs", "path", "conditions", "conditions/features/one", "@scope/main"].map(|specifier| {
+        Import { specifier: specifier.to_owned(), parent: Some(module.url.clone()) }
+    })
 }
 
 pub fn bench_resolve(criterion: &mut Criterion) {
@@ -171,10 +163,12 @@ pub fn bench_resolve(criterion: &mut Criterion) {
         let setup = LazyCell::new(|| {
             let project = Project::new(Kind::Module);
             let loader = Loader::new(&project);
-            let imports = match name {
-                "relative" => all_imports(&project, |_, import| import.to_owned()),
-                "paths" => all_imports(&project, |file, import| alias(&project, file, import)),
-                _ => package_imports(&project),
+            let modules = all_modules(&project, &loader);
+            let relative = modules.iter().flat_map(|module| imports(&loader, module));
+            let imports: Vec<_> = match name {
+                "relative" => relative.collect(),
+                "paths" => relative.map(|import| alias(&loader, import)).collect(),
+                _ => modules.iter().flat_map(package_imports).collect(),
             };
             // Without an answer of its own, oxc-node hands the specifier to Node.js as it is.
             for import in &imports {
@@ -212,29 +206,44 @@ pub fn bench_load(criterion: &mut Criterion) {
     group.finish();
 }
 
-/// `node ./src/index.ts` in a new process: each file is loaded and each of its imports resolved
+/// `node ./src/main.ts` in a new process: each file is loaded and each of its imports resolved
 /// once, and oxc-node has read no `tsconfig.json`, `package.json` or directory yet.
 pub fn bench_startup(criterion: &mut Criterion) {
     let setup = LazyCell::new(|| {
         let project = Project::new(Kind::Module);
-        let entry = Import { specifier: url(&project.root.join("src/index.ts")), parent: None };
         let loader = Loader::new(&project);
+        // `index.ts` exports some types by name, which only a compiler that reads all files can
+        // remove. Node.js would not find them, so the entry point exports the same files by `*`.
+        let index = module(&loader, &project.root.join("src/index.ts"));
+        let exports = imports(&loader, &index)
+            .iter()
+            .map(|import| format!("export * from '{}';\n", import.specifier))
+            .collect::<String>();
+        let main = project.root.join("src/main.ts");
+        write(&main, &exports);
+
+        let entry = Import { specifier: url(&main), parent: None };
         let mut modules: HashMap<_, _> = all_modules(&project, &loader)
             .into_iter()
+            .chain([module(&loader, &main)])
             .map(|module| (module.url.clone(), module))
             .collect();
         // The modules in the order that they load in, each with what it imports.
         let mut graph = Vec::new();
-        let mut queue = VecDeque::from([entry.specifier.clone()]);
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::from([loader.resolve(&entry).0]);
         while let Some(url) = queue.pop_front() {
-            // A module that several others import is in the queue once for each of them.
-            let Some(module) = modules.remove(&url) else { continue };
-            let imports: Vec<_> = imports(module.source)
-                .map(|import| Import { specifier: import.to_owned(), parent: Some(url.clone()) })
-                .collect();
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let module = modules.remove(&url).unwrap_or_else(|| panic!("no source for {url}"));
+            let imports = imports(&loader, &module);
             queue.extend(imports.iter().map(|import| loader.resolve(import).0));
             graph.push((module, imports));
         }
+        // Its other two imports are types.
+        let map = graph.iter().find(|(module, _)| module.url.ends_with("/operators/map.ts"));
+        assert_eq!(map.map(|(_, imports)| imports.len()), Some(2), "imports of map.ts");
         (project, entry, graph)
     });
     criterion.bench_function("startup", |bencher| {
