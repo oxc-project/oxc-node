@@ -12,6 +12,11 @@ const REGISTER = new URL("../../core/register.mjs", import.meta.url).href;
 
 const LOADER = ["--import", REGISTER];
 
+// Each thread has a WASI binding of its own. A worker does not know what the main thread found, so
+// its maps have the source, and so do those of the thread of `module.register()`, which loads the
+// ES modules in older versions of Node.js.
+const WASI = process.env.NAPI_RS_FORCE_WASI === "true";
+
 const root = mkdtempSync(join(tmpdir(), "oxc-node-map-content-"));
 afterAll(() => rmSync(root, { force: true, recursive: true }));
 
@@ -87,10 +92,10 @@ test.each(["module.mts", "commonjs.cts", "a#b%20c/module.mts"])(
 
 describe.each(["./module.mts", "./commonjs.cts"])("the map of %s", (name) => {
   // The map of a file that `require()` loads has its path, and a Windows path is not a URL.
-  test.skipIf(process.platform === "win32" && name.endsWith(".cts"))("has no source", () => {
+  const keepsSource = name.endsWith(".cts") ? process.platform === "win32" : WASI;
+  test.skipIf(keepsSource)("has no source", () => {
     expect(sourcesContent(name)).toEqual([]);
-    // Each thread has a WASI binding of its own, which does not know the main thread.
-    if (process.env.NAPI_RS_FORCE_WASI !== "true") {
+    if (!WASI) {
       expect(read([...LOADER, "./worker.mjs", name])).toEqual([]);
       expect(read([...LOADER, "./worker.mjs", name, ...LOADER])).toEqual([]);
     }
