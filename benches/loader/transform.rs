@@ -8,7 +8,7 @@ use napi::Either;
 use oxc_node::{OxcTransformer, transform_module_runner};
 
 use crate::{
-    HELPERS, expect,
+    HELPERS, discover_tsconfig, expect,
     project::{Kind, Project, read},
 };
 
@@ -22,6 +22,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 pub fn bench_transform(criterion: &mut Criterion) {
+    discover_tsconfig();
     let files: [(&str, &dyn Fn() -> PathBuf); 3] = [
         ("ajax.ts", &ajax),
         // Legacy decorators with their metadata, and enums.

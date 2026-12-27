@@ -22,7 +22,7 @@ use oxc_node::{
 };
 
 use crate::{
-    HELPERS, expect,
+    HELPERS, discover_tsconfig, expect,
     node_api::{self, Value},
     project::{Kind, Project, read, url, write},
 };
@@ -50,9 +50,12 @@ impl Loader {
     /// from a new thread.
     fn new(project: &Project) -> Self {
         let cwd = project.root.to_str().unwrap().to_owned();
-        let context = thread::spawn(|| OxcTransformer::new(Some(cwd), None).capture_context())
-            .join()
-            .unwrap();
+        let context = thread::spawn(|| {
+            discover_tsconfig();
+            OxcTransformer::new(Some(cwd), None).capture_context()
+        })
+        .join()
+        .unwrap();
         Self { env: node_api::env(), context }
     }
 

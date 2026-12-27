@@ -28,6 +28,12 @@ fn expect<T>(result: napi::Result<T>) -> T {
     result.unwrap_or_else(|error| panic!("{}", error.reason))
 }
 
+/// Has this thread use the `tsconfig.json` next to each file, whatever `TS_NODE_PROJECT` and
+/// `OXC_TSCONFIG_PATH` are in the shell.
+fn discover_tsconfig() {
+    expect(oxc_node::initialize_loader(None));
+}
+
 /// With MSVC, napi-sys does not link to Node-API: it looks each function up in the exports of the
 /// running program, and those of `node_api.rs` are not there.
 fn bench_hooks(criterion: &mut Criterion) {
