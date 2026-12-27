@@ -299,12 +299,13 @@ if (util.getCallSites && (!earlierCjsHandler || earlierCjsHandler[CJS_HANDLER]))
  * The discriminator is `importAttributes`, the field that decides whether the native
  * hooks can run at all: `createResolve` and `load` both take it as a required property
  * and reject a context without it. A CommonJS context never carries it, an ESM context
- * always does — even when empty. `conditions` cannot be used for this: `--conditions`
+ * always does — even when empty, or null from `mock.module()` of `node:test` on older
+ * releases. `conditions` cannot be used for this: `--conditions`
  * appends its values to *every* request, so `--conditions=require` would send imports
  * down the CommonJS path (`ERR_MODULE_NOT_FOUND` for an extensionless specifier) and
  * `--conditions=import` would send `require()` down the ESM one.
  *
- * @param {{ importAttributes?: Record<string, string> } | undefined} context
+ * @param {{ importAttributes?: Record<string, string> | null } | undefined} context
  * @returns {boolean}
  */
 function isCommonJsRequire(context) {

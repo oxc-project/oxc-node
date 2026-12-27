@@ -4972,11 +4972,22 @@ fn breaks_inside(line_starts: &[usize], mut ranges: Vec<(u32, u32)>) -> Vec<bool
 pub struct ResolveContext {
     /// Export conditions of the relevant `package.json`
     pub conditions: Vec<String>,
-    /// An object whose key-value pairs represent the assertions for the module to import
-    pub import_attributes: HashMap<String, String>,
+    /// An object whose key-value pairs represent the assertions for the module to import.
+    /// `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+    pub import_attributes: Either<HashMap<String, String>, Null>,
 
     #[napi(js_name = "parentURL")]
     pub parent_url: Option<String>,
+}
+
+impl ResolveContext {
+    /// The import attributes, or `None` for a request without any.
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        match &self.import_attributes {
+            Either::A(attributes) if !attributes.is_empty() => Some(attributes),
+            _ => None,
+        }
+    }
 }
 
 #[napi(object)]
@@ -5479,11 +5490,11 @@ fn resolve_file<'env>(
     // and `commonjs-typescript` send a dependency this process transforms
     // back to Node.js' type-stripping translator, which refuses
     // `node_modules` outright before `load` can run (issue #821).
-    if !context.import_attributes.is_empty() {
+    if let Some(attributes) = context.attributes() {
         tracing::debug!(
             "short-circuiting import attributes resolve: {}, attributes: {:?}",
             specifier,
-            context.import_attributes
+            attributes
         );
         return fixup_typescript_dep_format(next_resolve.call((specifier, Some(context)).into())?);
     };
@@ -5592,7 +5603,8 @@ fn resolve_file<'env>(
 /// The format to report for a JSON module: `json` when the caller wrote an import
 /// attribute, `module` otherwise so that [`load`] can synthesise its named exports.
 fn json_format(context: &ResolveContext) -> &'static str {
-    if context.import_attributes.contains_key("type") { "json" } else { "module" }
+    let has_type = context.attributes().is_some_and(|attributes| attributes.contains_key("type"));
+    if has_type { "json" } else { "module" }
 }
 
 // Same rationale as `ResolveContext` above: kept compiled for marshalling
