@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { isMainThread, MessageChannel } from "node:worker_threads";
 
+import { installCompiledFile } from "./compiled-file.mjs";
 import {
   createResolve,
   enableWatchReport,
@@ -199,6 +200,8 @@ function initialize(data) {
   if (typeof data?.importGlob === "boolean") {
     setImportGlob(data.importGlob);
   }
+  // This thread also runs files that it compiles: the hooks that the program registers later.
+  installCompiledFile();
 }
 
 export { initialize, loadHook as load, resolveHook as resolve };

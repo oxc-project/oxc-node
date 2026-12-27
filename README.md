@@ -477,6 +477,11 @@ register("./hooks.js", require("node:url").pathToFileURL(__filename));
 
 Absent, empty, `0` and `false` keep the synchronous hooks.
 
+On that thread, Node.js 24.18 and later 24.x releases, and Node.js 26.2 and later, give the
+files that oxc-node [compiles to CommonJS](#es-module-syntax-in-a-commonjs-package) a
+`require()` of their own. It has no `require.cache`, and an import of a JSON file that
+CommonJS code read first fails with `ERR_INTERNAL_ASSERTION`.
+
 Node.js runs the last hook of `module.registerHooks()` first. A `resolve` hook that your
 program registers before `@oxc-node/core/register` gets the URL that oxc-node found, so
 register it after that import. Register a `load` hook that returns TypeScript before the

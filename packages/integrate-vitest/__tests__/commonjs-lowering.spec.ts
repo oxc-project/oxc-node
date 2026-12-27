@@ -44,10 +44,6 @@ const REPLACES_REQUIRE =
   LOWERS &&
   (MAJOR < 24 || (MAJOR === 24 && MINOR < 18) || MAJOR === 25 || (MAJOR === 26 && MINOR < 2));
 
-// The releases where the thread of the hooks of `module.register()` can `require()` a module.
-const REGISTERS_COMMONJS_HOOKS =
-  (MAJOR === 24 && MINOR >= 12) || (MAJOR === 25 && MINOR >= 2) || MAJOR > 25;
-
 function fixture(
   files: Record<string, string>,
   compilerOptions: Record<string, unknown> = NODENEXT,
@@ -1116,8 +1112,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1\n");
   });
 
-  // Elsewhere, Node.js cannot `require()` a module on the thread of the hooks.
-  test.skipIf(!REGISTERS_COMMONJS_HOOKS)("compiles the hooks that a program registers", () => {
+  test("compiles the hooks that a program registers", () => {
     const root = fixture({
       "typed.ts": 'const text: string = "hello";\nmodule.exports = { text };\n',
       "hooks.ts":

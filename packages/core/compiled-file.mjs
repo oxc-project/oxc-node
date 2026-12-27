@@ -7,9 +7,10 @@ const COMPILED_FILE = Symbol.for("@oxc-node/core:compiledFile");
 
 /**
  * Installs the functions that a file calls first and last when the `load` hook compiled it to
- * CommonJS and the hooks run on the thread of `module.register()`. A loader calls this on the
- * thread of the program, where it also has to compile the files that `require()` loads. Without
- * this, the file keeps the `require()` of Node.js, which gets those files from the hooks.
+ * CommonJS and the hooks run on the thread of `module.register()`. A loader calls this on each
+ * thread that runs such files. On the thread of the program, it also has to compile the files that
+ * `require()` loads. Without this, a file keeps the `require()` of Node.js, which gets those files
+ * from the hooks.
  */
 export function installCompiledFile() {
   // Read before a program can replace it.
