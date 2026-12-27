@@ -7,6 +7,9 @@
 // static import. The CommonJS loader can link: it runs an ES module whose only import is the
 // stopped one, by its URL. This `require()` then finds it linked.
 //
+// It also runs the text on the disk of a file that the load hook leaves to the CommonJS loader,
+// so the CommonJS loader gets the TypeScript ones.
+//
 // The code of the file can declare any name but those in `COMMONJS_RESERVED`, so this uses
 // another global only in a `try`.
 if (!require.cache) {
@@ -29,12 +32,25 @@ if (!require.cache) {
         running: 0,
         toPath: builtin("node:url").fileURLToPath,
         decoder: new (builtin("node:util").TextDecoder)(),
-        readFile: builtin("node:fs").readFileSync,
+        isProxy: builtin("node:util").types.isProxy,
+        getCallSites: builtin("node:util").getCallSites,
+        // Not the global `Error`, which the program can replace.
+        Error: builtin("node:vm").runInThisContext("Object.getPrototypeOf(TypeError)"),
+        // Not its `readFileSync`, which a test can replace for a time.
+        fs: builtin("node:fs"),
         escape: builtin("node:querystring").escape,
+        registerHooks: Module.registerHooks,
+        // The files that the load hook left to the CommonJS loader, by URL, and whether the
+        // `require()` of a compiled file keeps them too.
+        uncompiled: Object.create(null),
       };
       if (Object.isExtensible(Module)) {
         Module[key] = state;
       }
+    }
+    if (!state.registerHooks) {
+      // The program removed it.
+      return load;
     }
     const { toPath } = state;
 
@@ -49,9 +65,23 @@ if (!require.cache) {
       );
     };
 
-    // Other code can make requests too: a hook that loads a module to resolve another one.
-    const isFrom = ({ parentURL }, filename) =>
-      parentURL?.startsWith("file:") && toPath(parentURL) === filename;
+    // Node.js marks a file that the CommonJS loader did not start.
+    const unstarted = Object.getOwnPropertySymbols(module).find(
+      ({ description }) => description === "kIsCachedByESMLoader",
+    );
+
+    // Other code can make requests too: a hook that loads a module to resolve another one, or a
+    // patched `Module._resolveFilename` that calls `parent.require()`. The CommonJS loader has no
+    // import attributes.
+    const isFrom = ({ parentURL, importAttributes }, filename, commonjs = false) =>
+      (importAttributes === undefined) === commonjs &&
+      parentURL?.startsWith("file:") &&
+      toPath(parentURL) === filename;
+
+    const fromDisk = (path) => ({
+      format: "commonjs",
+      source: state.fs.readFileSync(path, "utf8"),
+    });
 
     // With a hook like these, Node.js 24.8 to 24.11.0 reject the null source that stands for a
     // CommonJS file on the disk.
@@ -67,7 +97,7 @@ if (!require.cache) {
         ) {
           throw error;
         }
-        return { format: "commonjs", source: state.readFile(toPath(url)), shortCircuit: true };
+        return { ...fromDisk(toPath(url)), shortCircuit: true, fromDisk: true };
       }
     };
 
@@ -75,13 +105,23 @@ if (!require.cache) {
     // the `require()` of this file, whose request the hooks of the outer one must not take.
     let current;
 
-    // Gives the next request from `filename` these results, in place of the other hooks.
-    const provide = (filename, resolved, loaded) => {
-      const hooks = Module.registerHooks({
+    // Gives the next request from `filename` these results, in place of the other hooks. `loaded`
+    // is a function, because a patched `Module._load` can answer without the file. It can also
+    // make requests of its own first, so a request of the CommonJS loader has to be for `path`.
+    const provide = (filename, resolved, loaded, path) => {
+      const commonjs = path !== undefined;
+      let provided = false;
+      const hooks = state.registerHooks({
         resolve(specifier, context, nextResolve) {
-          if (current !== hooks || !isFrom(context, filename)) {
+          if (
+            provided ||
+            current !== hooks ||
+            !isFrom(context, filename, commonjs) ||
+            (commonjs && specifier !== path)
+          ) {
             return nextResolve(specifier, context);
           }
+          provided = true;
           if (loaded === undefined) {
             hooks.deregister();
           }
@@ -92,10 +132,99 @@ if (!require.cache) {
             return loadNext(url, context, nextLoad);
           }
           hooks.deregister();
-          return { ...loaded, shortCircuit: true };
+          // The CommonJS loader has formats of its own for a TypeScript file.
+          const result = loaded();
+          const format = commonjs ? context.format : result.format;
+          return { ...result, format, shortCircuit: true };
         },
       });
       return hooks;
+    };
+
+    // With such a prototype, Node.js warns about a name that an unfinished file does not export
+    // yet. It removes the proxy only from a file that the CommonJS loader started.
+    const warns = (file) => {
+      // Not `file.exports`, which can be a getter that calls the `require()` of the file.
+      const exports = Object.getOwnPropertyDescriptor(file, "exports")?.value;
+      return (
+        Object(exports) === exports &&
+        !state.isProxy(exports) &&
+        Object.isExtensible(exports) &&
+        state.isProxy(Object.getPrototypeOf(exports))
+      );
+    };
+
+    // Marks an unfinished file as started, and returns a function that undoes this.
+    const start = (file) => {
+      const before = warns(file);
+      file[unstarted] = false;
+      return () => {
+        file[unstarted] = true;
+        if (!before && warns(file)) {
+          Object.setPrototypeOf(file.exports, Object.prototype);
+        }
+      };
+    };
+
+    // The functions on the call stack. `util.getCallSites()` gives no more than 200, and then
+    // `Error` gives all of them. This does not call an accessor that the program put there.
+    const getFrames = () => {
+      const sites = state.getCallSites(200, { sourceMap: false });
+      if (sites.length < 200) {
+        return sites;
+      }
+      const { Error } = state;
+      const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+      const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+      const define = (name, descriptor) =>
+        descriptor ? Object.defineProperty(Error, name, descriptor) : delete Error[name];
+      const replace = (name, before, value) =>
+        define(name, { configurable: before?.configurable ?? true, value, writable: true });
+      let frames;
+      try {
+        replace("stackTraceLimit", limit, 1 / 0);
+        replace("prepareStackTrace", prepare, (_, all) => {
+          frames = all.map((site) => ({
+            functionName: site.getFunctionName(),
+            scriptName: site.getFileName(),
+          }));
+          return frames;
+        });
+        // Node.js calls the function when something reads the `stack`.
+        const { stack } = new Error();
+        if (stack === frames) {
+          return frames;
+        }
+      } catch {
+        // The program froze `Error`, or the call stack is almost full.
+      } finally {
+        define("stackTraceLimit", limit);
+        define("prepareStackTrace", prepare);
+      }
+      return sites;
+    };
+
+    // Marks the files that wait for this request as started. Without it, the CommonJS loader runs
+    // such a file again for a file below it that imports it back. It must do that for a file that
+    // failed, so this looks for the function of Node.js that runs a file. The files can be
+    // JavaScript, which does not have this script.
+    const startCallers = () => {
+      const undo = [];
+      getFrames().forEach(({ functionName, scriptName }, index, frames) => {
+        if (
+          functionName !== "loadCJSModule" ||
+          scriptName !== "node:internal/modules/esm/translators"
+        ) {
+          return;
+        }
+        // Node.js 24.15 and later name the script of a file by its URL.
+        const name = frames[index - 1]?.scriptName;
+        const file = Module._cache[name?.startsWith("file:") ? toPath(name) : name];
+        if (file?.[unstarted] && !file.loaded) {
+          undo.push(start(file));
+        }
+      });
+      return () => undo.forEach((restore) => restore());
     };
 
     // Runs an ES module that imports the module with these results.
@@ -119,10 +248,8 @@ if (!require.cache) {
     };
 
     const linkingRequire = (id) => {
-      const before = { current, loaded: module.loaded };
-      // The CommonJS loader runs this file again for a file below `id` that imports it back,
-      // except when it is loaded. Then it gives the exports that exist, as for any cycle.
-      module.loaded = true;
+      const before = current;
+      const restore = startCallers();
       try {
         // `load` ends the process for an ES module that the CommonJS loader linked and that
         // still runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
@@ -130,32 +257,41 @@ if (!require.cache) {
           return module.require(id);
         }
         let resolved;
+        let uncompiled;
         let cached;
         let loaded;
         // Apart from the `load` hook: with a `resolve` hook, an `import()` that `id` runs puts
         // an unfinished module where `load` finds it.
-        const resolver = Module.registerHooks({
+        const resolver = state.registerHooks({
           resolve(specifier, context, nextResolve) {
             if (current !== hooks || !isFrom(context, module.filename)) {
               return nextResolve(specifier, context);
             }
             resolver.deregister();
             resolved = nextResolve(specifier, context);
+            // The CommonJS loader forgets a file that failed, and other code can delete one.
+            uncompiled = state.uncompiled[resolved.url];
+            if (uncompiled?.linked || (uncompiled && Module._cache[toPath(resolved.url)])) {
+              throw hooks;
+            }
+            uncompiled = undefined;
             return resolved;
           },
         });
-        const hooks = Module.registerHooks({
+        const hooks = state.registerHooks({
           load(url, context, nextLoad) {
             if (resolved === undefined) {
               return loadNext(url, context, nextLoad);
             }
             hooks.deregister();
+            // The next hooks can change the context.
+            const { importAttributes } = context;
             const result = loadNext(url, context, nextLoad);
-            if (url !== resolved.url) {
+            if (url !== resolved.url || importAttributes === undefined) {
               // Node.js had `id` linked already, and runs it now.
               return result;
             }
-            if (context.importAttributes?.type === "json") {
+            if (importAttributes.type === "json") {
               // `load` fails for a JSON file that the CommonJS loader read before. It reads a
               // file again for a URL with a query or a hash.
               cached =
@@ -166,7 +302,18 @@ if (!require.cache) {
                 throw hooks;
               }
             } else if (/^module\b/.test(result.format) && mayImport(result.source)) {
-              loaded = result;
+              loaded = () => result;
+              throw hooks;
+            } else if (
+              result.format === "commonjs" &&
+              (result.fromDisk || result.source == null) &&
+              /^file:[^?#]+\.(?:[cm]?ts|[jt]sx)(?:[?#]|$)/.test(url)
+            ) {
+              // The next hooks ran already, so the CommonJS loader gets the text from here. This
+              // reads the file once, because the file can replace `fs.readFileSync`.
+              let disk = result.fromDisk ? result : undefined;
+              loaded = () => (disk ??= fromDisk(toPath(url)));
+              uncompiled = state.uncompiled[url] = { linked: false };
               throw hooks;
             }
             return result;
@@ -183,6 +330,33 @@ if (!require.cache) {
           resolver.deregister();
           hooks.deregister();
         }
+        if (uncompiled) {
+          const path = toPath(resolved.url);
+          let exports;
+          // The resolve hooks of the program ran already. This is not `module.require()`, which the
+          // program can replace with the `require()` of this file.
+          current = provide(module.filename, { url: resolved.url }, loaded, path);
+          try {
+            exports = Module._load(path, module);
+          } finally {
+            current.deregister();
+          }
+          // An `import()` of the file finds what this `require()` keeps. Without it, Node.js 24.8
+          // to 24.11.0 fail as above if the program has a `load` hook. A `node:` name does not go
+          // through `Module._resolveFilename`, which the program can patch.
+          if (!uncompiled.linked && Module._cache[path]?.loaded) {
+            current = provide(module.filename, resolved, loaded ?? (() => fromDisk(path)));
+            try {
+              load(`node:${resolved.url}`);
+              uncompiled.linked = true;
+            } catch {
+              // The file is no longer on the disk. It ran, so this is not an error.
+            } finally {
+              current.deregister();
+            }
+          }
+          return exports;
+        }
         if (loaded === undefined) {
           return cached.exports;
         }
@@ -194,8 +368,8 @@ if (!require.cache) {
           current.deregister();
         }
       } finally {
-        current = before.current;
-        module.loaded = before.loaded;
+        current = before;
+        restore();
       }
     };
     return Object.assign(linkingRequire, load);
