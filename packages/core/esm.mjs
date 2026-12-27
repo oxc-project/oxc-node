@@ -5,6 +5,7 @@ import { isMainThread, MessageChannel } from "node:worker_threads";
 
 import { adaptResolve, installOnHookThread, withLoader } from "./compiled-file.mjs";
 import {
+  createLastResolve,
   createResolve,
   enableWatchReport,
   initTracing,
@@ -91,6 +92,9 @@ function resolveHelperPath(specifier) {
   return undefined;
 }
 
+// `initialize` changes it when no hook is older than these.
+let oxcResolve = createResolve;
+
 /**
  * @type {import('node:module').ResolveHook}
  */
@@ -129,7 +133,7 @@ function resolve(specifier, context, nextResolve) {
       return fallback(error);
     }
   }
-  return createResolve(
+  return oxcResolve(
     {
       getCurrentDirectory: () => process.cwd(),
     },
@@ -180,7 +184,7 @@ function loadHook(url, context, nextLoad) {
  * The watch port is taken first, on every binding: a native one shares its queue
  * with the main thread but still needs someone to drain it after these hooks run.
  *
- * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, usesLoader?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
+ * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, runsLast?: boolean, usesLoader?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
  */
 function initialize(data) {
   const port = data?.watchPort;
@@ -208,6 +212,9 @@ function initialize(data) {
   // thread's `OXC_IMPORT_GLOB` says.
   if (typeof data?.importGlob === "boolean") {
     setImportGlob(data.importGlob);
+  }
+  if (data?.runsLast) {
+    oxcResolve = createLastResolve;
   }
   if (data?.usesLoader) {
     usesLoader = true;

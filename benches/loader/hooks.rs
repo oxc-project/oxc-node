@@ -18,7 +18,7 @@ use oxc::{
 };
 use oxc_node::{
     CapturedLoaderContext, LoadContext, LoadFnOutput, OxcResolveOptions, OxcTransformer,
-    ResolveContext, create_resolve, load,
+    ResolveContext, create_last_resolve, load,
 };
 
 use crate::{
@@ -72,8 +72,9 @@ impl Loader {
                 parent_url: import.parent.clone(),
             };
             let options = OxcResolveOptions { get_current_directory: None };
+            // As in `oxnode`, which preloads nothing before oxc-node.
             let resolved = self.context.with(|| {
-                create_resolve(&self.env, options, import.specifier.clone(), context, next)
+                create_last_resolve(&self.env, options, import.specifier.clone(), context, next)
             });
             let Either::A(resolved) = expect(resolved) else { unreachable!("no promise") };
             let format = match resolved.format {

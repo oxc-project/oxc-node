@@ -1425,6 +1425,51 @@ impl PreserveSymlinks {
     }
 }
 
+/// Whether one of `names` is the first module that Node.js preloads, by the flags in
+/// `NODE_OPTIONS` and on the command line, in that order. Node.js runs every `--require` before
+/// the first `--import`. False where the flags do not tell: a configuration file can hold more of
+/// them, and the hooks of a `--loader` come after all others.
+fn first_preload_is(names: &[String], node_options: Option<&str>, exec_argv: &[String]) -> bool {
+    let node_options = node_options.map(split_node_options).unwrap_or_default();
+    let mut args = node_options.iter().chain(exec_argv).map(String::as_str);
+    let (mut required, mut imported) = (None, None);
+    while let Some(arg) = args.next() {
+        let (name, value) =
+            arg.split_once('=').map_or((arg, None), |(name, value)| (name, Some(value)));
+        let first = match name.replace('_', "-").as_str() {
+            "-r" | "--require" => &mut required,
+            "--import" => &mut imported,
+            "--loader"
+            | "--experimental-loader"
+            | "--config-file"
+            | "--experimental-config-file"
+            | "--experimental-default-config-file" => return false,
+            _ => continue,
+        };
+        let value = value.or_else(|| args.next());
+        *first = first.or(value);
+    }
+    required.or(imported).is_some_and(|first| names.iter().any(|name| name == first))
+}
+
+/// Whether one of `names` is the first module that Node.js preloads in this process, so that no
+/// other code can have registered module hooks before it. `names` holds every way to name the
+/// module after `--import` or `--require`, such as its URL. The answer is `false` in doubt.
+///
+/// Only for the main thread: a `Worker` also runs the preloads of the thread that started it,
+/// which its `process` does not always name.
+#[cfg_attr(feature = "napi", napi)]
+pub fn is_first_preload(env: Env, names: Vec<String>) -> bool {
+    let read = || -> Result<bool> {
+        let process: Object = env.get_global()?.get_named_property("process")?;
+        let exec_argv: Vec<String> = process.get_named_property("execArgv")?;
+        let process_env: Object = process.get_named_property("env")?;
+        let node_options: Option<String> = process_env.get_named_property("NODE_OPTIONS")?;
+        Ok(first_preload_is(&names, node_options.as_deref(), &exec_argv))
+    };
+    read().unwrap_or_default()
+}
+
 /// `NODE_OPTIONS` split into arguments as Node.js splits it: on spaces, with
 /// `"…"` quoting a value that holds them and `\` escaping inside quotes.
 fn split_node_options(options: &str) -> Vec<String> {
@@ -5006,7 +5051,6 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
 }
 
 #[cfg_attr(feature = "napi", napi)]
-#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
 #[allow(clippy::type_complexity)]
 pub fn create_resolve<'env>(
     env: &'env Env,
@@ -5018,6 +5062,42 @@ pub fn create_resolve<'env>(
         FnArgs<(String, Option<ResolveContext>)>,
         Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
     >,
+) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
+    resolve_file(env, options, specifier, context, next_resolve, false)
+}
+
+/// `createResolve` for the hook that runs last: `nextResolve` is Node.js' own resolution. A file
+/// that the resolver found is then the answer, and Node.js does not resolve it a second time.
+/// The hooks of the first preload run last (`isFirstPreload`).
+#[cfg_attr(feature = "napi", napi)]
+#[allow(clippy::type_complexity)]
+pub fn create_last_resolve<'env>(
+    env: &'env Env,
+    options: OxcResolveOptions,
+    specifier: String,
+    context: ResolveContext,
+    next_resolve: Function<
+        'env,
+        FnArgs<(String, Option<ResolveContext>)>,
+        Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
+    >,
+) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
+    resolve_file(env, options, specifier, context, next_resolve, true)
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
+#[allow(clippy::type_complexity)]
+fn resolve_file<'env>(
+    env: &'env Env,
+    options: OxcResolveOptions,
+    specifier: String,
+    context: ResolveContext,
+    next_resolve: Function<
+        'env,
+        FnArgs<(String, Option<ResolveContext>)>,
+        Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
+    >,
+    next_is_node: bool,
 ) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
     let _environment = LoaderEnvironmentGuard::from_env(env)?;
     tracing::debug!(specifier = ?specifier, context = ?context);
@@ -5398,6 +5478,8 @@ pub fn create_resolve<'env>(
         tracing::debug!(resolution = ?resolution, "resolved");
         let p = resolution.path();
         let url = url_of(&resolution);
+        // The entry point has checks of its own in Node.js, such as for `--input-type`.
+        let settled = next_is_node && context.parent_url.is_some() && node_keeps_url(p, &url);
         // `node_modules` files keep the `null` format so Node.js delegates `load`
         // to its own implementation — the load hook cannot report "skip"
         // otherwise (see #189). The exception: files this process is asked to
@@ -5466,8 +5548,14 @@ pub fn create_resolve<'env>(
                 tracing::debug!(path = ?p, format = ?format);
                 format
             };
+            if settled {
+                return Ok(Either::A(settled_output(url, Some(format))));
+            }
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
+            if settled && let Some(format) = package_file_format(&package_resolver(), p) {
+                return Ok(Either::A(settled_output(url, format)));
+            }
             return add_short_circuit(url, None, context, next_resolve);
         }
     }
@@ -6514,6 +6602,60 @@ fn line_column(source: &str, offset: usize) -> (usize, usize) {
     )
 }
 
+/// Whether Node.js would resolve the `file:` URL of a file that exists to the same URL. It
+/// rejects an encoded separator, and rewrites a query or a fragment as the URL parser does. A file
+/// that is neither JavaScript nor TypeScript is left to it as well: it has rules of its own for an
+/// addon, WebAssembly and a file without an extension.
+fn node_keeps_url(path: &Path, url: &str) -> bool {
+    // A path that is not Unicode has no such URL.
+    path.to_str().is_some()
+        && matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "es" | "es6")
+        )
+        && memchr::memchr2(b'?', b'#', url.as_bytes()).is_none()
+        && !has_encoded_separator(url)
+}
+
+/// The format that Node.js reports for `path`, a JavaScript file in `node_modules`. `Some(None)` is
+/// a `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
+/// it loads the file. `None` leaves the answer to Node.js.
+#[allow(clippy::option_option)]
+fn package_file_format(resolver: &Resolver, path: &Path) -> Option<Option<&'static str>> {
+    match path.extension()?.to_str()? {
+        "mjs" => Some(Some("module")),
+        "cjs" => Some(Some("commonjs")),
+        "js" => {
+            // The resolution that found `path` describes the package of the request, and a symbolic
+            // link there can lead to a file of another package. This one starts from the file.
+            let name = format!("./{}", path.file_name()?.to_str()?);
+            let (directory, specifier) = resolver_request(path.parent()?, &name)?;
+            let file = resolver.resolve(&directory, &specifier).ok()?;
+            // Without a `package.json` in the package, the resolver goes on to the one above
+            // `node_modules`, and Node.js does not.
+            if file.path() != path || file.package_json().is_none() {
+                return None;
+            }
+            Some(match file.module_type() {
+                Some(ModuleType::Module) => Some("module"),
+                Some(ModuleType::CommonJs) => Some("commonjs"),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The answer of the resolve hook that needs no `nextResolve`.
+fn settled_output(url: String, format: Option<&'static str>) -> ResolveFnOutput {
+    ResolveFnOutput {
+        format: format.map(|format| Either::A(format.to_owned())),
+        short_circuit: Some(true),
+        url,
+        import_attributes: None,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn add_short_circuit<'env>(
     specifier: String,
@@ -6696,6 +6838,42 @@ mod tests {
             split_node_options(r#" --a  "b c" --d="e \" f" "#),
             ["--a", "b c", r#"--d=e " f"#]
         );
+    }
+
+    #[test]
+    fn first_preload_follows_node() {
+        let first = |options: Option<&str>, argv: &[&str]| {
+            let names = ["file:///core/register.mjs", "@oxc-node/core/register"];
+            let argv = argv.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+            first_preload_is(&names.map(str::to_owned), options, &argv)
+        };
+        assert!(first(None, &["--import", "file:///core/register.mjs"]));
+        assert!(first(None, &["--enable-source-maps", "--import=@oxc-node/core/register"]));
+        assert!(first(Some(r#"--import "@oxc-node/core/register""#), &["--import", "./hook.mjs"]));
+        assert!(first(None, &["--import", "@oxc-node/core/register", "--import", "./hook.mjs"]));
+
+        // Another module comes first. `NODE_OPTIONS` is read before the command line.
+        assert!(!first(None, &["--import", "./hook.mjs", "--import", "@oxc-node/core/register"]));
+        assert!(!first(Some("--import ./hook.mjs"), &["--import=@oxc-node/core/register"]));
+        // Each `--require` runs before each `--import`.
+        for require in [&["-r", "./hook.cjs"][..], &["--require=./hook.cjs"]] {
+            assert!(!first(None, &[&["--import", "@oxc-node/core/register"], require].concat()));
+        }
+        assert!(first(None, &["--import", "./hook.mjs", "-r", "@oxc-node/core/register"]));
+        for unknown in [
+            "--loader=./hook.mjs",
+            "--experimental-loader",
+            "--experimental_loader",
+            "--config-file=node.config.json",
+            "--experimental-config-file",
+            "--experimental-default-config-file",
+        ] {
+            assert!(!first(None, &["--import", "@oxc-node/core/register", unknown]), "{unknown}");
+            assert!(!first(Some(unknown), &["--import", "@oxc-node/core/register"]), "{unknown}");
+        }
+        // A module of the program imports the loader, or `--import` has no value.
+        assert!(!first(None, &[]));
+        assert!(!first(None, &["--import"]));
     }
 
     // Issue #844: a tsconfig that cannot be used is named in a readable warning,

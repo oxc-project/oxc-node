@@ -53,6 +53,13 @@ export declare class OxcTransformer {
   transformAsync(path: string, source: string | Uint8Array | Buffer): Promise<Output>
 }
 
+/**
+ * `createResolve` for the hook that runs last: `nextResolve` is Node.js' own resolution. A file
+ * that the resolver found is then the answer, and Node.js does not resolve it a second time.
+ * The hooks of the first preload run last (`isFirstPreload`).
+ */
+export declare function createLastResolve(options: OxcResolveOptions, specifier: string, context: ResolveContext, nextResolve: (arg0: string, arg1?: ResolveContext | undefined | null) => ResolveFnOutput | Promise<ResolveFnOutput>): ResolveFnOutput | Promise<ResolveFnOutput>
+
 export declare function createResolve(options: OxcResolveOptions, specifier: string, context: ResolveContext, nextResolve: (arg0: string, arg1?: ResolveContext | undefined | null) => ResolveFnOutput | Promise<ResolveFnOutput>): ResolveFnOutput | Promise<ResolveFnOutput>
 
 /**
@@ -124,6 +131,16 @@ export declare function getTsconfigPath(): string | null
 export declare function initializeLoader(path?: string | undefined | null, source?: string | undefined | null): void
 
 export declare function initTracing(): void
+
+/**
+ * Whether one of `names` is the first module that Node.js preloads in this process, so that no
+ * other code can have registered module hooks before it. `names` holds every way to name the
+ * module after `--import` or `--require`, such as its URL. The answer is `false` in doubt.
+ *
+ * Only for the main thread: a `Worker` also runs the preloads of the thread that started it,
+ * which its `process` does not always name.
+ */
+export declare function isFirstPreload(names: Array<string>): boolean
 
 export declare function load(url: string, context: LoadContext, nextLoad: (arg0: string, arg1?: LoadContext | undefined | null) => LoadFnOutput | Promise<LoadFnOutput>, helperModuleName?: string | undefined | null): LoadFnOutput | Promise<LoadFnOutput>
 
