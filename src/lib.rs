@@ -29,7 +29,8 @@ use oxc::{
             FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
             JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
             PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget, Statement, StringLiteral,
-            TSModuleReference, TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
+            TSModuleReference, TaggedTemplateExpression, TemplateLiteral, ThisExpression,
+            VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
     },
@@ -42,7 +43,7 @@ use oxc::{
     semantic::{Scoping, SemanticBuilder, SymbolId},
     span::{SPAN, SourceType, Span},
     str::Ident,
-    syntax::{module_record::ModuleRecord, node::NodeId, scope::ScopeFlags},
+    syntax::{module_record::ModuleRecord, node::NodeId, reference::Reference, scope::ScopeFlags},
     transformer::{
         ClassPropertiesOptions, CompilerAssumptions, DecoratorOptions, ES2022Options,
         ES2026Options, EnvOptions, HelperLoaderOptions, JsxOptions, JsxRuntime, Module,
@@ -2399,7 +2400,7 @@ impl OxcTransformer {
         let (resolver, tsconfig_source) =
             context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd));
         let resolved_tsconfig = tsconfig_source.for_path(resolver, &lookup_path);
-        let Transformed { mut output, module_by_extension, .. } = oxc_transform(
+        oxc_transform(
             src_path,
             Some(Path::new(&self.cwd)),
             &source,
@@ -2409,17 +2410,8 @@ impl OxcTransformer {
             false,
             self.helper_module_name.as_deref(),
             None,
-        )?;
-        // `pirates` gives Node.js the code without the format of the file, and Node.js then
-        // runs code without module syntax as CommonJS. An `import()` of the same file runs it
-        // again, as an ES module. Only the loaders name a helper module.
-        if module_by_extension
-            && self.helper_module_name.is_some()
-            && context.requires_es_modules.load(Ordering::Relaxed)
-        {
-            output.code.push_str("\nexport {};\n");
-        }
-        Ok(output)
+        )
+        .map(|transformed| transformed.output)
     }
 
     #[cfg(feature = "napi")]
@@ -2800,13 +2792,6 @@ fn is_commonjs_file(path: &Path) -> bool {
     }
 }
 
-/// Whether the file has the `.mts` or `.mjs` extension of an ES module.
-fn has_module_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mts") || ext.eq_ignore_ascii_case("mjs"))
-}
-
 /// Whether Node.js runs the file as an ES module whatever its syntax: a `.mts`/`.mjs`
 /// extension, or an ambiguous one inside a `"type": "module"` package.
 fn is_module_file(path: &Path) -> bool {
@@ -2814,6 +2799,107 @@ fn is_module_file(path: &Path) -> bool {
         Some(ext) if ext.eq_ignore_ascii_case("mts") || ext.eq_ignore_ascii_case("mjs") => true,
         Some(ext) if ext.eq_ignore_ascii_case("cts") || ext.eq_ignore_ascii_case("cjs") => false,
         _ => matches!(package_type(path), Some(PackageType::Module)),
+    }
+}
+
+/// Whether a file without module syntax runs as an ES module: `import` gives it that format, and
+/// it does not need the CommonJS wrapper. `require()` then has to run it as one too. Otherwise
+/// the file runs twice, once in each format.
+fn is_module_by_format(
+    path: &Path,
+    compiler_options: Option<&CompilerOptions>,
+    program: &Program<'_>,
+    module_record: &ModuleRecord<'_>,
+) -> bool {
+    let context = loader_context();
+    context.requires_es_modules.load(Ordering::Relaxed)
+        && !has_esm_syntax(program, module_record)
+        && imports_as_module(&context, path, compiler_options)
+        && if program.source_type.is_module() {
+            parsed_as_esm(program, module_record)
+        } else {
+            !uses_commonjs_scope(program)
+        }
+}
+
+/// Whether the resolve hook, or Node.js where the hook leaves the format to it, reports `module`
+/// for the file.
+fn imports_as_module(
+    context: &LoaderContext,
+    path: &Path,
+    compiler_options: Option<&CompilerOptions>,
+) -> bool {
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    let module = match extension {
+        Some("mts" | "mjs") => return true,
+        Some("cts" | "cjs") => return false,
+        Some("ts" | "tsx") => compiler_options.and_then(|options| options.module.as_deref()),
+        _ => None,
+    };
+    if module.is_some_and(is_es_module_setting) {
+        return true;
+    }
+    let Some((resolver, _)) = context.resolver_and_tsconfig.get() else { return false };
+    let is_dependency = in_node_modules(path);
+    let format = if is_dependency && !deps_mode().resolves_format(extension) {
+        package_file_format(context, resolver, path).flatten()
+    } else {
+        resolve_own(resolver, path)
+            .and_then(|file| declared_format(context, resolver, &file, is_dependency))
+    };
+    format == Some("module")
+}
+
+/// Whether the file reads what only the CommonJS wrapper gives it: one of its variables, or
+/// `this` at the top level. A `declare`d variable and a `var` of the same name are the
+/// variable of the wrapper.
+fn uses_commonjs_scope(program: &Program<'_>) -> bool {
+    /// Finds `this` and `arguments` outside functions.
+    struct WrapperFinder(bool);
+
+    impl<'a> Visit<'a> for WrapperFinder {
+        fn visit_this_expression(&mut self, _it: &ThisExpression) {
+            self.0 = true;
+        }
+
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            self.0 |= it.name == "arguments";
+        }
+
+        fn visit_function(&mut self, _it: &oxc::ast::ast::Function<'a>, _flags: ScopeFlags) {}
+
+        // Only the decorators and the computed keys run outside the class.
+        fn visit_class_element(&mut self, it: &ClassElement<'a>) {
+            let decorators = match it {
+                ClassElement::MethodDefinition(method) => &method.decorators,
+                ClassElement::PropertyDefinition(property) => &property.decorators,
+                ClassElement::AccessorProperty(accessor) => &accessor.decorators,
+                ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => return,
+            };
+            self.visit_decorators(decorators);
+            if it.computed()
+                && let Some(key) = it.property_key()
+            {
+                self.visit_property_key(key);
+            }
+        }
+    }
+
+    let mut wrapper = WrapperFinder(false);
+    wrapper.visit_program(program);
+    wrapper.0 || {
+        let scoping = SemanticBuilder::new().build(program).semantic.into_scoping();
+        // A direct `eval` can read each of them.
+        ["require", "module", "exports", "__filename", "__dirname", "eval"].iter().any(|&name| {
+            let unresolved = scoping.root_unresolved_references().get(name);
+            unresolved.is_some_and(|references| {
+                references.iter().any(|&id| scoping.get_reference(id).is_value())
+            }) || scoping.get_root_binding(name.into()).is_some_and(|symbol| {
+                let flags = scoping.symbol_flags(symbol);
+                (flags.is_ambient() || flags.is_function_scoped_declaration())
+                    && scoping.get_resolved_references(symbol).any(Reference::is_value)
+            })
+        })
     }
 }
 
@@ -2943,8 +3029,6 @@ struct Transformed {
     output: Output,
     /// A file reported as CommonJS is an ES module, and is compiled as one.
     flipped_to_module: bool,
-    /// Only its `.mjs` or `.mts` extension makes the file an ES module: its syntax does not.
-    module_by_extension: bool,
 }
 
 // The callers pass a grab-bag of parse and transform decisions; grouping them into a
@@ -3036,10 +3120,16 @@ fn oxc_transform<S: TryAsStr>(
         && parsed_as_esm(&program, &module_record)
         && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
     let flip_to_module = flip_to_module && !lower_to_commonjs;
-    let module_by_extension = has_module_extension(src_path)
-        && !is_es_module
-        && !has_esm_syntax(&program, &module_record)
-        && parsed_as_esm(&program, &module_record);
+    // `pirates` gives Node.js the code without the format of the file, and Node.js runs code
+    // without module syntax as CommonJS, unless the code says that it is a module. Only the
+    // loaders name a helper module, and only `pirates` asks them for CommonJS.
+    let module_by_format = matches!(module_target, Some(Module::CommonJS))
+        && helper_module_name.is_some()
+        && is_module_by_format(src_path, compiler_options, &program, &module_record);
+    if module_by_format {
+        // The transform imports its helpers for a module, and `require()`s them for a script.
+        program.source_type = program.source_type.with_module(true);
+    }
 
     let has_module_syntax =
         source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
@@ -3060,7 +3150,7 @@ fn oxc_transform<S: TryAsStr>(
     let mut commonjs_runner = ModuleRunner::commonjs();
     let module_runner = if lower_to_commonjs { Some(&mut commonjs_runner) } else { module_runner };
 
-    let output = transform_program(
+    let mut output = transform_program(
         &allocator,
         src_path,
         &mut program,
@@ -3073,7 +3163,10 @@ fn oxc_transform<S: TryAsStr>(
         module_runner,
         glob_importer(&module_record, src_path, cwd),
     )?;
-    Ok(Transformed { output, flipped_to_module: flip_to_module, module_by_extension })
+    if module_by_format {
+        output.code.push_str("\nexport {};\n");
+    }
+    Ok(Transformed { output, flipped_to_module: flip_to_module })
 }
 
 /// The importer for the `import.meta.glob` pass of [`transform_program`], or `None` where it
@@ -5574,7 +5667,7 @@ fn resolve_file<'env>(
         // `.wasm`, addons) stay deferred either way.
         let transformable_dependency =
             || deps_mode().resolves_format(p.extension().and_then(|ext| ext.to_str()));
-        let is_dependency = p.to_str().is_some_and(|p| p.contains(NODE_MODULES_PATH));
+        let is_dependency = in_node_modules(p);
         if !is_dependency || transformable_dependency() {
             let format = {
                 let ext = p.extension().and_then(|ext| ext.to_str());
