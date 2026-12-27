@@ -498,7 +498,38 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts")).toContain("files: shared shared\n");
   });
 
-  test("runs a JSON file that a hook makes an ES module once", () => {
+  test.each<[string, Record<string, string>]>([
+    [
+      "",
+      {
+        "main.ts":
+          'const { run } = require("./data.json");\nexport {};\nconsole.log("runs:", run);\n',
+      },
+    ],
+    [
+      " after a CommonJS file read it",
+      {
+        "setup.ts": 'module.exports = module.require("./data.json");\n',
+        "main.ts":
+          'import "./setup.ts";\nconst { run } = require("./data.json");\nexport {};\n' +
+          'console.log("runs:", run);\n',
+      },
+    ],
+    // Elsewhere, the CommonJS loader runs the JavaScript file.
+    ...(WRAPS_REQUIRE
+      ? ([
+          [
+            " for a JavaScript file after a CommonJS file read it",
+            {
+              "setup.ts": 'module.exports = module.require("./data.json");\n',
+              "script.js": 'exports.run = require("./data.json").run;\n',
+              "main.ts":
+                'import "./setup.ts";\nimport { run } from "./script.js";\nconsole.log("runs:", run);\n',
+            },
+          ],
+        ] satisfies [string, Record<string, string>][])
+      : []),
+  ])("runs a JSON file that a hook makes an ES module once%s", (_, files) => {
     const root = fixture({
       "data.json": '{ "exports": { "import": "./x.mjs" } }',
       "hook.mjs":
@@ -512,8 +543,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "}\n",
       "setup.mjs":
         'import { register } from "node:module";\nregister("./hook.mjs", import.meta.url);\n',
-      "main.ts":
-        'const { run } = require("./data.json");\nexport {};\nconsole.log("runs:", run);\n',
+      ...files,
     });
     expect(run(root, "./main.ts", ["--import", "./setup.mjs"])).toContain("runs: 1\n");
   });
@@ -1070,6 +1100,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "  configurable: true,\n  get: () => record,\n  set(value) { next = value; },\n});\n",
     ],
     [" with another `Error`", "globalThis.Error = class extends Error {};\n"],
+    [" with a frozen `Error`", "Object.freeze(Error);\n"],
   ])("runs a JavaScript file once in a cycle of many files%s", (_, preload) => {
     const files: Record<string, string> = {
       "preload.cjs": preload,

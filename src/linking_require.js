@@ -27,8 +27,7 @@
   const { getCallSites, TextDecoder, types } = builtin("node:util");
   const { escape } = builtin("node:querystring");
   const decoder = new TextDecoder();
-  // Not the global `Error`, which the program can replace.
-  const Error = builtin("node:vm").runInThisContext("Object.getPrototypeOf(TypeError)");
+  const { runInNewContext } = builtin("node:vm");
   // Not its `readFileSync`, which a test can replace for a time.
   const fs = builtin("node:fs");
   // The files that the load hook left to the CommonJS loader, by URL, and whether the `require()`
@@ -38,6 +37,8 @@
   const allLoaded = Object.create(null);
   // The last file that `loadNext` read, with its URL.
   let disk;
+  // A function that gives the whole call stack, for `getFrames`.
+  let getAllFrames;
   // The number of ES modules that run an import for this now.
   let running = 0;
   // The symbol with which Node.js marks a file that the CommonJS loader did not start.
@@ -114,42 +115,23 @@
   // Throws the `RangeError` of a full call stack now, and not from code that undoes a change.
   const needStack = (calls) => calls > 0 && needStack(calls - 1);
 
-  // The functions on the call stack. `util.getCallSites()` gives no more than 200, and then
-  // `Error` gives all of them. This does not call an accessor that the program put there.
+  // The functions on the call stack. `util.getCallSites()` gives no more than 200, and then the
+  // `Error` of another context gives all of them. The program can change or freeze its own one.
   const getFrames = () => {
     const sites = getCallSites(200, { sourceMap: false });
     if (sites.length < 200) {
       return sites;
     }
-    needStack(100);
-    const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
-    const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
-    const define = (name, descriptor) =>
-      descriptor ? Object.defineProperty(Error, name, descriptor) : delete Error[name];
-    const replace = (name, before, value) =>
-      define(name, { configurable: before?.configurable ?? true, value, writable: true });
-    let frames;
-    try {
-      replace("stackTraceLimit", limit, 1 / 0);
-      replace("prepareStackTrace", prepare, (_, all) => {
-        frames = all.map((site) => ({
+    getAllFrames ??= runInNewContext(
+      `Error.stackTraceLimit = 1 / 0;
+      Error.prepareStackTrace = (_, sites) =>
+        sites.map((site) => ({
           functionName: site.getFunctionName(),
           scriptName: site.getFileName(),
         }));
-        return frames;
-      });
-      // Node.js calls the function when something reads the `stack`.
-      const { stack } = new Error();
-      if (stack === frames) {
-        return frames;
-      }
-    } catch {
-      // The program froze `Error`.
-    } finally {
-      define("stackTraceLimit", limit);
-      define("prepareStackTrace", prepare);
-    }
-    return sites;
+      () => new Error().stack;`,
+    );
+    return getAllFrames();
   };
 
   // Marks the files that wait for this request as started. Without it, the CommonJS loader runs
@@ -220,7 +202,7 @@
           }
           hooks.deregister();
           // The CommonJS loader has formats of its own for a TypeScript file.
-          const result = loaded();
+          const result = loaded(context, nextLoad);
           const format = commonjs ? context.format : result.format;
           return { ...result, format, shortCircuit: true };
         },
@@ -246,17 +228,28 @@
         }
         const before = current;
         const { href: url } = pathToFileURL(path);
-        current = provide(module.filename, { url }, () => ({ format: "json", source: "null" }));
-        // Node.js puts its own module here, unless it finds one.
-        Object.defineProperty(cache, path, {
-          configurable: true,
-          enumerable: true,
-          get: () => undefined,
-          set(json) {
-            Object.defineProperty(json, "exports", {
-              get: () => (Module._cache[path] ?? file).exports,
-            });
-          },
+        let hidden = false;
+        current = provide(module.filename, { url }, (context, nextLoad) => {
+          const importAttributes = { type: "json" };
+          const { format } = nextLoad(url, { ...context, format: "json", importAttributes });
+          if (format !== "json") {
+            // A hook of the program makes another module of the file. Node.js would give the
+            // JSON in place of it.
+            throw current;
+          }
+          hidden = true;
+          // Node.js puts its own module here, unless it finds one.
+          Object.defineProperty(cache, path, {
+            configurable: true,
+            enumerable: true,
+            get: () => undefined,
+            set(json) {
+              Object.defineProperty(json, "exports", {
+                get: () => (Module._cache[path] ?? file).exports,
+              });
+            },
+          });
+          return { format, source: "null" };
         });
         try {
           // Node.js runs the step again for a request that has the type of a JSON file.
@@ -266,7 +259,9 @@
         } finally {
           current.deregister();
           current = before;
-          Object.defineProperty(cache, path, entry);
+          if (hidden) {
+            Object.defineProperty(cache, path, entry);
+          }
         }
       };
       sharedJson.add(readShared);
