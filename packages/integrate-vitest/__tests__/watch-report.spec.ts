@@ -123,6 +123,27 @@ function inside(root: string, messages: unknown[]): string[] {
 
 const ESM = JSON.stringify({ private: true, type: "module" });
 
+test("files loaded before and after the program calls `module.register()`", async () => {
+  const root = project({
+    "package.json": ESM,
+    "tsconfig.json": "{}",
+    "hooks.js": "export const load = (url, context, nextLoad) => nextLoad(url, context);\n",
+    "before.ts": 'export const before: string = "before";\n',
+    "after.ts": 'export const after: string = "after";\n',
+    "main.ts":
+      'import { register } from "node:module";\nimport { before } from "./before.ts";\n' +
+      'register("./hooks.js", import.meta.url);\n' +
+      'const { after } = await import("./after.ts");\nconsole.log(before, after);\n' +
+      'await import("./missing.js" as string).catch(() => console.log("missing"));\n',
+  });
+  const { paths, stdout, stderr, code } = await spy(root, [...REGISTER, "./main.ts"]);
+  expect(code, stderr).toBe(0);
+  expect(stdout).toBe("before after\nmissing\n");
+  expect(paths).toEqual(
+    expect.arrayContaining(["tsconfig.json", "main.ts", "before.ts", "after.ts", "missing.ts"]),
+  );
+});
+
 describe("tsconfig files", () => {
   test("a discovered config, a two-level extends chain and a package extends", async () => {
     const root = project({

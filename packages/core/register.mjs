@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as NodeModule from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import util from "node:util";
 import { isMainThread } from "node:worker_threads";
 
@@ -39,7 +39,14 @@ if (watch) {
 }
 
 // Destructure from NodeModule namespace to support older Node.js versions
-const { Module, createRequire, register, registerHooks, setSourceMapsSupport } = NodeModule;
+const {
+  Module,
+  createRequire,
+  register,
+  registerHooks,
+  setSourceMapsSupport,
+  syncBuiltinESMExports,
+} = NodeModule;
 
 const DEFAULT_EXTENSIONS = new Set([
   ".js",
@@ -203,8 +210,16 @@ const REQUIRE_ASYNC_MODULE_MESSAGE =
 const CJS_HANDLER = Symbol.for("@oxc-node/core:cjsHandler");
 const earlierCjsHandler = Module._extensions[".cjs"];
 
+// What the synchronous `load` hook compiled to CommonJS, by path. Node.js gives it to the
+// handler of the file, and to compile it again would lose the columns of its source map.
+const compiled = new Map();
+
 addHook(
   (code, filename) => {
+    if (compiled.get(filename) === code) {
+      compiled.delete(filename);
+      return code;
+    }
     let output;
     try {
       output = transformer.transformForRequire(filename, code);
@@ -419,6 +434,9 @@ function load(url, context, nextLoad) {
     // it incorrectly until https://github.com/nodejs/node/pull/62920.
     return { format: result.format, source: null, responseURL: result.responseURL ?? url };
   }
+  if (result.format === "commonjs" && url.startsWith("file:")) {
+    compiled.set(fileURLToPath(url), result.source);
+  }
   return result;
 }
 
@@ -455,22 +473,10 @@ function canRegisterSyncHooks() {
   return major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
 }
 
-// `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and
-// runs the hooks on a separate thread. Prefer the synchronous, in-thread
-// `module.registerHooks()` on every runtime that implements it completely.
-if (canRegisterSyncHooks()) {
-  initTracing();
-  // A hook records what it read or looked for, and then reports it. Only a load expands
-  // globs.
-  registerHooks(
-    watch
-      ? {
-          load: withFlush(reportLoads(load, watch), watch, takeWatchDependencies, takeWatchGlobs),
-          resolve: withFlush(resolve, watch, takeWatchDependencies),
-        }
-      : { load, resolve },
-  );
-} else {
+/**
+ * Registers the hooks on the thread of `module.register()`.
+ */
+function registerOnHookThread() {
   // The hook thread has its own loader context, both natively and under WASI.
   // Freeze the effective settings here so a later setter cannot make CommonJS
   // and ESM use different configs. Send explicit discovery too: the hook thread's
@@ -489,4 +495,36 @@ if (canRegisterSyncHooks()) {
     },
     transferList: watchPort ? [watchPort] : [],
   });
+}
+
+// `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and
+// runs the hooks on a separate thread. Prefer the synchronous, in-thread
+// `module.registerHooks()` on every runtime that implements it completely.
+if (canRegisterSyncHooks()) {
+  initTracing();
+  // A hook records what it read or looked for, and then reports it. Only a load expands
+  // globs.
+  let hooks = registerHooks(
+    watch
+      ? {
+          load: withFlush(reportLoads(load, watch), watch, takeWatchDependencies, takeWatchGlobs),
+          resolve: withFlush(resolve, watch, takeWatchDependencies),
+        }
+      : { load, resolve },
+  );
+  // Node.js runs these hooks before all hooks of `module.register()`. One that the program
+  // registers there would get the URL that `resolve` found in place of the specifier, and
+  // nothing would compile it if it is a TypeScript file. So the first call moves these hooks
+  // to that thread, where they are registered before the hook of the program.
+  Module.register = (...args) => {
+    if (hooks) {
+      hooks.deregister();
+      hooks = undefined;
+      registerOnHookThread();
+    }
+    return register(...args);
+  };
+  syncBuiltinESMExports();
+} else {
+  registerOnHookThread();
 }

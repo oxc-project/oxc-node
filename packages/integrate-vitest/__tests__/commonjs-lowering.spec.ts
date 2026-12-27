@@ -44,7 +44,7 @@ const WRAPS_REQUIRE =
 
 // The releases where the thread of the hooks of `module.register()` can `require()` a module.
 const REGISTERS_COMMONJS_HOOKS =
-  !SYNC_HOOKS && ((MAJOR === 24 && MINOR >= 12) || (MAJOR === 25 && MINOR >= 2) || MAJOR > 25);
+  (MAJOR === 24 && MINOR >= 12) || (MAJOR === 25 && MINOR >= 2) || MAJOR > 25;
 
 function fixture(
   files: Record<string, string>,
@@ -257,8 +257,19 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
     const output = run(root, "./main.mts");
     expect(output).toContain("lib dep at Error");
-    // The synchronous hooks compile it twice, and the second time loses the column.
-    expect(output).toContain(SYNC_HOOKS ? "compiled.ts:4:" : "compiled.ts:4:57)");
+    expect(output).toContain("compiled.ts:4:57)");
+  });
+
+  test("keeps the source position of an error that ends the program", () => {
+    const root = fixture({
+      "main.ts":
+        "export function launch(config: string): void { throw new Error(config) }\nlaunch('failure');\n",
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register", "./main.ts"];
+    const env = { ...process.env, NODE_OPTIONS: undefined };
+    const { stderr } = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env });
+    expect(stderr).toContain("main.ts:1:54)");
+    expect(stderr).toContain("export function launch(config: string): void {");
   });
 
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {
@@ -935,8 +946,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", args)).toBe("1\n");
   });
 
-  // Elsewhere, Node.js cannot `require()` a module on the thread of the hooks, or `register.mjs`
-  // does not use that thread.
+  // Elsewhere, Node.js cannot `require()` a module on the thread of the hooks.
   test.skipIf(!REGISTERS_COMMONJS_HOOKS)("compiles the hooks that a program registers", () => {
     const root = fixture({
       "typed.ts": 'const text: string = "hello";\nmodule.exports = { text };\n',

@@ -1,0 +1,118 @@
+import { spawnSync } from "node:child_process";
+import { afterAll, describe, expect, test } from "vitest";
+
+import { cleanEnv, project, removeProjects } from "./helpers/watch.js";
+
+/**
+ * Hooks that a program registers with `module.register()` after `@oxc-node/core/register`.
+ * Where that uses `module.registerHooks()`, Node.js would run oxc-node's hooks before them.
+ */
+afterAll(removeProjects);
+
+const REGISTER = ["--no-warnings", "--import", "@oxc-node/core/register"];
+
+function run(root: string, args: string[]): string {
+  const result = spawnSync(process.execPath, args, {
+    cwd: root,
+    env: cleanEnv(),
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  return result.stdout;
+}
+
+const MOCK = {
+  "package.json": JSON.stringify({ type: "module" }),
+  "node_modules/client/package.json": JSON.stringify({ type: "module", exports: "./index.js" }),
+  "node_modules/client/index.js": 'export const name = "client";\n',
+  "mock.ts": 'export const name: string = "mock";\n',
+  "hooks.js":
+    "export const resolve = (specifier, context, nextResolve) =>\n" +
+    '  nextResolve(specifier === "client" ? "./mock.ts" : specifier, context);\n',
+  "use.ts": 'import { name } from "client";\nconsole.log(name as string);\n',
+};
+const REGISTER_HOOKS =
+  'import { register } from "node:module";\nregister("./hooks.js", import.meta.url);\n';
+
+describe("a `resolve` hook of `module.register()` gets the specifier of the program", () => {
+  test.each<[string, Record<string, string>, string[]]>([
+    ["from a preload", { "preload.js": REGISTER_HOOKS }, ["--import", "./preload.js", "./use.ts"]],
+    [
+      "from the program",
+      { "main.ts": `${REGISTER_HOOKS}await import("./use.ts");\n` },
+      ["./main.ts"],
+    ],
+    [
+      "from a CommonJS file",
+      {
+        "main.cts":
+          'const { register } = require("node:module");\n' +
+          'register("./hooks.js", require("node:url").pathToFileURL(__filename));\n' +
+          'void import("./use.ts");\n',
+      },
+      ["./main.cts"],
+    ],
+    [
+      "from a worker thread",
+      {
+        "main.ts":
+          'import { Worker } from "node:worker_threads";\nnew Worker(new URL("./worker.ts", import.meta.url));\n',
+        "worker.ts": `${REGISTER_HOOKS}await import("./use.ts");\n`,
+      },
+      ["./main.ts"],
+    ],
+  ])("%s", (_, files, args) => {
+    expect(run(project({ ...MOCK, ...files }), [...REGISTER, ...args])).toBe("mock\n");
+  });
+});
+
+test("the hooks of `module.register()` run in the order in which the program registers them", () => {
+  const hook = (name: string) =>
+    "export const resolve = (specifier, context, nextResolve) =>\n" +
+    `  nextResolve(specifier.replace("./hooks", "./hooks-${name}"), context);\n`;
+  const root = project({
+    "package.json": JSON.stringify({ type: "module" }),
+    "first.js": hook("first"),
+    "second.js": hook("second"),
+    // Node.js calls the last hook first.
+    "hooks-first-second.ts": 'console.log("first, second" as string);\n',
+    "main.ts":
+      'import { register } from "node:module";\nregister("./first.js", import.meta.url);\n' +
+      'register("./second.js", import.meta.url);\nawait import("./hooks.js" as string);\n',
+  });
+  expect(run(root, [...REGISTER, "./main.ts"])).toBe("first, second\n");
+});
+
+test("TypeScript hooks of `module.register()` use the config of the thread that registers them", () => {
+  const paths = (name: string) =>
+    JSON.stringify({ compilerOptions: { paths: { "@value": [`./${name}.ts`] } } });
+  const root = project({
+    "package.json": JSON.stringify({ type: "module" }),
+    "tsconfig.json": paths("discovered"),
+    "app.json": paths("app"),
+    "later.json": paths("later"),
+    "discovered.ts": 'export const value: string = "discovered";\n',
+    "app.ts": 'export const value: string = "app";\n',
+    "later.ts": 'export const value: string = "later";\n',
+    "hooks.ts":
+      'import type { LoadHook } from "node:module";\nimport { value } from "@value";\n' +
+      "export const load: LoadHook = async (url, context, nextLoad) =>\n" +
+      '  url.endsWith("/virtual.js")\n' +
+      '    ? { format: "module", source: `export default "${value}"`, shortCircuit: true }\n' +
+      "    : nextLoad(url, context);\n",
+    "virtual.js": "",
+    "preload.js":
+      'import { setTsconfigPath } from "@oxc-node/core";\nsetTsconfigPath("./app.json");\n' +
+      'await import("@oxc-node/core/register");\n',
+    "main.ts":
+      'import { register } from "node:module";\nimport { setTsconfigPath } from "@oxc-node/core";\n' +
+      'process.env.TS_NODE_PROJECT = "./later.json";\nregister("./hooks.ts", import.meta.url);\n' +
+      'try {\n  setTsconfigPath("./later.json");\n} catch {\n  console.log("too late");\n}\n' +
+      'const { default: hook } = await import("./virtual.js" as string);\n' +
+      'console.log(hook, (await import("@value" as string)).value);\n',
+  });
+  expect(run(root, ["--no-warnings", "--import", "./preload.js", "./main.ts"])).toBe(
+    "too late\napp app\n",
+  );
+});

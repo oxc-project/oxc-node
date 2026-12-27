@@ -442,7 +442,8 @@ relative path resolves against the working directory, just as theirs does. The
 config is read once per JavaScript thread, so call `setTsconfigPath` before the
 first transform or resolve. On the asynchronous `module.register()` path, call it
 before importing `@oxc-node/core/register`, which fixes the config for the hook
-thread. Calling it later with a different path throws.
+thread. On the synchronous path, the first `module.register()` call of the
+program does that. Calling it later with a different path throws.
 
 Each worker has independent configuration and resolver caches. A worker can select
 a different tsconfig or clear its config variables without changing its parent.
@@ -595,10 +596,11 @@ way takes precedence over `OXC_TRANSFORM_ALL`, and `null`
 clears the override. The mode is read once per JavaScript thread, so call
 `setTransformDeps` before the first transform or resolve; on the
 `module.register()` path the deadline is the `register` import itself, which
-fixes the mode for the hook thread. Calling it later with a different mode
-throws. Native hook threads and WASI copies both receive the mode in effect when
-`@oxc-node/core/register` is imported. Workers can choose different dependency
-policies without changing each other.
+fixes the mode for the hook thread. On the synchronous path, the first
+`module.register()` call of the program does that. Calling it later with a
+different mode throws. Native hook threads and WASI copies both receive the mode
+in effect when `@oxc-node/core/register` is imported. Workers can choose
+different dependency policies without changing each other.
 
 `OXC_TRANSFORM_ALL=typescript` predates no older release: a version before
 this one reads any non-empty, non-`0`/`false` value as transform-all, so if an
