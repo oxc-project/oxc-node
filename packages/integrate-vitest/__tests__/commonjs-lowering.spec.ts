@@ -70,25 +70,22 @@ function run(
   entry: string,
   nodeArgs: string[] = [],
   env: Record<string, string> = {},
+  register = "@oxc-node/core/register",
 ): string {
-  const result = spawnSync(
-    process.execPath,
-    [...nodeArgs, "--import", "@oxc-node/core/register", entry],
-    {
-      cwd: root,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        NODE_OPTIONS: undefined,
-        OXC_LOG: undefined,
-        OXC_TRANSFORM_ALL: undefined,
-        TS_NODE_PROJECT: undefined,
-        OXC_TSCONFIG_PATH: undefined,
-        ...env,
-      },
-      timeout: 30_000,
+  const result = spawnSync(process.execPath, [...nodeArgs, "--import", register, entry], {
+    cwd: root,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      NODE_OPTIONS: undefined,
+      OXC_LOG: undefined,
+      OXC_TRANSFORM_ALL: undefined,
+      TS_NODE_PROJECT: undefined,
+      OXC_TSCONFIG_PATH: undefined,
+      ...env,
     },
-  );
+    timeout: 30_000,
+  });
   const output = `${result.stdout}${result.stderr}`;
   expect(result.error, result.error?.message).toBeFalsy();
   expect(result.status, output).toBe(0);
@@ -692,6 +689,98 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(output.match(/load shared/g)).toHaveLength(1);
   });
 
+  test("reads a JSON file in a JavaScript file after such a file", () => {
+    const root = fixture({
+      "data.json": '{ "value": "data" }\n',
+      "lazy.json": '{ "value": "lazy" }\n',
+      "typed.ts":
+        'const data: object = require("./data.json");\n' +
+        'module.exports = { data, lazy: (): object => require("./lazy.json") };\n',
+      "script.js":
+        'module.exports = { data: require("./data.json"), lazy: require("./lazy.json") };\n',
+      "main.ts":
+        'import typed from "./typed.ts";\nconst lazy = (typed as any).lazy();\n' +
+        'const script = require("./script.js");\n' +
+        'console.log("json:", script.data.value, script.lazy.value);\n' +
+        'console.log("same:", script.data === (typed as any).data, script.lazy === lazy);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("json: data lazy\nsame: true true\n");
+  });
+
+  // Elsewhere, Node.js 24 cannot load it.
+  test.skipIf(!WRAPS_REQUIRE)("reads a JSON file of such a file that an ES module imports", () => {
+    const root = fixture({
+      "data.json": '{ "value": "data" }\n',
+      "typed.ts": 'const data: object = require("./data.json");\nmodule.exports = { data };\n',
+      "lib.mjs": 'export { default as data } from "./data.json" with { type: "json" };\n',
+      "main.ts":
+        'import typed from "./typed.ts";\nimport { data } from "./lib.mjs";\n' +
+        'const own = require("./data.json");\n' +
+        'console.log("same:", own.value, own === data, own === (typed as any).data);\n',
+    });
+    expect(run(root, "./main.ts")).toContain("same: data true true\n");
+  });
+
+  // Prints how each file gets its `require()`: from a short call, from the script that makes
+  // it, or from Node.js.
+  const SHOWS_REQUIRE = (core: string) => ({
+    "hooks.mjs":
+      `import { register } from "node:module";\n${core}\n` +
+      'register("data:text/javascript," + encodeURIComponent(`\n' +
+      '  import { writeSync } from "node:fs";\n' +
+      "  export async function load(url, context, nextLoad) {\n" +
+      "    const result = await nextLoad(url, context);\n" +
+      '    const name = url.split("/").pop();\n' +
+      '    if (result.source && name.endsWith(".ts")) {\n' +
+      "      const source = Buffer.from(result.source).toString();\n" +
+      '      const call = "require = module.constructor.__oxcNodeRequire(require, module);";\n' +
+      '      const script = source.replace(call, "").includes("__oxcNodeRequire");\n' +
+      '      const from = script ? "script" : source.includes(call) ? "call" : "Node.js";\n' +
+      '      writeSync(1, name + " " + from + "\\\\n");\n' +
+      "    }\n    return result;\n  }\n`));\n",
+    "constant.ts": "export const constant: number = 1;\n",
+    "local.ts":
+      '// require\nexport const local = (require: (name: string) => string) => require("require");\n',
+    "reexport.ts": 'export { constant } from "./constant.ts";\n',
+    "star.ts": 'export * from "./constant.ts";\n',
+    "typed.ts": 'const name: string = "typed";\nmodule.exports = { name };\n',
+    "alias.ts": 'const load = require;\nexport const alias = load("./typed.ts").name;\n',
+    "main.ts":
+      'import { local } from "./local.ts";\nimport { constant } from "./reexport.ts";\n' +
+      'import * as star from "./star.ts";\nimport { alias } from "./alias.ts";\n' +
+      'console.log("main:", local((name) => name), constant, star.constant, alias);\n',
+  });
+
+  // More code before that of a file costs time, and makes a coverage report without source
+  // maps wrong.
+  test.skipIf(!WRAPS_REQUIRE)("changes `require()` with a short call, where a file uses it", () => {
+    const output = run(
+      fixture(SHOWS_REQUIRE('import "@oxc-node/core/register";')),
+      "./main.ts",
+      ["--no-warnings"],
+      {},
+      "./hooks.mjs",
+    );
+    expect(output).toBe(
+      "main.ts call\nlocal.ts Node.js\nreexport.ts call\nconstant.ts Node.js\nstar.ts call\n" +
+        "alias.ts call\nmain: require 1 1 typed\n",
+    );
+  });
+
+  test.skipIf(!WRAPS_REQUIRE)("changes `require()` for hooks that a program registers", () => {
+    const output = run(
+      fixture(SHOWS_REQUIRE('register("@oxc-node/core/esm", import.meta.url);')),
+      "./main.ts",
+      ["--no-warnings"],
+      {},
+      "./hooks.mjs",
+    );
+    expect(output).toBe(
+      "main.ts script\nlocal.ts Node.js\nreexport.ts script\nconstant.ts Node.js\n" +
+        "star.ts script\nalias.ts script\nmain: require 1 1 typed\n",
+    );
+  });
+
   // Elsewhere, Node.js keeps the module job of such a file.
   test.skipIf(!WRAPS_REQUIRE)("loads such a file again after an error and after a delete", () => {
     const root = fixture({
@@ -880,6 +969,22 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(fixture(files), "./main.ts", args)).toBe(
       "run registry\nmain: plugin of registry Error: boom\n",
     );
+  });
+
+  // Node.js releases with a fixed `require()` can run the file twice.
+  test.skipIf(!WRAPS_REQUIRE)("runs a file once in a cycle that an ES module imports", () => {
+    const root = fixture({
+      "registry.ts":
+        'export * as plugins from "./plugin.cts";\nconsole.log("run registry");\n' +
+        'export const name = "registry";\n',
+      "plugin.cts": 'exports.plugin = require("./name.cts");\n',
+      "name.cts": 'module.exports = `name: ${require("./registry").name}`;\n',
+      // Node.js links `plugin.cts` for this module, before `registry.ts` requires it.
+      "main.mts":
+        'import { plugins } from "./registry.ts";\nimport { plugin } from "./plugin.cts";\n' +
+        "console.log(plugins.plugin === plugin, plugin);\n",
+    });
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe("run registry\ntrue name: undefined\n");
   });
 
   test("does not give the exports of a file that failed to a later request", () => {

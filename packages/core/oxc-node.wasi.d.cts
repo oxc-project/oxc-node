@@ -84,6 +84,14 @@ export declare function freezeTransformDeps(): string;
 export declare function getImportGlob(): boolean;
 
 /**
+ * The script of a function that `register.mjs` calls with `Module` and
+ * `process.getBuiltinModule`, on the thread that runs the program: it wraps the `require()`
+ * that this version of Node.js gives a file compiled to CommonJS. Nothing where Node.js needs
+ * no such function. The thread that compiles the files then needs [`set_linking_require`].
+ */
+export declare function getLinkingRequire(): string | null;
+
+/**
  * The mode last passed to [`set_transform_deps`] — `"off"`, `"typescript"`
  * or `"all"` — or `null` when there is no override, including after it was
  * cleared. An explicit `"off"` round-trips: returning `null` for it would
@@ -203,6 +211,12 @@ export declare function setTransformDeps(mode?: string | undefined | null): void
  * context starts without the override.
  */
 export declare function setImportGlob(enabled: boolean): void;
+
+/**
+ * Whether the thread that runs the files that this one compiles has what
+ * [`get_linking_require`] gives. Without it, each file carries the script.
+ */
+export declare function setLinkingRequire(installed: boolean): void;
 
 /**
  * Pin one `tsconfig.json` for every file, as `OXC_TSCONFIG_PATH` does, but

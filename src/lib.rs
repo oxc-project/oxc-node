@@ -955,6 +955,8 @@ struct LoaderContext {
     keeps_es_modules: AtomicBool,
     /// Whether this environment's `require()` loads an ES module. Off by default.
     requires_es_modules: AtomicBool,
+    /// See [`set_linking_require`]. Off by default.
+    has_linking_require: AtomicBool,
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
@@ -3596,8 +3598,72 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
 /// CommonJS loader compiles, where [`REQUIRE_READS_DISK`] says that its `require()` cannot,
 /// and an ES module that has imports, where [`REQUIRE_CANNOT_LINK`] does. The hook has to
 /// return the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs
-/// that source with a `require()` of its own.
-const LINKING_REQUIRE: &str = include_str!("linking_require.js");
+/// that source with a `require()` of its own, the only one without a `cache`.
+///
+/// This is a function that puts `linking_require.js` on `Module`, for all the files of the
+/// thread that runs them. `register.mjs` calls it there, and each file then has only
+/// [`CALL_LINKING_REQUIRE`].
+static LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
+    let allocator = Allocator::default();
+    let script = include_str!("linking_require.js");
+    let ParserReturn { program, diagnostics, .. } =
+        Parser::new(&allocator, script, SourceType::script()).parse();
+    debug_assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let CodegenReturn { code, .. } =
+        Codegen::new().with_options(CodegenOptions::minify()).build(&program);
+    format!(
+        "(Module, builtin) => {{
+  const wrap = Module.__oxcNodeRequire ?? ({code})(Module, builtin, {cannot_link});
+  Reflect.defineProperty(Module, \"__oxcNodeRequire\", {{ value: wrap }});
+  return wrap;
+}}",
+        code = code.trim_end().trim_end_matches(';'),
+        cannot_link = REQUIRE_CANNOT_LINK.load(Ordering::Relaxed),
+    )
+});
+
+/// Short, because a coverage report without source maps reads the positions in the compiled
+/// file as those in the source.
+const CALL_LINKING_REQUIRE: &str =
+    "require = module.constructor.__oxcNodeRequire(require, module);\n";
+
+/// For a loader that does not call [`LINKING_REQUIRE`] where the program runs. Each file
+/// carries it, because any can be the first to run. It is a string, which costs little to
+/// parse. The file can declare any name but those in [`COMMONJS_RESERVED`], so this reads
+/// another global only in a `try`. It does not `require()` the built-in modules: the hooks of
+/// the program would see the request.
+static INLINE_LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "require = (module.constructor.__oxcNodeRequire ?? ((Module) => {{
+  let builtin;
+  try {{
+    builtin = globalThis.process.getBuiltinModule.bind();
+  }} catch {{}}
+  builtin ??= Module.createRequire(module.filename);
+  return builtin(\"node:vm\").runInThisContext({script}, \"@oxc-node/core/linking_require.js\")(
+    Module, builtin,
+  );
+}})(module.constructor))(require, module);
+",
+        script = serde_json::Value::from(LINKING_REQUIRE.as_str()),
+    )
+});
+
+/// The script of a function that `register.mjs` calls with `Module` and
+/// `process.getBuiltinModule`, on the thread that runs the program: it wraps the `require()`
+/// that this version of Node.js gives a file compiled to CommonJS. Nothing where Node.js needs
+/// no such function. The thread that compiles the files then needs [`set_linking_require`].
+#[cfg_attr(feature = "napi", napi)]
+pub fn get_linking_require() -> Option<String> {
+    REQUIRE_READS_DISK.load(Ordering::Relaxed).then(|| LINKING_REQUIRE.clone())
+}
+
+/// Whether the thread that runs the files that this one compiles has what
+/// [`get_linking_require`] gives. Without it, each file carries the script.
+#[cfg_attr(feature = "napi", napi)]
+pub fn set_linking_require(installed: bool) {
+    loader_context().has_linking_require.store(installed, Ordering::Relaxed);
+}
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -4073,10 +4139,6 @@ fn lower_runner_to_commonjs<'a>(
     }
 
     let mut prelude = String::from("\"use strict\";\n");
-    if load_hook && REQUIRE_READS_DISK.load(Ordering::Relaxed) {
-        let cannot_link = REQUIRE_CANNOT_LINK.load(Ordering::Relaxed);
-        prelude.push_str(&LINKING_REQUIRE.replace("CANNOT_LINK", &cannot_link.to_string()));
-    }
     let helpers_start = prelude.len();
     prelude.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
     let mut cleared = Vec::new();
@@ -4247,6 +4309,15 @@ fn lower_runner_to_commonjs<'a>(
         }
     }
     prelude.insert_str(helpers_start, &helpers);
+    let requires = replacements.values().any(|replacement| replacement.contains("require("))
+        || scoping.root_unresolved_references().contains_key(&Ident::from("require"));
+    if load_hook && requires && REQUIRE_READS_DISK.load(Ordering::Relaxed) {
+        let installed = loader_context().has_linking_require.load(Ordering::Relaxed);
+        prelude.insert_str(
+            helpers_start,
+            if installed { CALL_LINKING_REQUIRE } else { &INLINE_LINKING_REQUIRE },
+        );
+    }
 
     let (directives, prelude) = parse_generated(&ast, &prelude);
     let mut body =
