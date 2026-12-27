@@ -2112,6 +2112,15 @@ pub fn transform_js(env: Env, path: String, source: Either<String, &[u8]>) -> Re
     transform(path, source)
 }
 
+/// The code `transformForRequire` hands to the `require()` hook.
+#[cfg(feature = "napi")]
+#[napi(object)]
+pub struct RequireOutput {
+    pub code: String,
+    /// The source map as a JSON string
+    pub map: Option<String>,
+}
+
 /// The code `transformModuleRunner` hands to `@oxc-node/core/importer`.
 #[napi(object)]
 pub struct ModuleRunnerOutput {
@@ -2366,6 +2375,23 @@ impl OxcTransformer {
     ) -> Result<Output> {
         let _environment = LoaderEnvironmentGuard::from_env(&env)?;
         self.transform(path, source)
+    }
+
+    /// `transform` for the `require()` hook, with the result in a plain object.
+    ///
+    /// An `Output` has a finalizer. When a worker thread ends before V8 has collected
+    /// its `Output` objects, Node.js can crash with an access violation
+    /// (nodejs/node#68402).
+    #[napi]
+    pub fn transform_for_require(
+        &self,
+        env: Env,
+        path: String,
+        source: Either<String, &[u8]>,
+    ) -> Result<RequireOutput> {
+        let output = self.transform_js(env, path, source)?;
+        let map = output.source_map();
+        Ok(RequireOutput { code: output.code, map })
     }
 
     #[napi(js_name = "transformAsync")]

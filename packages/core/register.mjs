@@ -206,7 +206,7 @@ addHook(
   (code, filename) => {
     let output;
     try {
-      output = transformer.transform(filename, code);
+      output = transformer.transformForRequire(filename, code);
     } catch (error) {
       // Node.js' own `require(esm)` reports this as `ERR_REQUIRE_ASYNC_MODULE`, which
       // code catches to fall back to `import()` (issue #842); the binding's errors can
@@ -221,8 +221,8 @@ addHook(
         flush(watch, takeWatchDependencies, takeWatchGlobs);
       }
     }
-    let transformed = output.source();
-    const sourceMap = output.sourceMap();
+    let transformed = output.code;
+    const sourceMap = output.map;
 
     if (sourceMap) {
       const inlineMap = Buffer.from(sourceMap, "utf8").toString("base64");

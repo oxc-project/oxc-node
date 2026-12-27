@@ -41,6 +41,14 @@ export declare class Output {
 export declare class OxcTransformer {
   constructor(cwd?: string | undefined | null, helperModuleName?: string | undefined | null);
   transform(path: string, source: string | Uint8Array): Output;
+  /**
+   * `transform` for the `require()` hook, with the result in a plain object.
+   *
+   * An `Output` has a finalizer. When a worker thread ends before V8 has collected
+   * its `Output` objects, Node.js can crash with an access violation
+   * (nodejs/node#68402).
+   */
+  transformForRequire(path: string, source: string | Uint8Array): RequireOutput;
   transformAsync(path: string, source: string | Uint8Array | Buffer): Promise<Output>;
 }
 
@@ -158,6 +166,13 @@ export interface ModuleRunnerOutput {
 
 export interface OxcResolveOptions {
   getCurrentDirectory?: () => string;
+}
+
+/** The code `transformForRequire` hands to the `require()` hook. */
+export interface RequireOutput {
+  code: string;
+  /** The source map as a JSON string */
+  map?: string;
 }
 
 export interface ResolveContext {
