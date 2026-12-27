@@ -988,6 +988,9 @@ struct LoaderContext {
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
+    /// Whether the maps that the loader adds to its code carry the source of the file, by
+    /// [`settle_maps_with_source`]. Unset for an embedder without a JavaScript invocation.
+    maps_with_source: OnceLock<bool>,
 }
 
 thread_local! {
@@ -1310,6 +1313,8 @@ pub fn freeze_tsconfig(cwd: String) -> FrozenTsconfig {
 /// config or emit diagnostics; it prevents later changes to the selected config.
 pub fn freeze_tsconfig_js(env: Env, cwd: String) -> Result<FrozenTsconfig> {
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    // The thread of the asynchronous loader is a worker, which follows this one.
+    settle_maps_with_source(&env);
     Ok(freeze_tsconfig(cwd))
 }
 
@@ -1634,6 +1639,55 @@ fn preserve_symlinks(env: &Env) -> PreserveSymlinks {
             read().unwrap_or_default()
         })
     })
+}
+
+/// Settles [`LoaderContext::maps_with_source`] for this thread: whether something may read the
+/// source of a file from its source map, a debugger or a coverage tool. In doubt, the maps have it.
+///
+/// A debugger attaches to the workers of a process too, but the inspector of a worker does not
+/// tell. So a worker follows the main thread, and its maps have the source when the loader does
+/// not run there.
+fn settle_maps_with_source(env: &Env) {
+    static MAIN_THREAD: OnceLock<bool> = OnceLock::new();
+    loader_context().maps_with_source.get_or_init(|| {
+        let read = || -> Result<bool> {
+            let process: Object = env.get_global()?.get_named_property("process")?;
+            let process_env: Object = process.get_named_property("env")?;
+            let coverage: Option<String> = process_env.get_named_property("NODE_V8_COVERAGE")?;
+            if coverage.is_some_and(|directory| !directory.is_empty()) {
+                return Ok(true);
+            }
+            let builtin: Function<&str, Object> = process.get_named_property("getBuiltinModule")?;
+            if !builtin.call("node:worker_threads")?.get_named_property("isMainThread")? {
+                return Ok(MAIN_THREAD.get().copied().unwrap_or(true));
+            }
+            // The inspector has a URL once it is active, however it was started.
+            let inspector = builtin.call("node:inspector")?;
+            let url: Function<(), Option<String>> = inspector.get_named_property("url")?;
+            let active = url.call(())?.is_some();
+            Ok(*MAIN_THREAD.get_or_init(|| active))
+        };
+        read().unwrap_or(true)
+    });
+}
+
+/// The map that the loader adds to its code. It leaves out the source where only Node.js reads
+/// the map, which takes the line that an error report shows from the file.
+fn loader_map(mut map: SourceMap<'static>) -> SourceMap<'static> {
+    let with_source = loader_context().maps_with_source.get().copied().unwrap_or(true);
+    if !with_source && map.get_sources().flatten().all(is_file_reference) {
+        map.set_source_contents(Vec::new());
+    }
+    map
+}
+
+/// Whether Node.js, which reads `source` as a URL, finds the file that it names: the load hook
+/// writes a URL, and the `require()` hook a path.
+fn is_file_reference(source: &str) -> bool {
+    source.starts_with("file:")
+        || source.starts_with('/')
+            && !source
+                .contains(|c: char| matches!(c, '%' | '#' | '?' | '\\') || c.is_ascii_control())
 }
 
 /// A resolver for one set of export conditions, one [`ExtensionOrder`] and
@@ -2511,8 +2565,9 @@ impl OxcTransformer {
         {
             return Ok(RequireOutput { code: code.clone(), map: None });
         }
+        settle_maps_with_source(&env);
         let output = self.transform_js(env, path, source)?;
-        let map = output.source_map();
+        let map = output.map.map(|map| loader_map(map).to_json_string());
         Ok(RequireOutput { code: output.code, map })
     }
 
@@ -5855,6 +5910,7 @@ pub fn load<'env>(
     // The environment comes from the callback: embedders call this without an `Env`.
     let env = Env::from_raw(next_load.value().env);
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    settle_maps_with_source(&env);
     tracing::debug!(url = ?url, context = ?context, "load");
     if url.starts_with("data:") || {
         match context.format {
@@ -6097,7 +6153,7 @@ fn transformed_source(output: Output) -> Either4<String, Uint8Array, Buffer, Nul
 fn code_with_inline_map(output: Output, end: &str) -> String {
     match output.map {
         Some(sm) => {
-            let sm = sm.to_data_url();
+            let sm = loader_map(sm).to_data_url();
             const SOURCEMAP_PREFIX: &str = "\n//# sourceMappingURL=";
             let len = output.code.len() + SOURCEMAP_PREFIX.len() + sm.len() + end.len();
             let mut output_code = String::with_capacity(len);
