@@ -17,7 +17,7 @@ export default defineConfig({
   },
   staged: {
     "*": ["vp fmt --no-error-on-unmatched-pattern"],
-    "*.@(js|ts|tsx)": ["vp lint --fix"],
+    "*.@(js|ts|tsx)": ["vp lint --fix --no-error-on-unmatched-pattern"],
   },
   lint: {
     options: {

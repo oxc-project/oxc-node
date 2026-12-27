@@ -10,6 +10,12 @@ publish = false
 # `rlib` lets `cargo test` link unit tests against the library; the napi build
 # only consumes the `cdylib` artifact.
 crate-type = ["cdylib", "rlib"]
+# `cargo bench` runs only the `[[bench]]` targets below.
+bench = false
+
+[[bench]]
+name = "loader"
+harness = false
 
 [features]
 default = ["napi"]
@@ -114,7 +120,9 @@ mimalloc-safe = { version = "0.2", features = [
 idna = "1.1.0"
 
 [dev-dependencies]
+criterion2 = { version = "3.2.0", default-features = false }
 idna = "1.1.0"
+url = "2"
 
 [build-dependencies]
 napi-build = "2"
