@@ -188,7 +188,7 @@ enum Nearest {
 }
 
 /// Where the walk up of [`TsconfigSource::warn_skipped_unreadable`] ends.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 enum ScanEnd {
     /// Below this directory, whose config the lookup returned or failed on.
     Below(PathBuf),
@@ -310,20 +310,7 @@ impl TsconfigSource {
     /// `\0#` escape keeps the hash a file-name character. It is only applied
     /// to ASCII paths without `?`: the resolver drops the escape byte by byte,
     /// mangling multi-byte characters, and `?` has no escape at all.
-    ///
-    /// The resolver keeps every answer but an error. So does this, because each import asks
-    /// again for the file that it is in, and the steps around that answer take longer.
     fn discover(resolver: &Resolver, path: &Path) -> Option<Arc<TsConfig>> {
-        let context = loader_context();
-        let known = context
-            .discovered_tsconfig
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path.as_os_str())
-            .cloned();
-        if let Some(known) = known {
-            return known;
-        }
         let original = path;
         let escaped;
         // Whether the resolver walks up from `path` itself rather than from
@@ -352,7 +339,7 @@ impl TsconfigSource {
         if faithful {
             Self::warn_skipped_unreadable(resolver, original, &found);
         }
-        let answer = match found {
+        match found {
             Ok(Some(tsconfig)) => {
                 // oxc_resolver 11.25 loads a config whose `extends` or `references` target did
                 // not load and reports it as a diagnostic; before it failed the whole load.
@@ -379,15 +366,9 @@ impl TsconfigSource {
                 // every file, but doing it silently hides why `paths` stopped applying
                 // (issue #844).
                 warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
-                return None;
+                None
             }
-        };
-        context
-            .discovered_tsconfig
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(original.as_os_str().to_owned(), answer.clone());
-        answer
+        }
     }
 
     /// Report each ancestor `tsconfig.json` that `find_tsconfig` walked past
@@ -411,9 +392,6 @@ impl TsconfigSource {
         path: &Path,
         found: &std::result::Result<Option<Arc<TsConfig>>, ResolveError>,
     ) {
-        if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
-            return;
-        }
         let Some(directory) = path.parent() else {
             return;
         };
@@ -422,6 +400,30 @@ impl TsconfigSource {
             Err(ResolveError::TsconfigLoadFailed { path, .. }) => path.parent(),
             Ok(None) | Err(_) => None,
         };
+        // Each import asks for the config of the file that it is in, so almost every call is for
+        // a directory that is done. That is found by the text of the paths, which is much faster
+        // to hash and to compare than their components.
+        let stop_text = stop.map(Path::as_os_str);
+        let context = loader_context();
+        if stop_text == Some(directory.as_os_str())
+            || context
+                .scanned_unreadable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(directory.as_os_str())
+                .is_some_and(|ends| {
+                    ends.iter().any(|end| match end {
+                        ScanEnd::Below(stop) => stop_text == Some(stop.as_os_str()),
+                        ScanEnd::FirstReadable => false,
+                        ScanEnd::Root => stop_text.is_none(),
+                    })
+                })
+        {
+            return;
+        }
+        if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
+            return;
+        }
         let end = match stop {
             // Only a stop in the ancestor chain is one the walk can have reached.
             Some(stop) if directory.starts_with(stop) => ScanEnd::Below(stop.to_path_buf()),
@@ -430,18 +432,19 @@ impl TsconfigSource {
             _ if matches!(found, Ok(Some(_))) => ScanEnd::FirstReadable,
             _ => ScanEnd::Root,
         };
-        let context = loader_context();
         for dir in directory.ancestors() {
             if matches!(&end, ScanEnd::Below(stop) if dir == stop) {
                 return;
             }
-            if !context
-                .scanned_unreadable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((dir.to_path_buf(), end.clone()))
             {
-                return;
+                let mut scanned =
+                    context.scanned_unreadable.lock().unwrap_or_else(PoisonError::into_inner);
+                let ends = scanned.entry(dir.as_os_str().to_owned()).or_default();
+                if ends.contains(&end) {
+                    return;
+                }
+                ends.reserve_exact(1);
+                ends.push(end.clone());
             }
             let candidate = dir.join("tsconfig.json");
             if !is_tsconfig_file(&candidate) {
@@ -477,7 +480,7 @@ impl TsconfigSource {
                 .scanned_unowned
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(dir.to_path_buf())
+                .insert(dir.as_os_str().to_owned())
             {
                 return;
             }
@@ -965,16 +968,13 @@ struct LoaderContext {
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
-    /// The answers of [`TsconfigSource::discover`] by the path of the file, whose text is much
-    /// faster to hash than the path.
-    discovered_tsconfig: Mutex<HashMap<OsString, Option<Arc<TsConfig>>>>,
     /// What [`package_file_format`] found for the `.js` files of each directory.
     package_formats: Mutex<HashMap<PathBuf, PackageFormat>>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
-    /// each with where that scan ends.
-    scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
+    /// each with where the scans end.
+    scanned_unreadable: Mutex<HashMap<OsString, Vec<ScanEnd>>>,
     /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
-    scanned_unowned: Mutex<HashSet<PathBuf>>,
+    scanned_unowned: Mutex<HashSet<OsString>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
     /// compiled to CommonJS may import: too old, or `--no-require-module`, which a
     /// Worker can set apart from its parent. Off by default, so an embedder compiles.
