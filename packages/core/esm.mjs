@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { isMainThread, MessageChannel } from "node:worker_threads";
 
-import { installCompiledFile } from "./compiled-file.mjs";
+import { addRunner, installRunner } from "./compiled-file.mjs";
 import {
   createResolve,
   enableWatchReport,
@@ -143,8 +143,12 @@ function resolve(specifier, context, nextResolve) {
  * @type {import('node:module').LoadHook}
  */
 function load(url, context, nextLoad) {
-  return oxcLoad(url, context, nextLoad, HELPER_MODULE_NAME);
+  const loaded = oxcLoad(url, context, nextLoad, HELPER_MODULE_NAME);
+  return addsRunner ? Promise.resolve(loaded).then(addRunner) : loaded;
 }
+
+/** Whether the CommonJS loader of the program runs the files that `load` compiles. */
+let addsRunner = false;
 
 /**
  * Under watch mode, the hooks wrapped to report, through the port `register.mjs`
@@ -171,7 +175,7 @@ function loadHook(url, context, nextLoad) {
  * The watch port is taken first, on every binding: a native one shares its queue
  * with the main thread but still needs someone to drain it after these hooks run.
  *
- * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
+ * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, addsRunner?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
  */
 function initialize(data) {
   const port = data?.watchPort;
@@ -200,8 +204,11 @@ function initialize(data) {
   if (typeof data?.importGlob === "boolean") {
     setImportGlob(data.importGlob);
   }
-  // This thread also runs files that it compiles: the hooks that the program registers later.
-  installCompiledFile();
+  if (data?.addsRunner) {
+    addsRunner = true;
+    // This thread also runs files that it compiles: the hooks that the program registers later.
+    installRunner();
+  }
 }
 
 export { initialize, loadHook as load, resolveHook as resolve };

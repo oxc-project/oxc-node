@@ -8,7 +8,7 @@ import * as workerThreads from "node:worker_threads";
 import { addHook } from "pirates";
 
 import { createResolveFilename } from "./cjs-resolve.mjs";
-import { installCompiledFile } from "./compiled-file.mjs";
+import { installRunner, removeRunner } from "./compiled-file.mjs";
 import {
   OxcTransformer,
   createResolve,
@@ -213,6 +213,10 @@ const earlierCjsHandler = Module._extensions[".cjs"];
 
 addHook(
   (code, filename) => {
+    const compiled = removeRunner(code);
+    if (compiled !== undefined) {
+      return compiled;
+    }
     let output;
     try {
       output = transformer.transformForRequire(filename, code);
@@ -470,7 +474,6 @@ function canRegisterSyncHooks() {
  * Registers the hooks on the thread of `module.register()`.
  */
 function registerOnHookThread() {
-  installCompiledFile();
   // The hook thread has its own loader context, both natively and under WASI.
   // Freeze the effective settings here so a later setter cannot make CommonJS
   // and ESM use different configs. Send explicit discovery too: the hook thread's
@@ -484,6 +487,8 @@ function registerOnHookThread() {
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
       importGlob: getImportGlob(),
+      // `OXC_ASYNC_HOOKS` keeps the `require()` of Node.js where it has no such defects.
+      addsRunner: !canRegisterSyncHooks() && installRunner(),
       watchPort,
     },
     transferList: watchPort ? [watchPort] : [],

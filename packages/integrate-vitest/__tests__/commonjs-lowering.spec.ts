@@ -37,9 +37,8 @@ const LOWERS =
       ? MINOR >= 8
       : MAJOR >= 25;
 
-// The releases where a compiled file replaces the `require()` that Node.js gives it: see
-// `ORDINARY_REQUIRE` in `src/lib.rs`. The hooks of `module.register()` do not get what the file
-// requires there.
+// The releases where the CommonJS loader runs a compiled file that an ES module imports: see
+// `compiled-file.mjs`. The hooks of `module.register()` do not get what the file requires there.
 const REPLACES_REQUIRE =
   LOWERS &&
   (MAJOR < 24 || (MAJOR === 24 && MINOR < 18) || MAJOR === 25 || (MAJOR === 26 && MINOR < 2));
@@ -674,6 +673,107 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toContain("loaded: false false\nloaded after: true\n");
   });
 
+  test("runs each file once in a cycle that a module of the entry also imports", () => {
+    const root = fixture({
+      "registry.ts":
+        'import { plugin } from "./plugin.mts";\nconsole.log("run registry");\n' +
+        'export function names(): string[] {\n  return ["registry", plugin()];\n}\n',
+      "plugin.mts":
+        'import { names } from "./registry.ts";\nconsole.log("run plugin");\n' +
+        "export const plugin = () => `plugin of ${typeof names}`;\n",
+      "app.ts":
+        'import { names } from "./registry";\nconsole.log("run app");\n' +
+        "export const app = () => names().join();\n",
+      "main.mts":
+        'import { app } from "./app.ts";\nimport { plugin } from "./plugin.mts";\n' +
+        'console.log("main", app(), plugin());\n',
+    });
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe(
+      "run plugin\nrun registry\nrun app\nmain registry,plugin of function plugin of function\n",
+    );
+  });
+
+  test("does not keep the exports of a file that failed when it runs again", () => {
+    const root = fixture({
+      "db.ts":
+        'import { sep } from "node:path";\nconst state = globalThis as any;\n' +
+        "state.runs = (state.runs ?? 0) + 1;\nmodule.exports[`run${state.runs}`] = sep.length;\n" +
+        'if (state.runs === 1) throw new Error("not ready");\n',
+      "user.ts": 'import db = require("./db");\nexport { db };\n',
+      "main.mts":
+        'await import("./db.ts").catch((error) => console.log(error.message));\n' +
+        'console.log(JSON.stringify((await import("./user.ts")).db));\n',
+    });
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe('not ready\n{"run2":1}\n');
+  });
+
+  test("runs the code that a load hook adds to it", () => {
+    const root = fixture({
+      "hooks.mjs":
+        'import { register } from "node:module";\n' +
+        'register("data:text/javascript," + encodeURIComponent(`\n' +
+        "  export async function load(url, context, nextLoad) {\n" +
+        "    const result = await nextLoad(url, context);\n" +
+        '    if (!url.endsWith("/lib.ts")) return result;\n' +
+        '    return { ...result, source: result.source + "\\\\nexports.hidden = { helper, limit };" };\n' +
+        "  }\n`));\n",
+      "lib.ts":
+        'import { sep } from "node:path";\nconst limit: number = 5;\n' +
+        "function helper(): number {\n  return sep.length;\n}\nexport const total = helper() + limit;\n",
+      "main.mts":
+        'const { default: lib }: any = await import("./lib.ts");\n' +
+        "console.log(lib.total, lib.hidden.helper(), lib.hidden.limit);\n",
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./hooks.mjs")).toBe("6 1 5\n");
+  });
+
+  test("runs a file that declares a name twice", () => {
+    const root = fixture({
+      "main.ts":
+        'import { sep } from "node:path";\nvar first = sep.length;\nfunction first() {}\n' +
+        "function second() {\n  return 1;\n}\nfunction second() {\n  return 2;\n}\n" +
+        "console.log(first, second());\n",
+    });
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1 2\n");
+  });
+
+  test("compiles a file that has the last line of a compiled file", () => {
+    const root = fixture({
+      "typed.ts":
+        "const value: number = 1;\n// Compiled by @oxc-node/core\nmodule.exports = { value };\n",
+      "main.ts":
+        'import typed from "./typed";\nconst text: string = `\n// Compiled by @oxc-node/core\n`;\n' +
+        "console.log((typed as any).value, text.length);\n",
+    });
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1 31\n");
+  });
+
+  test.each([
+    ["makes `Module` read-only", 'Object.seal(require("node:module"));\n'],
+    [
+      "patches `Module._load`",
+      'const Module = require("node:module");\nconst { _load } = Module;\n' +
+        "Module._load = function (request) {\n" +
+        '  if (request.endsWith(".mjs")) throw new Error(`no ES modules: ${request}`);\n' +
+        "  return _load.apply(this, arguments);\n};\n",
+    ],
+    [
+      "patches `Module.prototype._compile`",
+      'const { prototype } = require("node:module");\nconst { _compile } = prototype;\n' +
+        "prototype._compile = function (code, path, ...rest) {\n" +
+        "  if (!path) throw new Error(`no path: ${code}`);\n" +
+        "  return _compile.call(this, code, path, ...rest);\n};\n",
+    ],
+  ])("runs after a preload that %s", (_, preload) => {
+    const root = fixture({
+      "preload.cjs": preload,
+      "lib.ts": "export const lib: number = 1;\n",
+      "main.ts": 'import { lib } from "./lib";\nconsole.log(lib);\n',
+    });
+    expect(run(root, "./main.ts", ["--no-warnings", "--require", "./preload.cjs"])).toBe("1\n");
+  });
+
   test("runs a file again after an error in it", () => {
     const root = fixture({
       "flaky.ts":
@@ -1105,7 +1205,8 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   test("runs a file whose license names the code that it starts with", () => {
-    const start = 'module.constructor?.[Symbol.for("@oxc-node/core:compiledFile")]?.start(module)';
+    const start =
+      '"use strict"; if (module.constructor?.[Symbol.for("@oxc-node/core:runCompiledFile")]?.(require, module)) return; ';
     const root = fixture({
       "main.ts": `/*! ${start} */\n"use client";\nimport { sep } from "node:path";\nconsole.log(sep.length);\n`,
     });
@@ -1218,6 +1319,23 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       "--test-coverage-branches=100",
     ]);
     expect(output.match(/^(?:FNF|BRF|BRH):.*$/gm)).toEqual(["FNF:1", "BRF:2", "BRH:2"]);
+  });
+
+  test("shows a function that no test calls in a coverage report", () => {
+    const root = fixture({
+      "lib.ts":
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n" +
+        "export function divide(a: number, b: number): number {\n  if (b === 0) {\n" +
+        '    throw new Error("division by zero");\n  }\n  return a / b;\n}\n' +
+        "export function double(a: number): number {\n  const twice = a * 2;\n  return twice;\n}\n",
+      "main.test.mts":
+        'import assert from "node:assert";\nimport test from "node:test";\nimport { add } from "./lib.ts";\n' +
+        'test("adds", () => assert.equal(add(1, 2), 3));\n',
+    });
+    const coverage = ["--experimental-test-coverage", "--test-coverage-include=lib.ts"];
+    const args = ["--test", ...coverage, "--test-reporter=lcov"];
+    const output = run(root, "./main.test.mts", args);
+    expect(output.match(/^FN[FH]:.*$/gm)).toEqual(["FNF:3", "FNH:1"]);
   });
 
   test("loads such a file again after an error and after a delete", () => {

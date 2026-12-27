@@ -1,89 +1,83 @@
-import { createRequire, Module } from "node:module";
-import { fileURLToPath } from "node:url";
-import { types } from "node:util";
+import { Module } from "node:module";
 
-// The key that `ORDINARY_REQUIRE` in `src/lib.rs` reads.
-const COMPILED_FILE = Symbol.for("@oxc-node/core:compiledFile");
+// Node.js runs the source that an asynchronous `load` hook returns outside its CommonJS loader,
+// with a `require()` that has defects until 24.18 and 26.2: it runs the TypeScript text on the
+// disk (nodejs/node#62920), until 24.12 and 25.2 it cannot link an ES module that has imports
+// (nodejs/node#60380), and it fails for a JSON file that the CommonJS loader read first. The hook
+// has to return the source, from which Node.js reads the named exports. So this code at the start
+// of it has the CommonJS loader run the file, as later releases do. It comes before the
+// directives, and the CommonJS loader never gets it (see `removeRunner`).
+const RUN = Symbol.for("@oxc-node/core:runCompiledFile");
+const START = `"use strict"; if (module.constructor?.[Symbol.for("${RUN.description}")]?.(require, module)) return; `;
+
+// A coverage report or a debugger must not see the file twice, so this copy gets another name, and
+// no source map.
+const END = "\n//# sourceMappingURL=\n//# sourceURL=oxc-node:compiled-file";
+
+// `COMPILED_BY_LOAD_HOOK` in `src/lib.rs`.
+const COMPILED = "\n// Compiled by @oxc-node/core";
 
 /**
- * Installs the functions that a file calls first and last when the `load` hook compiled it to
- * CommonJS and the hooks run on the thread of `module.register()`. A loader calls this on each
- * thread that runs such files. On the thread of the program, it also has to compile the files that
- * `require()` loads. Without this, a file keeps the `require()` of Node.js, which gets those files
- * from the hooks.
+ * Lets the files run that `addRunner` changes. Each thread that runs such files calls this.
+ *
+ * @returns {boolean} false if an earlier preload made `Module` read-only
  */
-export function installCompiledFile() {
-  // Read before a program can replace it.
-  const { _compile: compile } = Module.prototype;
-  const warningPrototype = readWarningPrototype();
-
-  /**
-   * Gives the file the ordinary `require()`, which Node.js makes for each code that a module
-   * compiles.
-   *
-   * Node.js marks a file that its ES module loader runs, and the CommonJS loader runs a file with
-   * the mark again. Without the mark, it gives the `exports` of the file so far.
-   *
-   * @param {any} module
-   * @returns {{ require: NodeJS.Require } | undefined}
-   */
-  function start(module) {
-    const mark = findMark(module);
-    if (mark && module[mark]) {
-      module[mark] = null;
-    }
-    return compile.call(module, "return { require };", "");
-  }
-
-  /**
-   * Does what Node.js does after a file that the CommonJS loader ran, also when the file threw:
-   * the next request has to run it again.
-   *
-   * @param {any} module
-   */
-  function end(module) {
-    const mark = findMark(module);
-    if (mark && module[mark] === null) {
-      module[mark] = true;
-    }
-    // Not `module.exports`: a file can put a getter or a proxy there, which must not run yet.
-    const exports = Object.getOwnPropertyDescriptor(module, "exports")?.value;
-    if (
-      exports != null &&
-      !types.isProxy(exports) &&
-      Object.getPrototypeOf(exports) === warningPrototype
-    ) {
-      Reflect.setPrototypeOf(exports, Object.prototype);
-    }
-  }
-
-  Object.defineProperty(Module, COMPILED_FILE, { configurable: true, value: { start, end } });
-}
-
-/** @param {any} module */
-function findMark(module) {
-  return Object.getOwnPropertySymbols(module).find(
-    (key) => key.description === "kIsCachedByESMLoader",
-  );
+export function installRunner() {
+  return Reflect.defineProperty(Module, RUN, { configurable: true, value: run });
 }
 
 /**
- * The prototype that Node.js gives to the `exports` of a running file when another file requires
- * it: a proxy that warns about each name that is not there yet.
+ * @param {any} require
+ * @param {any} module
+ * @returns {boolean} whether the file ran
  */
-function readWarningPrototype() {
-  const require = createRequire(import.meta.url);
-  const filename = require.resolve(fileURLToPath(import.meta.url));
-  const cached = Module._cache[filename];
-  // A module that is in the cache and not loaded is a running file.
-  Module._cache[filename] = new Module(filename);
-  try {
-    return Object.getPrototypeOf(require(filename));
-  } finally {
-    if (cached) {
-      Module._cache[filename] = cached;
-    } else {
-      delete Module._cache[filename];
-    }
+function run(require, module) {
+  // Only the `require()` of the CommonJS loader has a `cache`: that loader runs the file now.
+  if (require.cache) {
+    return false;
   }
+  const { filename } = module;
+  if (!Object.hasOwn(module, "_compile")) {
+    // The thread of `module.register()` has no `require()` hook to remove the start, and Node.js
+    // would strip the types of this file.
+    module._compile = (code, ...rest) => {
+      delete module._compile;
+      const compiled = removeRunner(code);
+      return compiled === undefined
+        ? module._compile(code, ...rest)
+        : module._compile(compiled, filename);
+    };
+  }
+  // Node.js has put the module in the cache with the source of the hook, which this then runs. If
+  // the file runs already, in a cycle, this gives its exports so far.
+  const exports = Module._load(filename, undefined, module === process.mainModule);
+  // Another module took its place in the cache, for example after an error.
+  if (Module._cache[filename] !== module) {
+    module.exports = exports;
+  }
+  return true;
+}
+
+/**
+ * @template {{ format?: string | null, source?: unknown }} T
+ * @param {T} result what the `load` of the binding returned
+ * @returns {T}
+ */
+export function addRunner(result) {
+  const { format, source } = result;
+  if (format !== "commonjs" || typeof source !== "string" || !source.endsWith(COMPILED)) {
+    return result;
+  }
+  return { ...result, source: `${START}${source.startsWith("#!") ? "//" : ""}${source}${END}` };
+}
+
+/**
+ * The file as it was before `addRunner`, which the CommonJS loader runs. A hook of the program can
+ * have added code.
+ *
+ * @param {string} code
+ * @returns {string | undefined} nothing for a file that has no such start
+ */
+export function removeRunner(code) {
+  return code.includes(START) ? code.replace(START, "").replace(END, "") : undefined;
 }
