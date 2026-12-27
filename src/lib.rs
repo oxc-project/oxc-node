@@ -1523,7 +1523,8 @@ impl PreserveSymlinks {
 /// Whether one of `names` is the first module that Node.js preloads, by the flags in
 /// `NODE_OPTIONS` and on the command line, in that order. Node.js runs every `--require` before
 /// the first `--import`. False where the flags do not tell: a configuration file can hold more of
-/// them, and the hooks of a `--loader` come after all others.
+/// them, and the hooks of a `--loader` come after all others. So do those of `mock.module()` of
+/// `node:test` on Node.js 22, which needs a flag.
 fn first_preload_is(names: &[String], node_options: Option<&str>, exec_argv: &[String]) -> bool {
     let node_options = node_options.map(split_node_options).unwrap_or_default();
     let mut args = node_options.iter().chain(exec_argv).map(String::as_str);
@@ -1538,7 +1539,8 @@ fn first_preload_is(names: &[String], node_options: Option<&str>, exec_argv: &[S
             | "--experimental-loader"
             | "--config-file"
             | "--experimental-config-file"
-            | "--experimental-default-config-file" => return false,
+            | "--experimental-default-config-file"
+            | "--experimental-test-module-mocks" => return false,
             _ => continue,
         };
         let value = value.or_else(|| args.next());
@@ -7161,6 +7163,7 @@ mod tests {
             "--config-file=node.config.json",
             "--experimental-config-file",
             "--experimental-default-config-file",
+            "--experimental-test-module-mocks",
         ] {
             assert!(!first(None, &["--import", "@oxc-node/core/register", unknown]), "{unknown}");
             assert!(!first(Some(unknown), &["--import", "@oxc-node/core/register"]), "{unknown}");

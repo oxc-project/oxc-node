@@ -59,10 +59,13 @@ export function isCompiledToCommonJs(source) {
   );
 }
 
+// Node.js' default load step sets this property for a CommonJS file that no hook changed. The
+// CommonJS loader then runs the source of the hook.
+const MARK = { shouldBeReloadedByCJSLoader: true };
+
 /**
  * Has the CommonJS loader run a file that the synchronous `load` hook of this package compiled, as
- * `withLoader` does for the asynchronous one. Node.js' default load step sets this property for a
- * CommonJS file that no hook changed. The CommonJS loader then runs the source of the hook.
+ * `withLoader` does for the asynchronous one.
  *
  * @template {{ format?: string | null, source?: unknown }} Result
  * @param {Result} result
@@ -70,7 +73,7 @@ export function isCompiledToCommonJs(source) {
  */
 export function runWithCommonJsLoader(result) {
   return result.format === "commonjs" && isCompiledToCommonJs(result.source)
-    ? Object.assign(result, { shouldBeReloadedByCJSLoader: true })
+    ? Object.assign(result, MARK)
     : result;
 }
 
@@ -255,24 +258,41 @@ async function resolveHookModule(resolve, ...[specifier, context, nextResolve]) 
 }
 
 /**
- * Hides the format from a synchronous `load` hook of the program.
+ * Adapts a synchronous `load` hook of the program to the files that the CommonJS loader runs. The
+ * hook gets "commonjs" as their format, and can return a new object without the property that
+ * `runWithCommonJsLoader` sets.
  *
  * @param {import('node:module').LoadHookSync} load
  * @returns {import('node:module').LoadHookSync}
  */
-function hideFormat(load) {
+function keepLoader(load) {
   return (url, context, nextLoad) => {
     let hidden = false;
+    let marked = false;
     const result = load(url, context, (...args) => {
       const loaded = nextLoad(...args);
+      marked ||= isMarked(loaded);
       if (loaded?.format !== RUN_BY_LOADER) {
         return loaded;
       }
       hidden = true;
       return { ...loaded, format: "commonjs" };
     });
-    return hidden && result ? runByLoader(url, result) : result;
+    if (hidden && result) {
+      return runByLoader(url, result);
+    }
+    return marked && result?.format === "commonjs" && !isMarked(result)
+      ? { ...result, ...MARK }
+      : result;
   };
+}
+
+/**
+ * @param {unknown} result
+ * @returns {boolean}
+ */
+function isMarked(result) {
+  return /** @type {typeof MARK | undefined} */ (result)?.shouldBeReloadedByCJSLoader === true;
 }
 
 /**
@@ -298,7 +318,7 @@ function resolveOnce(resolve) {
  */
 export function adaptHooks({ load, resolve }) {
   return {
-    load: typeof load === "function" ? hideFormat(load) : load,
+    load: typeof load === "function" ? keepLoader(load) : load,
     resolve: typeof resolve === "function" ? resolveOnce(resolve) : resolve,
   };
 }

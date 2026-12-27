@@ -354,6 +354,29 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts", [], {}, "./hooks.mjs")).toContain("second.ts:4:13)");
   });
 
+  test.each<[string, string]>([
+    [
+      "module.register()",
+      'import { register } from "node:module";\nregister("./rebuild.mjs", import.meta.url);\n',
+    ],
+    [
+      "module.registerHooks()",
+      'import { registerHooks } from "node:module";\nimport { rebuild } from "./rebuild.mjs";\n' +
+        "registerHooks({ load: (url, context, nextLoad) => rebuild(nextLoad(url, context)) });\n",
+    ],
+  ])("requires a TypeScript file after a hook of `%s` rebuilt its result", (_, hooks) => {
+    const root = fixture({
+      "rebuild.mjs":
+        "export const rebuild = ({ format, source }) => ({ format, source, shortCircuit: true });\n" +
+        "export const load = async (url, context, nextLoad) => rebuild(await nextLoad(url, context));\n",
+      "hooks.mjs": `import "@oxc-node/core/register";\n${hooks}`,
+      "main.mts": 'import { value } from "./lib.ts";\nconsole.log(value);\n',
+      "lib.ts": 'const dep = require("./dep.ts");\nexport const value: number = dep.value;\n',
+      "dep.ts": "const value: number = 7;\nmodule.exports = { value };\n",
+    });
+    expect(run(root, "./main.mts", [], {}, "./hooks.mjs")).toContain("7\n");
+  });
+
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {
     const root = fixture({
       ...ESM_WITH_IMPORTS,

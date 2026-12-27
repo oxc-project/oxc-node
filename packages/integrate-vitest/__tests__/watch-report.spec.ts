@@ -663,6 +663,27 @@ describe("files Node.js reports late or not at all", () => {
     ]);
   });
 
+  // No `load` hook of `module.registerHooks()` gets a native addon. This one fails to load, as the
+  // reports come before that.
+  test.each([
+    ["the main thread", "app.mts", {}],
+    ["a worker", "main.mts", { "main.mts": WORKER }],
+  ])("a native addon that %s requires", async (_, entry, files) => {
+    const root = project({
+      "package.json": ESM,
+      "app.mts": 'import "./lib.cts";\n',
+      "lib.cts": 'try {\n  require("./addon.node");\n} catch {}\nrequire("./data.json");\n',
+      "addon.node": "",
+      "data.json": "{}",
+      ...files,
+    });
+    const { paths, code, stderr } = await spy(root, [...REGISTER, `./${entry}`]);
+    expect(code, stderr).toBe(0);
+    expect(paths).toEqual(
+      [...new Set(["addon.node", "app.mts", "data.json", "lib.cts", entry])].sort(),
+    );
+  });
+
   test("what a worker loaded while the main thread was blocked until its exit", async () => {
     const root = project({
       "package.json": ESM,
