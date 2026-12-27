@@ -81,3 +81,64 @@ test.each([
   expect(r.status, r.stderr).toBe(0);
   expect(r.stdout.trim()).toBe("lib.ios.ts");
 });
+
+// `"*"` matches the path that `"@/*"` maps to as well, and TypeScript does not map it again.
+test.each([
+  ["", []],
+  [" after another preload", ["--import", "./other.mjs"]],
+])("require() maps a request through one tsconfig alias only%s", (_, preload) => {
+  const root = project({
+    "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "commonjs",
+        moduleSuffixes: [".ios", ""],
+        paths: {
+          "@/*": ["./src/*"],
+          "~/*": ["./none/*", "./src/*"],
+          "*": ["./src/shim.ts"],
+        },
+      },
+    }),
+    "other.mjs": "",
+    "main.cts": `
+      const from = (request: string) => require(request).from;
+      console.log(JSON.stringify({
+        missing: from("@/missing.js"),
+        stale: from("@/stale.js"),
+        bare: from("@/missing"),
+        folder: from("@/folder"),
+        output: from("@/output.js"),
+        suffixed: from("@/suffixed.js"),
+        second: from("~/missing.js"),
+        other: from("other"),
+        absolute: from(__dirname + "/src/missing.js"),
+      }));
+    `,
+    "src/missing.ts": 'exports.from = "missing.ts" as string;\n',
+    "src/stale.ts": 'exports.from = "stale.ts" as string;\n',
+    "src/stale.js": 'exports.from = "stale.js";\n',
+    "src/folder/index.ts": 'exports.from = "folder/index.ts" as string;\n',
+    "src/output.js": 'exports.from = "output.js";\n',
+    "src/suffixed.ts": 'exports.from = "suffixed.ts" as string;\n',
+    "src/suffixed.ios.ts": 'exports.from = "suffixed.ios.ts" as string;\n',
+    "src/shim.ts": 'exports.from = "shim.ts" as string;\n',
+  });
+  const r = spawnSync(
+    process.execPath,
+    [...preload, "--import", "@oxc-node/core/register", "main.cts"],
+    { cwd: root, env: cleanEnv(), encoding: "utf8" },
+  );
+  expect(r.status, r.stderr).toBe(0);
+  expect(JSON.parse(r.stdout)).toEqual({
+    missing: "missing.ts",
+    stale: "stale.ts",
+    bare: "missing.ts",
+    folder: "folder/index.ts",
+    output: "output.js",
+    suffixed: "suffixed.ios.ts",
+    second: "missing.ts",
+    other: "shim.ts",
+    absolute: "missing.ts",
+  });
+});

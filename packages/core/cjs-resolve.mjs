@@ -8,6 +8,7 @@ import {
   extname,
   isAbsolute,
   join,
+  relative,
   resolve as resolvePath,
   sep,
 } from "node:path";
@@ -47,8 +48,7 @@ export function createResolveFilename(resolveFilename, binding) {
     // Node.js' CommonJS resolution knows nothing of tsconfig `paths` and `baseUrl`. The
     // ES module resolver, `tsc` and tsx try them before `node_modules`, so a bare
     // request does here too: an ES module compiled to CommonJS finds what it imported as
-    // an ES module (#905). Each file an alias maps to resolves through this function, so
-    // the rules below apply to it as well.
+    // an ES module (#905). The rules for other requests apply to each file an alias maps to.
     // `require.resolve(request, { paths })` searches other directories, which the ES
     // module resolver has no notion of: what Node.js finds there is the answer, with no
     // tsconfig alias before it and no source beside the caller after it.
@@ -66,7 +66,7 @@ export function createResolveFilename(resolveFilename, binding) {
       for (const candidate of candidates) {
         let mapped;
         try {
-          mapped = oxcResolveFilename.call(this, candidate, parent, isMain, options);
+          mapped = resolveUnmapped.call(this, candidate, parent, isMain, options, true);
         } catch (error) {
           // The next candidate, then the request itself, may still resolve.
           if (error?.code !== "MODULE_NOT_FOUND") {
@@ -104,10 +104,11 @@ export function createResolveFilename(resolveFilename, binding) {
    * @param {any} parent
    * @param {boolean} isMain
    * @param {any} [options]
+   * @param {boolean} [aliased] whether `request` is a path that an alias maps to
    * @returns {string}
    */
-  function resolveUnmapped(request, parent, isMain, options) {
-    const find = () => resolveFile.call(this, request, parent, isMain, options);
+  function resolveUnmapped(request, parent, isMain, options, aliased) {
+    const find = () => resolveFile.call(this, request, parent, isMain, options, aliased);
     // For any other request, a file at each path Node.js tried may be the answer once it exists.
     if (!watch || sourcesFor(request, MISSING_OUTPUT_SOURCES).length === 0) {
       return find();
@@ -129,17 +130,24 @@ export function createResolveFilename(resolveFilename, binding) {
    * @param {any} parent
    * @param {boolean} isMain
    * @param {any} [options]
+   * @param {boolean} [aliased]
    * @returns {string}
    */
-  function resolveFile(request, parent, isMain, options) {
+  function resolveFile(request, parent, isMain, options, aliased) {
     const conditions = options?.conditions ?? startConditions;
     const searchedElsewhere = Array.isArray(options?.paths);
     const sourceFirst = !searchedElsewhere && resolvesSourceFirst(request, parent, transformsDep);
+    const findNative = () =>
+      aliased
+        ? resolveAliased(request, parent.filename, conditions, binding)
+        : resolveNative(request, parent.filename, conditions, binding);
+    // The ES module resolver also maps an absolute path through `paths`, which comes last here.
+    const nativeFirst = sourceFirst && (aliased || !isAbsolute(request));
     // A file that the ES module resolver finds is the answer below, whatever Node.js finds. Node.js
     // still looks first for a watcher, which it tells the files it misses, and a function that
     // other code put in its place gets every request.
-    if (wrapsNode && !watch && sourceFirst) {
-      const native = resolveNative(request, parent.filename, conditions, binding);
+    if (wrapsNode && !watch && nativeFirst) {
+      const native = findNative();
       if (native !== undefined && isFile(native)) {
         return native;
       }
@@ -154,8 +162,8 @@ export function createResolveFilename(resolveFilename, binding) {
       // when it is missing the source is tried instead, as the ES module resolver does.
       if (error?.code === "MODULE_NOT_FOUND") {
         // The ES module resolver's own answer comes first, as below: it knows `moduleSuffixes`.
-        if (sourceFirst) {
-          const native = resolveNative(request, parent.filename, conditions, binding);
+        if (nativeFirst) {
+          const native = findNative();
           if (native !== undefined && isFile(native)) {
             return resolveFilename.call(this, native, parent, isMain, options);
           }
@@ -188,7 +196,7 @@ export function createResolveFilename(resolveFilename, binding) {
           const found = PATH_REQUEST.test(request)
             ? // The ES module resolver's other candidates — `index.ts` in a directory, say
               // — and its report of them to watch mode, so creating one restarts the app.
-              resolveNative(request, filename, conditions, binding)
+              findNative()
             : // A package `imports` entry (`#value`) or a self-reference through `exports`
               // names compiled output too. Node.js has mapped it, with every active
               // condition, and names the file it found missing.
@@ -229,10 +237,7 @@ export function createResolveFilename(resolveFilename, binding) {
     // as an ES module, symlinks, a directory's `main` and index, and its extension order
     // included. A local source comes first even when the output it stands for links into
     // `node_modules`; a package's own files stay what it compiled.
-    const native =
-      sourceFirst || fromEsm
-        ? resolveNative(request, /** @type {string} */ (parent?.filename), conditions, binding)
-        : undefined;
+    const native = sourceFirst || fromEsm ? findNative() : undefined;
     if (searchedElsewhere) {
       // Nothing to probe beside the caller.
     } else if (native !== undefined && isFile(native)) {
@@ -926,6 +931,43 @@ function resolveNative(request, filename, conditions, binding) {
       flush(watch, takeWatchDependencies);
     }
   }
+}
+
+/**
+ * The file the ES module resolver finds for `target`, a path that an alias in the tsconfig of
+ * `filename` maps to.
+ *
+ * It would map an absolute path again (`"*"` matches it), but not a relative one.
+ *
+ * @param {string} target
+ * @param {string} filename
+ * @param {Iterable<string>} conditions
+ * @param {import("./cjs-resolve.mjs").CjsResolveBinding} binding
+ * @returns {string | undefined}
+ */
+function resolveAliased(target, filename, conditions, binding) {
+  const path = relative(dirname(filename), target);
+  // On another drive of Windows, no relative path leads to it.
+  if (isAbsolute(path)) {
+    return resolveNative(target, filename, conditions, binding);
+  }
+  const request = `./${sep === "\\" ? path.replaceAll(sep, "/") : path}`;
+  const found = resolveNative(
+    DIRECTORY_ONLY.test(target) ? `${request}/` : request,
+    filename,
+    conditions,
+    binding,
+  );
+  if (
+    found === undefined ||
+    dirname(found) === dirname(target) ||
+    found.startsWith(target.endsWith(sep) ? target : target + sep)
+  ) {
+    return found;
+  }
+  // It is behind a symlink, or in another directory of `rootDirs`, which are only for a relative
+  // request. The absolute path is not found then.
+  return resolveNative(target, filename, conditions, binding) === undefined ? undefined : found;
 }
 
 /**
