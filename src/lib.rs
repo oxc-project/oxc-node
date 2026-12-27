@@ -3,7 +3,7 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io, iter, mem,
@@ -310,7 +310,20 @@ impl TsconfigSource {
     /// `\0#` escape keeps the hash a file-name character. It is only applied
     /// to ASCII paths without `?`: the resolver drops the escape byte by byte,
     /// mangling multi-byte characters, and `?` has no escape at all.
+    ///
+    /// The resolver keeps every answer but an error. So does this, because each import asks
+    /// again for the file that it is in, and the steps around that answer take longer.
     fn discover(resolver: &Resolver, path: &Path) -> Option<Arc<TsConfig>> {
+        let context = loader_context();
+        let known = context
+            .discovered_tsconfig
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path.as_os_str())
+            .cloned();
+        if let Some(known) = known {
+            return known;
+        }
         let original = path;
         let escaped;
         // Whether the resolver walks up from `path` itself rather than from
@@ -339,7 +352,7 @@ impl TsconfigSource {
         if faithful {
             Self::warn_skipped_unreadable(resolver, original, &found);
         }
-        match found {
+        let answer = match found {
             Ok(Some(tsconfig)) => {
                 // oxc_resolver 11.25 loads a config whose `extends` or `references` target did
                 // not load and reports it as a diagnostic; before it failed the whole load.
@@ -366,9 +379,15 @@ impl TsconfigSource {
                 // every file, but doing it silently hides why `paths` stopped applying
                 // (issue #844).
                 warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
-                None
+                return None;
             }
-        }
+        };
+        context
+            .discovered_tsconfig
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(original.as_os_str().to_owned(), answer.clone());
+        answer
     }
 
     /// Report each ancestor `tsconfig.json` that `find_tsconfig` walked past
@@ -946,6 +965,9 @@ struct LoaderContext {
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
+    /// The answers of [`TsconfigSource::discover`] by the path of the file, whose text is much
+    /// faster to hash than the path.
+    discovered_tsconfig: Mutex<HashMap<OsString, Option<Arc<TsConfig>>>>,
     /// What [`package_file_format`] found for the `.js` files of each directory.
     package_formats: Mutex<HashMap<PathBuf, PackageFormat>>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
@@ -967,11 +989,21 @@ struct LoaderContext {
 thread_local! {
     static LOADER_CONTEXT: RefCell<Arc<LoaderContext>> =
         RefCell::new(Arc::new(LoaderContext::default()));
-    static LOADER_ENVIRONMENT: RefCell<Option<LoaderEnvironment>> = const { RefCell::new(None) };
+    static LOADER_ENVIRONMENT: RefCell<Option<EnvironmentSource>> = const { RefCell::new(None) };
 }
 
 fn loader_context() -> Arc<LoaderContext> {
     LOADER_CONTEXT.with(|context| Arc::clone(&context.borrow()))
+}
+
+/// The environment of an invocation from JavaScript.
+#[derive(Clone)]
+enum EnvironmentSource {
+    Copy(LoaderEnvironment),
+    /// Read when asked, which is rare: a copy takes a quarter of the time of a resolve. The
+    /// function calls [`LoaderEnvironment::read`]: a direct call would make the Rust tests link
+    /// the Node-API.
+    Process(Env, fn(&Env) -> Option<LoaderEnvironment>),
 }
 
 /// Owned values from the calling JavaScript environment. A Worker's `process.env`
@@ -1014,15 +1046,22 @@ impl LoaderEnvironment {
     }
 }
 
-struct LoaderEnvironmentGuard(Option<LoaderEnvironment>);
+struct LoaderEnvironmentGuard(Option<EnvironmentSource>);
 
 impl LoaderEnvironmentGuard {
     fn from_env(env: &Env) -> Result<Self> {
-        Ok(Self::install(LoaderEnvironment::read(env)?))
+        // The first resolve or transform settles all but `OXC_IMPORT_GLOB`. It reads them while
+        // it holds locks, when no getter of a replaced `process.env` can call the loader.
+        let settled = loader_context().resolver_and_tsconfig.get().is_some();
+        Ok(Self::install(if settled {
+            Some(EnvironmentSource::Process(*env, |env| LoaderEnvironment::read(env).ok()?))
+        } else {
+            LoaderEnvironment::read(env)?.map(EnvironmentSource::Copy)
+        }))
     }
 
     /// The environment of an earlier invocation, for work that runs on another thread.
-    fn install(environment: Option<LoaderEnvironment>) -> Self {
+    fn install(environment: Option<EnvironmentSource>) -> Self {
         Self(LOADER_ENVIRONMENT.with(|current| current.replace(environment)))
     }
 }
@@ -1037,10 +1076,18 @@ impl Drop for LoaderEnvironmentGuard {
 
 /// Rust embedders without a JavaScript invocation retain the native environment.
 fn loader_env(name: &str) -> Option<String> {
-    LOADER_ENVIRONMENT.with(|current| match current.borrow().as_ref() {
+    match loader_environment() {
         Some(environment) => environment.var(name),
         None => env::var(name).ok(),
-    })
+    }
+}
+
+fn loader_environment() -> Option<LoaderEnvironment> {
+    // Not borrowed while it reads, because a getter of `process.env` can call the loader.
+    match LOADER_ENVIRONMENT.with(|current| current.borrow().clone())? {
+        EnvironmentSource::Copy(environment) => Some(environment),
+        EnvironmentSource::Process(env, read) => read(&env),
+    }
 }
 
 /// A caller's loader context, captured before submitting work to another thread.
@@ -1060,7 +1107,8 @@ impl CapturedLoaderContext {
     /// The context applies only while the closure runs. Returning a future does
     /// not carry the context into that future's later execution.
     pub fn with<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _environment = LoaderEnvironmentGuard::install(self.environment.clone());
+        let _environment =
+            LoaderEnvironmentGuard::install(self.environment.clone().map(EnvironmentSource::Copy));
         let _context = LoaderContextGuard::enter(Arc::clone(&self.context));
         run()
     }
@@ -2347,10 +2395,7 @@ impl OxcTransformer {
     pub fn capture_context(&self) -> CapturedLoaderContext {
         let _ = select_tsconfig(PathBuf::from(&self.cwd));
         let _ = freeze_transform_deps();
-        CapturedLoaderContext {
-            context: loader_context(),
-            environment: LOADER_ENVIRONMENT.with(|current| current.borrow().clone()),
-        }
+        CapturedLoaderContext { context: loader_context(), environment: loader_environment() }
     }
 
     pub fn transform(&self, path: String, source: Either<String, &[u8]>) -> Result<Output> {
