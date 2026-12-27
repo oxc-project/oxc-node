@@ -455,6 +455,28 @@ transformation. These include path aliases, module and JSX settings, legacy
 decorators and decorator metadata, class-field semantics, and relative import
 extension rewriting.
 
+### Module hooks
+
+`@oxc-node/core/register` uses the synchronous `module.registerHooks()` on Node.js 24.18
+and later 24.x releases, and from 26.2. Other releases run the hooks on the thread of
+`module.register()`.
+
+When your program calls `module.register()`, oxc-node first moves its own hooks to that
+thread. Your hook then gets each specifier as the program wrote it, and can be a
+TypeScript file. oxc-node does not see the call of a program that read `register` from
+`node:module` before it loaded `@oxc-node/core/register`. Such a program can read
+`register` later, or set `OXC_ASYNC_HOOKS=1` to use that thread from the start:
+
+```js
+const { register } = require("node:module");
+
+process.env.OXC_ASYNC_HOOKS = "1";
+require("@oxc-node/core/register");
+register("./hooks.js", require("node:url").pathToFileURL(__filename));
+```
+
+Absent, empty, `0` and `false` keep the synchronous hooks.
+
 ### Decorators
 
 As in `tsc`, the tsconfig picks the decorator semantics:
@@ -570,6 +592,15 @@ from a file loaded that way needs
 [nodejs/node#59679](https://github.com/nodejs/node/pull/59679), which the 22.x line
 has from 22.22.3. Earlier releases fail with `TypeError: Cannot read properties of
 undefined (reading 'exports')`.
+
+Node.js cannot `require()` an ES module that an `import()` still loads. It fails with
+`ERR_REQUIRE_ESM_RACE_CONDITION`, or with `ERR_INTERNAL_ASSERTION` in old releases. This can
+occur when a program imports files in parallel and a compiled one shares an ES module
+with the others, for example `Promise.all()` over the routes of
+[`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 24.18
+and later you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks) instead. Node.js 26.14 loads
+most ES modules synchronously
+([nodejs/node#66786](https://github.com/nodejs/node/pull/66786)), so this is rare there.
 
 ### Dependencies
 

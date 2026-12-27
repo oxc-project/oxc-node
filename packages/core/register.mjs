@@ -497,10 +497,13 @@ function registerOnHookThread() {
   });
 }
 
+// The values that turn `OXC_TRANSFORM_ALL` off do the same here.
+const asyncHooks = !["", "0", "false"].includes(process.env.OXC_ASYNC_HOOKS ?? "");
+
 // `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and
 // runs the hooks on a separate thread. Prefer the synchronous, in-thread
 // `module.registerHooks()` on every runtime that implements it completely.
-if (canRegisterSyncHooks()) {
+if (!asyncHooks && canRegisterSyncHooks()) {
   initTracing();
   // A hook records what it read or looked for, and then reports it. Only a load expands
   // globs.
@@ -515,7 +518,8 @@ if (canRegisterSyncHooks()) {
   // Node.js runs these hooks before all hooks of `module.register()`. One that the program
   // registers there would get the URL that `resolve` found in place of the specifier, and
   // nothing would compile it if it is a TypeScript file. So the first call moves these hooks
-  // to that thread, where they are registered before the hook of the program.
+  // to that thread, where they are registered before the hook of the program. A program that
+  // read `register` earlier calls the function of Node.js: it needs `OXC_ASYNC_HOOKS`.
   Module.register = (...args) => {
     if (hooks) {
       hooks.deregister();

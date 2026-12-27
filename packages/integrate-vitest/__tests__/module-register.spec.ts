@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { afterAll, describe, expect, test } from "vitest";
 
-import { cleanEnv, project, removeProjects } from "./helpers/watch.js";
+import { cleanEnv, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.js";
 
 /**
  * Hooks that a program registers with `module.register()` after `@oxc-node/core/register`.
@@ -11,10 +11,10 @@ afterAll(removeProjects);
 
 const REGISTER = ["--no-warnings", "--import", "@oxc-node/core/register"];
 
-function run(root: string, args: string[]): string {
+function run(root: string, args: string[], env: Record<string, string> = {}): string {
   const result = spawnSync(process.execPath, args, {
     cwd: root,
-    env: cleanEnv(),
+    env: { ...cleanEnv(), ...env },
     encoding: "utf8",
     timeout: 60_000,
   });
@@ -64,6 +64,33 @@ describe("a `resolve` hook of `module.register()` gets the specifier of the prog
     ],
   ])("%s", (_, files, args) => {
     expect(run(project({ ...MOCK, ...files }), [...REGISTER, ...args])).toBe("mock\n");
+  });
+});
+
+describe("a CommonJS program that loads oxc-node after `node:module`", () => {
+  const bootstrap = (before: string, after: string) =>
+    project({
+      ...MOCK,
+      "bootstrap.cjs":
+        `const { pathToFileURL } = require("node:url");\n${before}` +
+        `require("@oxc-node/core/register");\n${after}` +
+        'register("./hooks.js", pathToFileURL(__filename));\nvoid import("./use.ts");\n',
+    });
+  const READ = 'const { register } = require("node:module");\n';
+  const ARGS = ["--no-warnings", "./bootstrap.cjs"];
+
+  test("reads `register` after that", () => {
+    expect(run(bootstrap("", READ), ARGS)).toBe("mock\n");
+  });
+
+  test("reads `register` before that, and sets `OXC_ASYNC_HOOKS`", () => {
+    expect(run(bootstrap(READ, ""), ARGS, { OXC_ASYNC_HOOKS: "1" })).toBe("mock\n");
+    const set = 'process.env.OXC_ASYNC_HOOKS = "true";\n';
+    expect(run(bootstrap(READ + set, ""), ARGS)).toBe("mock\n");
+  });
+
+  test.skipIf(!SYNC_HOOKS).each(["", "0", "false"])("keeps the hooks with %j", (value) => {
+    expect(run(bootstrap(READ, ""), ARGS, { OXC_ASYNC_HOOKS: value })).toBe("client\n");
   });
 });
 

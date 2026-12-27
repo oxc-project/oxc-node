@@ -82,6 +82,7 @@ function run(
     env: {
       ...process.env,
       NODE_OPTIONS: undefined,
+      OXC_ASYNC_HOOKS: undefined,
       OXC_LOG: undefined,
       OXC_TRANSFORM_ALL: undefined,
       TS_NODE_PROJECT: undefined,
@@ -270,6 +271,56 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     const { stderr } = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env });
     expect(stderr).toContain("main.ts:1:54)");
     expect(stderr).toContain("export function launch(config: string): void {");
+  });
+
+  describe("that a route which stays an ES module imports too", () => {
+    const load = (loaders: string) =>
+      `const routes = import.meta.glob("./routes/*.ts");\n${loaders}console.log("loaded");\n`;
+    const files = {
+      "parallel.mts": load("await Promise.all(Object.values(routes).map((load) => load()));\n"),
+      "sequential.mts": load("for (const load of Object.values(routes)) {\n  await load();\n}\n"),
+      "routes/a.ts":
+        'import { connect } from "../lib.mjs";\n' +
+        "export const route = new URL(connect(), import.meta.url).href;\n",
+      "routes/b.ts": 'import { connect } from "../lib.mjs";\nexport const route = connect();\n',
+      "lib.mjs": 'import { name } from "./sub.mjs";\nexport const connect = () => name;\n',
+      "sub.mjs": 'export const name = "local";\n',
+    };
+    const GLOB = { OXC_IMPORT_GLOB: "1" };
+
+    test("loads the routes one after the other", () => {
+      expect(run(fixture(files), "./sequential.mts", [], GLOB)).toContain("loaded\n");
+    });
+
+    test.skipIf(!SYNC_HOOKS)("loads the routes in parallel with `OXC_ASYNC_HOOKS`", () => {
+      const env = { ...GLOB, OXC_ASYNC_HOOKS: "1" };
+      expect(run(fixture(files), "./parallel.mts", [], env)).toContain("loaded\n");
+    });
+
+    // Node.js 26.14 can `require()` most ES modules that an `import()` still loads.
+    test.skipIf(!SYNC_HOOKS)("loads the routes in parallel where Node.js can", () => {
+      const root = fixture({
+        ...files,
+        "plain.mjs":
+          'await Promise.all([import("./plain/a.mjs"), import("./plain/b.cjs")]);\n' +
+          'console.log("loaded");\n',
+        "plain/a.mjs": 'import { connect } from "../lib.mjs";\nexport const route = connect();\n',
+        "plain/b.cjs": 'exports.route = require("../lib.mjs").connect();\n',
+      });
+      const result = (...args: string[]) => {
+        const env = {
+          ...process.env,
+          ...GLOB,
+          NODE_OPTIONS: undefined,
+          OXC_ASYNC_HOOKS: undefined,
+        };
+        const child = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env });
+        return /^loaded$|ERR_\w+/m.exec(child.stdout + child.stderr)?.[0];
+      };
+      const plain = result("./plain.mjs");
+      expect(["loaded", "ERR_REQUIRE_ESM_RACE_CONDITION"]).toContain(plain);
+      expect(result("--import", "@oxc-node/core/register", "./parallel.mts")).toBe(plain);
+    });
   });
 
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {
