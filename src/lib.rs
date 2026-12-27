@@ -309,6 +309,19 @@ impl TsconfigSource {
     /// to ASCII paths without `?`: the resolver drops the escape byte by byte,
     /// mangling multi-byte characters, and `?` has no escape at all.
     fn discover(resolver: &Resolver, path: &Path) -> Option<Arc<TsConfig>> {
+        if !proto(6) {
+            return Self::discover_uncached(resolver, path);
+        }
+        let context = loader_context();
+        if let Some(found) = context.discovered.lock().unwrap().get(path.as_os_str()) {
+            return found.clone();
+        }
+        let found = Self::discover_uncached(resolver, path);
+        context.discovered.lock().unwrap().insert(path.as_os_str().to_owned(), found.clone());
+        found
+    }
+
+    fn discover_uncached(resolver: &Resolver, path: &Path) -> Option<Arc<TsConfig>> {
         let original = path;
         let escaped;
         // Whether the resolver walks up from `path` itself rather than from
@@ -685,6 +698,32 @@ fn absolute_cwd(cwd: String) -> String {
 /// (issue #450). `register.mjs` turns it on under `WATCH_REPORT_DEPENDENCIES`;
 /// while it is off, recording costs one relaxed load per tsconfig read and
 /// per failed resolve.
+static PROTO: LazyLock<u32> = LazyLock::new(|| {
+    env::var("OXC_PROTO")
+        .map(|v| v.split(',').filter_map(|n| n.parse::<u32>().ok()).fold(0, |a, n| a | 1 << n))
+        .unwrap_or(0)
+});
+fn proto(n: u32) -> bool {
+    *PROTO & (1 << n) != 0
+}
+/// Set by `register.mjs`: no hook was registered before the loader's.
+static FIRST_LOADER: LazyLock<bool> =
+    LazyLock::new(|| env::var("OXC_PROTO_FIRST").map_or(true, |v| v != "0"));
+fn answers_directly(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("file:") else { return false };
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    *FIRST_LOADER
+        && matches!(
+            name.rsplit_once('.').map(|(_, ext)| ext),
+            Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "jsx" | "json")
+        )
+        && !path
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"%2f") || w.eq_ignore_ascii_case(b"%5c"))
+}
+
 static WATCH_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Every path recorded so far, and the `file:` URLs of those not yet taken.
@@ -949,6 +988,7 @@ struct LoaderContext {
     scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
     /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
     scanned_unowned: Mutex<HashSet<PathBuf>>,
+    discovered: Mutex<HashMap<std::ffi::OsString, Option<Arc<TsConfig>>>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
     /// compiled to CommonJS may import: too old, or `--no-require-module`, which a
     /// Worker can set apart from its parent. Off by default, so an embedder compiles.
@@ -964,6 +1004,7 @@ thread_local! {
     static LOADER_CONTEXT: RefCell<Arc<LoaderContext>> =
         RefCell::new(Arc::new(LoaderContext::default()));
     static LOADER_ENVIRONMENT: RefCell<Option<LoaderEnvironment>> = const { RefCell::new(None) };
+    static LIVE_ENV: std::cell::Cell<sys::napi_env> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
 fn loader_context() -> Arc<LoaderContext> {
@@ -1014,6 +1055,10 @@ struct LoaderEnvironmentGuard(Option<LoaderEnvironment>);
 
 impl LoaderEnvironmentGuard {
     fn from_env(env: &Env) -> Result<Self> {
+        if proto(2) {
+            LIVE_ENV.with(|live| live.set(env.raw()));
+            return Ok(Self::install(None));
+        }
         Ok(Self::install(LoaderEnvironment::read(env)?))
     }
 
@@ -1033,6 +1078,12 @@ impl Drop for LoaderEnvironmentGuard {
 
 /// Rust embedders without a JavaScript invocation retain the native environment.
 fn loader_env(name: &str) -> Option<String> {
+    if proto(2) {
+        let live = LIVE_ENV.with(std::cell::Cell::get);
+        if !live.is_null() {
+            return LoaderEnvironment::read(&Env::from_raw(live)).ok().flatten()?.var(name);
+        }
+    }
     LOADER_ENVIRONMENT.with(|current| match current.borrow().as_ref() {
         Some(environment) => environment.var(name),
         None => env::var(name).ok(),
@@ -2840,6 +2891,20 @@ struct Transformed {
 // struct would shuffle more code than it clarifies. `cwd` is the transformer's working
 // directory, which a relative `src_path` is relative to; the load hook passes a URL.
 #[allow(clippy::too_many_arguments)]
+fn with_allocator<T>(run: impl FnOnce(&Allocator) -> T) -> T {
+    thread_local! {
+        static SPARE: std::cell::Cell<Option<Allocator>> = const { std::cell::Cell::new(None) };
+    }
+    if !proto(4) {
+        return run(&Allocator::default());
+    }
+    let mut allocator = SPARE.with(std::cell::Cell::take).unwrap_or_default();
+    let result = run(&allocator);
+    allocator.reset();
+    SPARE.with(|spare| spare.set(Some(allocator)));
+    result
+}
+
 fn oxc_transform<S: TryAsStr>(
     src_path: &Path,
     cwd: Option<&Path>,
@@ -2851,54 +2916,55 @@ fn oxc_transform<S: TryAsStr>(
     helper_module_name: Option<&str>,
     module_runner: Option<&mut ModuleRunner>,
 ) -> Result<Transformed> {
-    let allocator = Allocator::default();
-    // `.js`, `.jsx`, `.ts`, `.tsx` and extensionless files are ambiguous: oxc decides
-    // between a script and an ES module by looking for `import`/`export` syntax, so a
-    // file that has none is treated as a script and the helper loader emits `require()`
-    // for the helpers it injects. Node.js decides from the nearest `package.json`
-    // instead and would then run that `require()` in an ES module. Only the caller
-    // knows which it is, so let it say.
-    let source_type = source_type_from_path(src_path).unwrap_or_default().with_module(is_es_module);
-    let source = code.to_source()?;
-    let source_str = strip_bom(&source);
-    let allow_module_retry = !is_es_module
-        && matches!(module_target, Some(Module::Preserve))
-        && source_type.is_unambiguous();
-    let Parsed { mut program, diagnostics, module_record, only_module_parse } =
-        parse_source(&allocator, source_str, source_type, allow_module_retry);
-    if !diagnostics.is_empty() {
-        // `import`/`export` in a `.cts` file are checked in `transform_program`, once the
-        // type-only ones are erased.
-        if is_cts(source_type) && cts_uses_import_meta(source_str, source_type) {
-            return Err(cts_module_syntax_error(src_path));
+    with_allocator(|allocator| {
+        // `.js`, `.jsx`, `.ts`, `.tsx` and extensionless files are ambiguous: oxc decides
+        // between a script and an ES module by looking for `import`/`export` syntax, so a
+        // file that has none is treated as a script and the helper loader emits `require()`
+        // for the helpers it injects. Node.js decides from the nearest `package.json`
+        // instead and would then run that `require()` in an ES module. Only the caller
+        // knows which it is, so let it say.
+        let source_type =
+            source_type_from_path(src_path).unwrap_or_default().with_module(is_es_module);
+        let source = code.to_source()?;
+        let source_str = strip_bom(&source);
+        let allow_module_retry = !is_es_module
+            && matches!(module_target, Some(Module::Preserve))
+            && source_type.is_unambiguous();
+        let Parsed { mut program, diagnostics, module_record, only_module_parse } =
+            parse_source(allocator, source_str, source_type, allow_module_retry);
+        if !diagnostics.is_empty() {
+            // `import`/`export` in a `.cts` file are checked in `transform_program`, once the
+            // type-only ones are erased.
+            if is_cts(source_type) && cts_uses_import_meta(source_str, source_type) {
+                return Err(cts_module_syntax_error(src_path));
+            }
+            return Err(diagnostics_error("parse", diagnostics.into_vec(), source_str, src_path));
         }
-        return Err(diagnostics_error("parse", diagnostics.into_vec(), source_str, src_path));
-    }
-    // A `.ts`/`.js` file inside a CommonJS package is reported as `commonjs`, but nothing
-    // here downlevels ESM syntax — the module transform only rewrites TypeScript's
-    // `import =` / `export =` — so a file that parsed as an ES module would reach Node.js
-    // with its `import`/`export` declarations intact: as an entry point the `require(esm)`
-    // retry is a self-cycle (`ERR_REQUIRE_CYCLE_MODULE`), and as an import it exposes no
-    // named exports to `cjs-module-lexer`. Node.js runs the same file as an ES module when
-    // it is `require()`d, so report it as one. Only the load-hook path can — it is the one
-    // that reports a format back — and it passes `Module::Preserve`; the `pirates` hook and
-    // the public API feed Node's CommonJS machinery, which has its own retry. Only the
-    // ambiguous extensions may flip: `.cts`/`.cjs` are CommonJS by contract, and their
-    // source type emits `require()` for helpers, which an ES module cannot run.
-    let flip_to_module =
-        only_module_parse || (allow_module_retry && parsed_as_esm(&program, &module_record));
-    // oxc resolves a file whose only `import`/`export` declarations are type-only to a
-    // module, but none of them is left once the types are erased, and Node.js runs such a
-    // file as CommonJS. Compile it as a `.cts` file is compiled: as a module, the
-    // transform would append an empty `export {}` and import its helpers, and Node.js
-    // would run the output as an ES module, without `require` or `module`. Not a file
-    // the import path runs as an ES module whatever its syntax — `.mts`, a `.ts` file in
-    // a `"type": "module"` package, or, outside the importer, one whose tsconfig sets an
-    // ES `module` (see `default_module_from_tsconfig`): the `pirates` hook and the public API pass
-    // `is_es_module: false` for every file, and a file compiled one way for `require()`
-    // and the other for `import` would run twice. On the load-hook path,
-    // `!flip_to_module` already means the file has no ES module syntax left.
-    if !is_es_module
+        // A `.ts`/`.js` file inside a CommonJS package is reported as `commonjs`, but nothing
+        // here downlevels ESM syntax — the module transform only rewrites TypeScript's
+        // `import =` / `export =` — so a file that parsed as an ES module would reach Node.js
+        // with its `import`/`export` declarations intact: as an entry point the `require(esm)`
+        // retry is a self-cycle (`ERR_REQUIRE_CYCLE_MODULE`), and as an import it exposes no
+        // named exports to `cjs-module-lexer`. Node.js runs the same file as an ES module when
+        // it is `require()`d, so report it as one. Only the load-hook path can — it is the one
+        // that reports a format back — and it passes `Module::Preserve`; the `pirates` hook and
+        // the public API feed Node's CommonJS machinery, which has its own retry. Only the
+        // ambiguous extensions may flip: `.cts`/`.cjs` are CommonJS by contract, and their
+        // source type emits `require()` for helpers, which an ES module cannot run.
+        let flip_to_module =
+            only_module_parse || (allow_module_retry && parsed_as_esm(&program, &module_record));
+        // oxc resolves a file whose only `import`/`export` declarations are type-only to a
+        // module, but none of them is left once the types are erased, and Node.js runs such a
+        // file as CommonJS. Compile it as a `.cts` file is compiled: as a module, the
+        // transform would append an empty `export {}` and import its helpers, and Node.js
+        // would run the output as an ES module, without `require` or `module`. Not a file
+        // the import path runs as an ES module whatever its syntax — `.mts`, a `.ts` file in
+        // a `"type": "module"` package, or, outside the importer, one whose tsconfig sets an
+        // ES `module` (see `default_module_from_tsconfig`): the `pirates` hook and the public API pass
+        // `is_es_module: false` for every file, and a file compiled one way for `require()`
+        // and the other for `import` would run twice. On the load-hook path,
+        // `!flip_to_module` already means the file has no ES module syntax left.
+        if !is_es_module
         && !flip_to_module
         && program.source_type.is_module()
         && program.body.iter().any(is_type_only_module_declaration)
@@ -2910,59 +2976,61 @@ fn oxc_transform<S: TryAsStr>(
             || !compiler_options
                 .and_then(|options| options.module.as_deref())
                 .is_some_and(is_es_module_setting))
-    {
-        program.source_type = program.source_type.with_commonjs(true);
-    }
-    // Where `tsc` would compile a file with ES module syntax to CommonJS, it is compiled to
-    // CommonJS here too (see `lowers_to_commonjs`) and stays one, on every path that targets
-    // CommonJS. The module runner keeps its own decision. A file the type-only switch above
-    // made CommonJS has no ES module syntax left, so it is never lowered.
-    let lower_to_commonjs = module_runner.is_none()
-        && !is_es_module
-        && !only_module_parse
-        && source_type.is_unambiguous()
-        && matches!(module_target, Some(Module::Preserve | Module::CommonJS))
-        && parsed_as_esm(&program, &module_record)
-        && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
-    let flip_to_module = flip_to_module && !lower_to_commonjs;
-    let module_by_extension = has_module_extension(src_path)
-        && !is_es_module
-        && !has_esm_syntax(&program, &module_record)
-        && parsed_as_esm(&program, &module_record);
+        {
+            program.source_type = program.source_type.with_commonjs(true);
+        }
+        // Where `tsc` would compile a file with ES module syntax to CommonJS, it is compiled to
+        // CommonJS here too (see `lowers_to_commonjs`) and stays one, on every path that targets
+        // CommonJS. The module runner keeps its own decision. A file the type-only switch above
+        // made CommonJS has no ES module syntax left, so it is never lowered.
+        let lower_to_commonjs = module_runner.is_none()
+            && !is_es_module
+            && !only_module_parse
+            && source_type.is_unambiguous()
+            && matches!(module_target, Some(Module::Preserve | Module::CommonJS))
+            && parsed_as_esm(&program, &module_record)
+            && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
+        let flip_to_module = flip_to_module && !lower_to_commonjs;
+        let module_by_extension = has_module_extension(src_path)
+            && !is_es_module
+            && !has_esm_syntax(&program, &module_record)
+            && parsed_as_esm(&program, &module_record);
 
-    let has_module_syntax =
-        source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
+        let has_module_syntax =
+            source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
 
-    // `Module::Esm` and `Module::Preserve` emit identically for ES module input; the only
-    // difference is that `Esm` makes the `import =` / `export =` lowerings report a
-    // transform error instead of emitting a bare `require()` / `module.exports` that would
-    // crash at run time in a file Node.js runs as ESM. tsc rejects the same constructs in
-    // ES module output (TS1202/TS1203), and Node's own type stripping rejects them at load
-    // time. A `.cts` file keeps `Preserve` — its `import =` needs `require()`.
-    let effective_module = if lower_to_commonjs {
-        Some(Module::CommonJS)
-    } else if is_es_module || flip_to_module {
-        Some(Module::Esm)
-    } else {
-        module_target
-    };
-    let mut commonjs_runner = ModuleRunner::commonjs();
-    let module_runner = if lower_to_commonjs { Some(&mut commonjs_runner) } else { module_runner };
+        // `Module::Esm` and `Module::Preserve` emit identically for ES module input; the only
+        // difference is that `Esm` makes the `import =` / `export =` lowerings report a
+        // transform error instead of emitting a bare `require()` / `module.exports` that would
+        // crash at run time in a file Node.js runs as ESM. tsc rejects the same constructs in
+        // ES module output (TS1202/TS1203), and Node's own type stripping rejects them at load
+        // time. A `.cts` file keeps `Preserve` — its `import =` needs `require()`.
+        let effective_module = if lower_to_commonjs {
+            Some(Module::CommonJS)
+        } else if is_es_module || flip_to_module {
+            Some(Module::Esm)
+        } else {
+            module_target
+        };
+        let mut commonjs_runner = ModuleRunner::commonjs();
+        let module_runner =
+            if lower_to_commonjs { Some(&mut commonjs_runner) } else { module_runner };
 
-    let output = transform_program(
-        &allocator,
-        src_path,
-        &mut program,
-        source_str,
-        compiler_options,
-        effective_module,
-        enable_top_level_await && !flip_to_module,
-        has_module_syntax,
-        helper_module_name,
-        module_runner,
-        glob_importer(&module_record, src_path, cwd),
-    )?;
-    Ok(Transformed { output, flipped_to_module: flip_to_module, module_by_extension })
+        let output = transform_program(
+            allocator,
+            src_path,
+            &mut program,
+            source_str,
+            compiler_options,
+            effective_module,
+            enable_top_level_await && !flip_to_module,
+            has_module_syntax,
+            helper_module_name,
+            module_runner,
+            glob_importer(&module_record, src_path, cwd),
+        )?;
+        Ok(Transformed { output, flipped_to_module: flip_to_module, module_by_extension })
+    })
 }
 
 /// The importer for the `import.meta.glob` pass of [`transform_program`], or `None` where it
@@ -3439,11 +3507,16 @@ fn transform_program<'a>(
                 jsdoc: print_comments,
                 ..Default::default()
             },
-            source_map_path: Some(src_path.to_path_buf()),
+            source_map_path: (!proto(5)).then(|| src_path.to_path_buf()),
             ..Default::default()
         })
         .build(program);
-    let map = map.map(|source_map| source_map.into_owned());
+    let map = map.map(|mut source_map| {
+        if proto(3) {
+            source_map.set_source_contents(Vec::new());
+        }
+        source_map.into_owned()
+    });
     // Here, and not in the AST, because the generated code of a block has an indent. The source
     // map has no positions in the line of [`ORDINARY_REQUIRE`], and nothing follows the end.
     if replaces_require {
@@ -5528,6 +5601,25 @@ pub fn create_resolve<'env>(
             };
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
+            if proto(1) {
+                let ext = p.extension().and_then(|ext| ext.to_str());
+                let package = || {
+                    resolution.package_json().and_then(|json| json.r#type()).map(|ty| match ty {
+                        PackageType::Module => "module",
+                        PackageType::CommonJs => "commonjs",
+                    })
+                };
+                let format = match ext {
+                    Some("js") => Some(package()),
+                    Some("mjs") => Some(Some("module")),
+                    Some("cjs") => Some(Some("commonjs")),
+                    _ => None,
+                };
+                if let Some(format) = format {
+                    return add_short_circuit(url, format, context, next_resolve);
+                }
+                return next_resolve.call((url, Some(context)).into());
+            }
             return add_short_circuit(url, None, context, next_resolve);
         }
     }
@@ -6584,6 +6676,14 @@ fn add_short_circuit<'env>(
         Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
     >,
 ) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
+    if proto(1) && answers_directly(&specifier) {
+        return Ok(Either::A(ResolveFnOutput {
+            format: format.map(|f| Either::A(f.to_owned())),
+            short_circuit: Some(true),
+            url: specifier,
+            import_attributes: None,
+        }));
+    }
     let builtin_resolved = next_resolve.call((specifier, Some(context)).into())?;
 
     match builtin_resolved {
