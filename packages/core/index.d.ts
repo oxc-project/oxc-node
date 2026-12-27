@@ -312,9 +312,9 @@ export declare function transformsDep(path: string): boolean
  * aliases it resolved as an ES module (#905).
  *
  * The config is the one [`create_resolve`] applies to `parent`
- * ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
- * bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
- * read when this is the loader context's first resolution.
+ * ([`TsconfigSource::for_importer`]), and as there, nothing maps a relative request or a
+ * request from inside `node_modules`, and `"*"` or `"/*"` also maps an absolute path.
+ * `cwd` is only read when this is the loader context's first resolution.
  */
 export declare function tsconfigPathCandidates(cwd: string, parent: string, specifier: string): Array<string>
 

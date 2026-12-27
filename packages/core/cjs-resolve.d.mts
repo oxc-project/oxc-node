@@ -22,6 +22,11 @@ export interface CjsResolveBinding {
    * The binding records it only after `enableWatchReport()`.
    */
   watch?: WatchSink | null;
+  /**
+   * Whether `resolveFilename` is Node.js' own function, which no other code has replaced. It is
+   * then not called for a file that the binding finds, which is faster.
+   */
+  wrapsNode?: boolean;
 }
 
 /** Node.js' `Module._resolveFilename`. */

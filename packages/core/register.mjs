@@ -172,6 +172,15 @@ function resolveHelperRequest(request, parent, isMain, options) {
   }
   return undefined;
 }
+// Node.js runs the hooks from the last one registered to the first, and then its own resolution.
+// No hook is older than these when this module is the first preload, so none has to see the file
+// that oxc-node found, and `resolveFilename` is Node.js' own function. A worker can run preloads of
+// its parent that `isFirstPreload` does not see. The bare name can be another copy.
+const runsLast =
+  workerThreads.isMainThread &&
+  Object.keys(helperResolvers).length === 1 &&
+  isFirstPreload([import.meta.url, "@oxc-node/core/register"]);
+
 Module._resolveFilename = createResolveFilename(resolveFilename, {
   createResolve,
   resolveHelper: resolveHelperRequest,
@@ -179,6 +188,7 @@ Module._resolveFilename = createResolveFilename(resolveFilename, {
   transformsDep,
   tsconfigPathCandidates,
   watch,
+  wrapsNode: runsLast,
 });
 
 if (typeof setSourceMapsSupport === "function") {
@@ -342,14 +352,6 @@ function callBinding(next, call) {
   }
 }
 
-// Node.js runs the hooks from the last one registered to the first, and then its own resolution.
-// No hook is older than these when this module is the first preload, so none has to see the file
-// that oxc-node found. A worker can run preloads of its parent that `isFirstPreload` does not see.
-// The bare name can be another copy.
-const runsLast =
-  workerThreads.isMainThread &&
-  Object.keys(helperResolvers).length === 1 &&
-  isFirstPreload([import.meta.url, "@oxc-node/core/register"]);
 const oxcResolve = runsLast ? createLastResolve : createResolve;
 
 /**

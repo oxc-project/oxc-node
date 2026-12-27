@@ -5202,9 +5202,9 @@ impl FromNapiValue for OxcResolveOptions {
 /// aliases it resolved as an ES module (#905).
 ///
 /// The config is the one [`create_resolve`] applies to `parent`
-/// ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
-/// bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
-/// read when this is the loader context's first resolution.
+/// ([`TsconfigSource::for_importer`]), and as there, nothing maps a relative request or a
+/// request from inside `node_modules`, and `"*"` or `"/*"` also maps an absolute path.
+/// `cwd` is only read when this is the loader context's first resolution.
 #[cfg_attr(feature = "napi", napi)]
 pub fn tsconfig_path_candidates(
     env: Env,
@@ -5220,7 +5220,7 @@ pub fn tsconfig_path_candidates(
 }
 
 fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<PathBuf> {
-    if !is_bare_specifier(specifier)
+    if !(is_bare_specifier(specifier) || Path::new(specifier).is_absolute())
         || parent.components().any(|component| component.as_os_str() == "node_modules")
     {
         return Vec::new();

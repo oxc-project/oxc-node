@@ -800,6 +800,7 @@ In an ES module [compiled to CommonJS](#es-module-syntax-in-a-commonjs-package),
   ```
 
 - For a watcher (see [Embedding the watcher](#embedding-the-watcher)), call `enableWatchReport()` of your binding first, and pass `watch: watchSink()` too.
+- If `Module._resolveFilename` is still Node.js' own function, pass `wrapsNode: true` for faster lookups: Node.js then doesn't look for a file that oxc-node finds.
 - From CommonJS, `require("@oxc-node/core/cjs-resolve")` works on Node.js 22.12 and later.
 
 ## Importing TypeScript from a tool
