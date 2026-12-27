@@ -477,6 +477,11 @@ register("./hooks.js", require("node:url").pathToFileURL(__filename));
 
 Absent, empty, `0` and `false` keep the synchronous hooks.
 
+Node.js runs the last hook of `module.registerHooks()` first. A `resolve` hook that your
+program registers before `@oxc-node/core/register` gets the URL that oxc-node found, so
+register it after that import. Register a `load` hook that returns TypeScript before the
+import. oxc-node compiles its source until the hooks move to the other thread.
+
 ### Decorators
 
 As in `tsc`, the tsconfig picks the decorator semantics:
@@ -598,9 +603,9 @@ Node.js cannot `require()` an ES module that an `import()` still loads. It fails
 occur when a program imports files in parallel and a compiled one shares an ES module
 with the others, for example `Promise.all()` over the routes of
 [`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 24.18
-and later you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks) instead. Node.js 26.14 loads
-most ES modules synchronously
-([nodejs/node#66786](https://github.com/nodejs/node/pull/66786)), so this is rare there.
+and later 24.x releases, and from 26.2, you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks)
+instead. Node.js 26.14 loads most ES modules synchronously
+([nodejs/node#62530](https://github.com/nodejs/node/pull/62530)), so this is rare there.
 
 ### Dependencies
 
@@ -630,8 +635,8 @@ clears the override. The mode is read once per JavaScript thread, so call
 fixes the mode for the hook thread. On the synchronous path, the first
 `module.register()` call of the program does that. Calling it later with a
 different mode throws. Native hook threads and WASI copies both receive the mode
-in effect when `@oxc-node/core/register` is imported. Workers can choose
-different dependency policies without changing each other.
+in effect at that deadline. Workers can choose different dependency policies
+without changing each other.
 
 `OXC_TRANSFORM_ALL=typescript` predates no older release: a version before
 this one reads any non-empty, non-`0`/`false` value as transform-all, so if an
@@ -661,8 +666,8 @@ The binding reads the variable when it transforms a file, so the loader,
 the loader can call `setImportGlob(true)` or `setImportGlob(false)` instead,
 whatever the variable says; `getImportGlob()` returns the value in effect. The
 switch is per JavaScript thread and has no deadline: a file transformed after
-the call follows it. `@oxc-node/core/register` passes it on to the
-`module.register()` hook thread.
+the call follows it. The `module.register()` hook thread keeps the value from when
+[the hooks go there](#module-hooks).
 
 ```js
 import { setImportGlob } from "@oxc-node/core";

@@ -1,17 +1,19 @@
 import { spawnSync } from "node:child_process";
 import { afterAll, describe, expect, test } from "vitest";
 
-import { cleanEnv, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.js";
+import {
+  cleanEnv,
+  project,
+  removeProjects,
+  REQUIRES_ON_HOOK_THREAD,
+  SYNC_HOOKS,
+} from "./helpers/watch.js";
 
 /**
  * Hooks that a program registers with `module.register()` after `@oxc-node/core/register`.
  * Where that uses `module.registerHooks()`, Node.js would run oxc-node's hooks before them.
  */
 afterAll(removeProjects);
-
-const [MAJOR, MINOR] = process.versions.node.split(".", 2).map(Number);
-const REQUIRES_ON_HOOK_THREAD =
-  (MAJOR === 24 && MINOR >= 12) || (MAJOR === 25 && MINOR >= 2) || MAJOR > 25;
 
 const REGISTER = ["--no-warnings", "--import", "@oxc-node/core/register"];
 
@@ -70,6 +72,79 @@ describe("a `resolve` hook of `module.register()` gets the specifier of the prog
     expect(run(project({ ...MOCK, ...files }), [...REGISTER, ...args])).toBe("mock\n");
   });
 });
+
+describe("`module.register()` without the URL of its caller", () => {
+  test.each([
+    ["the URL of the hook", 'new URL("./hooks.js", import.meta.url)', MOCK["hooks.js"]],
+    ["the URL as a string", 'import.meta.resolve("./hooks.js")', MOCK["hooks.js"]],
+    [
+      "the URL of a TypeScript hook",
+      'new URL("./hooks.ts", import.meta.url)',
+      'import type { ResolveHook } from "node:module";\n' +
+        "export const resolve: ResolveHook = (specifier, context, nextResolve) =>\n" +
+        '  nextResolve(specifier === "client" ? "./mock.ts" : specifier, context);\n',
+    ],
+  ])("takes %s", (_, url, hook) => {
+    const root = project({
+      ...MOCK,
+      "hooks.ts": hook,
+      "preload.js": `import { register } from "node:module";\nregister(${url});\n`,
+    });
+    expect(run(root, [...REGISTER, "--import", "./preload.js", "./use.ts"])).toBe("mock\n");
+  });
+
+  // oxc-node then loads the file without a request to resolve one before it.
+  test("takes a `data:` URL whose hook answers the first import", () => {
+    const root = project({
+      ...MOCK,
+      "main.js":
+        'import { register } from "node:module";\n' +
+        'const url = JSON.stringify(new URL("./mock.ts", import.meta.url));\n' +
+        "const hook = `export const resolve = (specifier, context, nextResolve) =>\n" +
+        '  specifier === "client"\n' +
+        '    ? { url: ${url}, format: "module", shortCircuit: true }\n' +
+        "    : nextResolve(specifier, context);`;\n" +
+        "register(`data:text/javascript,${encodeURIComponent(hook)}`);\n" +
+        'console.log((await import("client")).name);\n',
+    });
+    expect(run(root, [...REGISTER, "./main.js"])).toBe("mock\n");
+  });
+});
+
+test("a failed `import()` keeps its error with a hook that the program registered first", () => {
+  const root = project({
+    ...MOCK,
+    "hooks.js":
+      "export const resolve = (specifier, context, nextResolve) => {\n" +
+      '  if (specifier === "denied") {\n' +
+      '    throw Object.assign(new RangeError("denied"), { code: "MY_CODE" });\n' +
+      "  }\n  return nextResolve(specifier, context);\n};\n",
+    "preload.js": REGISTER_HOOKS,
+    "main.js":
+      'for (const name of ["missing", "denied"]) {\n' +
+      "  await import(name).catch((error) => console.log(error.name, error.code));\n}\n",
+  });
+  expect(run(root, ["--no-warnings", "--import", "./preload.js", ...REGISTER, "./main.js"])).toBe(
+    "Error ERR_MODULE_NOT_FOUND\nRangeError MY_CODE\n",
+  );
+});
+
+// The WASI binding needs worker threads. Elsewhere, oxc-node itself needs the thread.
+test.skipIf(!SYNC_HOOKS || process.env.NAPI_RS_FORCE_WASI === "true")(
+  "oxc-node stays registered when Node.js cannot start the thread of `module.register()`",
+  () => {
+    const root = project({
+      ...MOCK,
+      "main.js":
+        'import { register } from "node:module";\n' +
+        'try {\n  register("./hooks.js", import.meta.url);\n} catch (error) {\n' +
+        '  console.log(error.code);\n}\nawait import("./use.ts");\n',
+      "use.ts": 'enum Level {\n  Low = 1,\n}\nconsole.log("level", Level.Low);\n',
+    });
+    const args = ["--permission", "--allow-fs-read=*", "--allow-addons", ...REGISTER, "./main.js"];
+    expect(run(root, args)).toBe("ERR_ACCESS_DENIED\nlevel 1\n");
+  },
+);
 
 describe("a CommonJS program that loads oxc-node after `node:module`", () => {
   const bootstrap = (before: string, after: string) =>

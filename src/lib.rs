@@ -5189,14 +5189,15 @@ pub fn create_resolve<'env>(
     #[cfg(not(windows))]
     let is_absolute_path = file_specifier.starts_with("file://");
 
-    // The path of the parent URL, a file or a directory.
-    let parent =
-        match context.parent_url.as_deref() {
-            Some(parent) => Some(file_url_to_path(parent).ok_or_else(|| {
-                Error::new(Status::GenericFailure, "Parent URL is not a file URL")
-            })?),
-            None => None,
-        };
+    // The path of the parent URL, a file or a directory. Node.js resolves for any other parent,
+    // such as the `data:` of a `module.register()` call without a parent URL.
+    let parent = match context.parent_url.as_deref().map(file_url_to_path) {
+        Some(None) => {
+            let resolved = add_short_circuit(specifier, None, context, next_resolve)?;
+            return fixup_typescript_dep_format(resolved);
+        }
+        parent => parent.flatten(),
+    };
     let parent = parent.as_deref();
     // A parent URL that ends in `/` is the directory to resolve from, not a file:
     // Node.js resolves `--import` preloads from `pathToFileURL(cwd + "/")`, which
@@ -5649,11 +5650,15 @@ pub fn load<'env>(
     }
 
     let loaded = next_load.call((url.clone(), Some(context)).into())?;
+    // A hook of the program can resolve the first file that this loads.
     let context_state = loader_context();
-    let (resolver, tsconfig_source) = context_state
-        .resolver_and_tsconfig
-        .get()
-        .ok_or_else(|| Error::new(Status::GenericFailure, "Failed to get resolver and tsconfig"))?;
+    let (resolver, tsconfig_source) = match context_state.resolver_and_tsconfig.get() {
+        Some(initialized) => initialized,
+        None => {
+            let cwd = env::current_dir()?;
+            context_state.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd))
+        }
+    };
 
     // `url` is a `file://` URL here. Auto discovery needs the plain absolute
     // path: `find_tsconfig` bails out on anything that is not absolute, so

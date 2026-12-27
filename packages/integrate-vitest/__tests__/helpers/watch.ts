@@ -33,6 +33,9 @@ export const MAJOR = major;
  */
 export const SYNC_HOOKS =
   major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
+/** Whether Node.js can `require()` the loader on the thread of `module.register()`. */
+export const REQUIRES_ON_HOOK_THREAD =
+  (major === 24 && minor >= 12) || (major === 25 && minor >= 2) || major > 25;
 export const POSIX = process.platform !== "win32";
 /** These run under QEMU in CI, where file events and timers are too slow to time. */
 export const EMULATED = ["s390x", "ppc64", "arm"].includes(process.arch);

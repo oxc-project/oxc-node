@@ -326,8 +326,9 @@ function isCommonJsRequire(context) {
 }
 
 /**
- * Calls the binding with a hook that it can call. Under WASI, the binding throws a new error with
- * only the message of what the hook threw, so this throws the error of the hook.
+ * Calls the binding with a hook that it can call, and throws what the hook threw. The binding
+ * throws a new error with only the message, under WASI always, and elsewhere for an error that
+ * Node.js brought from the thread of `module.register()`.
  *
  * @template {(...args: any[]) => any} Next
  * @template Result
@@ -336,11 +337,13 @@ function isCommonJsRequire(context) {
  * @returns {Result}
  */
 function callBinding(next, call) {
+  let failed = false;
   let thrown;
   const keepError = (...args) => {
     try {
       return next(...args);
     } catch (error) {
+      failed = true;
       thrown = error;
       throw error;
     }
@@ -348,7 +351,7 @@ function callBinding(next, call) {
   try {
     return call(/** @type {Next} */ (keepError));
   } catch (error) {
-    throw thrown && thrown.message === error?.message ? thrown : error;
+    throw failed ? thrown : error;
   }
 }
 
@@ -526,9 +529,10 @@ if (workerThreads.isInternalThread) {
   // read `register` earlier calls the function of Node.js: it needs `OXC_ASYNC_HOOKS`.
   Module.register = (...args) => {
     if (hooks) {
+      // First, because it throws when Node.js cannot start that thread.
+      registerOnHookThread();
       hooks.deregister();
       hooks = undefined;
-      registerOnHookThread();
     }
     return register(...args);
   };

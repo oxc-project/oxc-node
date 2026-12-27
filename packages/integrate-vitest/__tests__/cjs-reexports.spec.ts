@@ -4,7 +4,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
-import { cleanEnv, POSIX, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.js";
+import {
+  cleanEnv,
+  POSIX,
+  project,
+  removeProjects,
+  REQUIRES_ON_HOOK_THREAD,
+} from "./helpers/watch.js";
 
 /**
  * To link `import { value } from "./lib.cjs"`, Node.js reads the names `lib.cjs` exports. It
@@ -110,9 +116,9 @@ describe("`.cjs` files that the `.js` handler loads", () => {
     );
   });
 
-  // Node.js looks for the entry point after a `--require`, with `Module._findPath` alone. With
-  // hooks on a thread of their own, this fails for each entry point.
-  test.skipIf(!SYNC_HOOKS)("can be the entry point without their extension", () => {
+  // Node.js looks for the entry point after a `--require`, with `Module._findPath` alone. Older
+  // releases cannot `require()` the loader on the thread of the hooks.
+  test.skipIf(!REQUIRES_ON_HOOK_THREAD)("can be the entry point without their extension", () => {
     const root = project({ "package.json": "{}", "main.cjs": 'console.log("main.cjs");\n' });
     expect(run(root, ["--require", "@oxc-node/core/register", "./main"])).toBe("main.cjs\n");
   });
