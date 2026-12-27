@@ -874,6 +874,44 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("commonjs\nlib\n");
   });
 
+  test("registers a hook after a second import of the loader with another query", () => {
+    const register = (hook: string) =>
+      `import { register } from "node:module";\nregister("${hook}", import.meta.url);\n`;
+    const root = fixture({
+      "setup.mjs": register("./query.mjs"),
+      "query.mjs":
+        "let count = 0;\nexport async function resolve(specifier, context, nextResolve) {\n" +
+        "  const result = await nextResolve(specifier, context);\n" +
+        '  if (!result.url.startsWith("file:")) return result;\n' +
+        "  return { ...result, url: `${result.url}?${count++}` };\n}\n",
+      "hook.mjs":
+        "export const resolve = (specifier, context, nextResolve) =>\n" +
+        '  nextResolve(specifier === "lib" ? "./lib.ts" : specifier, context);\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts":
+        `import "@oxc-node/core/register";\n${register("./hook.mjs")}` +
+        'const { lib } = await import("lib");\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("lib\n");
+  });
+
+  test("runs the source of a hook for a missing `.js` file beside a `.ts` file", () => {
+    const root = fixture({
+      "hooks.mjs":
+        'import { registerHooks } from "node:module";\nregisterHooks({\n' +
+        "  resolve: (specifier, context, nextResolve) =>\n" +
+        '    specifier === "./lib.js"\n' +
+        '      ? { url: new URL("lib.js", import.meta.url).href, format: "commonjs", shortCircuit: true }\n' +
+        "      : nextResolve(specifier, context),\n" +
+        '  load: (url, context, nextLoad) => nextLoad(url.replace("/lib.js", "/lib.ts"), context),\n});\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import { lib } from "./lib.js";\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./hooks.mjs")).toBe("lib\n");
+  });
+
   test("keeps the error of a preload that hides a file from the CommonJS loader", () => {
     const root = fixture({
       "preload.cjs":

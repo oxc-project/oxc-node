@@ -84,15 +84,10 @@ export function keepPath(resolveFilename) {
       }
       // Node.js keeps the result of this function for the call of `find`.
       const found = Module._findPath(request, [], rest[0]);
-      let path;
-      try {
-        path = find();
-      } catch (error) {
-        if (!found && error?.code === "MODULE_NOT_FOUND") {
-          return request;
-        }
-        throw error;
+      if (!found) {
+        return request;
       }
+      const path = find();
       // Another path is from a patch of the program.
       return path === found ? request : path;
     }
@@ -177,8 +172,11 @@ export function adaptResolve(resolve) {
       return resolveHookModule(resolve, specifier, context, nextResolve);
     }
     if (parentURL?.startsWith(ADAPTER)) {
-      const found = hookModules.get(specifier) ?? { url: import.meta.url, format: "module" };
-      return { ...found, shortCircuit: true };
+      const found =
+        specifier === "./compiled-file.mjs"
+          ? { url: import.meta.url, format: "module" }
+          : hookModules.get(specifier);
+      return found ? { ...found, shortCircuit: true } : nextResolve(specifier, context);
     }
     return resolve(specifier, context, nextResolve);
   };
