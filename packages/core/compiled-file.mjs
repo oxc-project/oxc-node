@@ -40,6 +40,41 @@ export function isComplete(code) {
 }
 
 /**
+ * Whether the `load` hook of this package compiled this source from an ES module to CommonJS, as
+ * `compiled_by_load_hook()` in `src/lib.rs` decides it. A hook of the program can have added code
+ * at the end.
+ *
+ * @param {unknown} source
+ * @returns {boolean}
+ */
+export function isCompiledToCommonJs(source) {
+  if (typeof source !== "string") {
+    return false;
+  }
+  const end = source.lastIndexOf(COMPILED);
+  // A file of the program can contain the comment, but not after a source map.
+  return (
+    end > 0 &&
+    source.startsWith("//# sourceMappingURL=data:", source.lastIndexOf("\n", end - 1) + 1)
+  );
+}
+
+/**
+ * Has the CommonJS loader run a file that the synchronous `load` hook of this package compiled, as
+ * `withLoader` does for the asynchronous one. Node.js' default load step sets this property for a
+ * CommonJS file that no hook changed. The CommonJS loader then runs the source of the hook.
+ *
+ * @template {{ format?: string | null, source?: unknown }} Result
+ * @param {Result} result
+ * @returns {Result}
+ */
+export function runWithCommonJsLoader(result) {
+  return result.format === "commonjs" && isCompiledToCommonJs(result.source)
+    ? Object.assign(result, { shouldBeReloadedByCJSLoader: true })
+    : result;
+}
+
+/**
  * @template {{ format?: string | null, source?: unknown }} Result
  * @param {string} url
  * @param {Result} result

@@ -708,7 +708,7 @@ fn absolute_cwd(cwd: String) -> String {
 }
 
 /// Whether a watch parent asked for the files Node.js does not report itself
-/// (issue #450). `register.mjs` turns it on under `WATCH_REPORT_DEPENDENCIES`;
+/// (issue #450). `loader.mjs` turns it on under `WATCH_REPORT_DEPENDENCIES`;
 /// while it is off, recording costs one relaxed load per tsconfig read and
 /// per failed resolve.
 static WATCH_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -1401,7 +1401,7 @@ pub fn get_transform_deps() -> Option<String> {
 }
 
 /// Whether the mode in effect transforms a `node_modules` file at `path`, for
-/// the `pirates` matcher in `register.mjs`. Asking the binding keeps
+/// the `pirates` matcher in `loader.mjs`. Asking the binding keeps
 /// `OXC_TRANSFORM_ALL`'s grammar and the TypeScript-family extensions in one
 /// place, and — unlike a mode snapshotted at module evaluation — honours a
 /// `setTransformDeps` call made after `@oxc-node/core/register` loaded.
@@ -2831,7 +2831,7 @@ fn cts_module_syntax_error(path: &Path) -> Error {
 }
 
 /// The first line of Node.js' `ERR_REQUIRE_ASYNC_MODULE` message, which the `pirates`
-/// hook in `register.mjs` recognises to give the error Node.js' code.
+/// hook in `loader.mjs` recognises to give the error Node.js' code.
 const REQUIRE_ASYNC_MODULE_MESSAGE: &str = "require() cannot be used on an ESM graph with \
                                             top-level await. Use import() instead.";
 
@@ -5293,7 +5293,7 @@ impl FromNapiValue for OxcResolveOptions {
 }
 
 /// The files a tsconfig `paths` alias or `baseUrl` maps a bare `require()` request to,
-/// in the order to try them. Not checked on disk: `register.mjs` resolves each one with
+/// in the order to try them. Not checked on disk: `loader.mjs` resolves each one with
 /// Node.js' CommonJS resolution, ahead of the request itself.
 ///
 /// An import resolves through [`create_resolve`], which applies the importer's tsconfig
@@ -5551,7 +5551,7 @@ fn resolve_file<'env>(
     // decoded here and its characters escaped, and the query and fragment are
     // kept back from it and put on the URL it resolves to, as Node.js does. An
     // encoded separator or a malformed escape is never decoded: Node rejects it.
-    // `require()` never gets here: `register.mjs` leaves it to Node.js' own
+    // `require()` never gets here: `loader.mjs` leaves it to Node.js' own
     // CommonJS resolution, which reads its specifier as a path.
     let is_path_reference = specifier.starts_with("./")
         || specifier.starts_with("../")
