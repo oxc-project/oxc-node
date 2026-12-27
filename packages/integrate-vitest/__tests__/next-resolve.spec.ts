@@ -106,6 +106,33 @@ describe("createLastResolve", () => {
     expect(answer.shortCircuit).toBe(true);
   });
 
+  // Windows needs a privilege to create a link to a file.
+  test.skipIf(process.platform === "win32").each([
+    ["of the project", "linked.js", "node_modules/cjs/index.js", "commonjs"],
+    ["of another package", "node_modules/cjs/linked.js", "node_modules/esm/index.js", "module"],
+    [
+      "of the same package",
+      "node_modules/dual/linked.js",
+      "node_modules/dual/cjs/index.js",
+      "commonjs",
+    ],
+    [
+      "of a package without a `type`",
+      "node_modules/esm/typeless.js",
+      "node_modules/typeless/index.js",
+      undefined,
+    ],
+  ])(
+    "takes the format of a file from its own package, not from a link %s",
+    (_, link, file, format) => {
+      symlinkSync(join(root, file), join(root, link));
+      const { asked, answer } = resolve(`./${link}`);
+      expect(asked).toEqual([]);
+      expect(answer.url).toBe(pathToFileURL(join(root, file)).href);
+      expect(answer.format).toBe(format);
+    },
+  );
+
   test.each([
     ["a query, which Node.js normalizes", "./dep.ts?a b"],
     ["a fragment", "./dep.ts#a"],

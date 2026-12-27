@@ -5553,7 +5553,7 @@ fn resolve_file<'env>(
             }
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
-            if settled && let Some(format) = package_file_format(&resolution) {
+            if settled && let Some(format) = package_file_format(&package_resolver(), p) {
                 return Ok(Either::A(settled_output(url, format)));
             }
             return add_short_circuit(url, None, context, next_resolve);
@@ -6617,21 +6617,31 @@ fn node_keeps_url(path: &Path, url: &str) -> bool {
         && !has_encoded_separator(url)
 }
 
-/// The format that Node.js reports for a JavaScript file in `node_modules`. `Some(None)` is a
-/// `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
+/// The format that Node.js reports for `path`, a JavaScript file in `node_modules`. `Some(None)` is
+/// a `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
 /// it loads the file. `None` leaves the answer to Node.js.
 #[allow(clippy::option_option)]
-fn package_file_format(resolution: &Resolution) -> Option<Option<&'static str>> {
-    match resolution.path().extension()?.to_str()? {
+fn package_file_format(resolver: &Resolver, path: &Path) -> Option<Option<&'static str>> {
+    match path.extension()?.to_str()? {
         "mjs" => Some(Some("module")),
         "cjs" => Some(Some("commonjs")),
-        // Without a `package.json` in the package, the resolver goes on to the one above
-        // `node_modules`, and Node.js does not.
-        "js" if resolution.package_json().is_some() => Some(match resolution.module_type() {
-            Some(ModuleType::Module) => Some("module"),
-            Some(ModuleType::CommonJs) => Some("commonjs"),
-            _ => None,
-        }),
+        "js" => {
+            // The resolution that found `path` describes the package of the request, and a symbolic
+            // link there can lead to a file of another package. This one starts from the file.
+            let name = format!("./{}", path.file_name()?.to_str()?);
+            let (directory, specifier) = resolver_request(path.parent()?, &name)?;
+            let file = resolver.resolve(&directory, &specifier).ok()?;
+            // Without a `package.json` in the package, the resolver goes on to the one above
+            // `node_modules`, and Node.js does not.
+            if file.path() != path || file.package_json().is_none() {
+                return None;
+            }
+            Some(match file.module_type() {
+                Some(ModuleType::Module) => Some("module"),
+                Some(ModuleType::CommonJs) => Some("commonjs"),
+                _ => None,
+            })
+        }
         _ => None,
     }
 }
