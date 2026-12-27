@@ -8,7 +8,7 @@ import * as workerThreads from "node:worker_threads";
 import { addHook } from "pirates";
 
 import { createResolveFilename } from "./cjs-resolve.mjs";
-import { adaptHooks, isComplete } from "./compiled-file.mjs";
+import { adaptHooks, adaptRegister, isComplete, keepPath } from "./compiled-file.mjs";
 import {
   OxcTransformer,
   createResolve,
@@ -536,14 +536,11 @@ if (workerThreads.isInternalThread) {
 } else {
   registerOnHookThread();
   if (usesLoader) {
+    Module._resolveFilename = keepPath(Module._resolveFilename);
     // The hooks that the program registers must not get the format that `compiled-file.mjs`
     // gives a compiled file. A program that read these functions earlier calls those of Node.js,
     // and its hooks get that format.
-    Module.register = (...args) => {
-      const result = register(...args);
-      register("./esm-outermost.mjs", import.meta.url);
-      return result;
-    };
+    Module.register = adaptRegister(register);
     if (registerHooks) {
       Module.registerHooks = (hooks) => registerHooks(adaptHooks(hooks));
     }

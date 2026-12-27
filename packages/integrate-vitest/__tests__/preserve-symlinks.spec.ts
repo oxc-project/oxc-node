@@ -32,7 +32,8 @@ afterAll(() => {
 
 /**
  * `node_modules/sym` links to `vendor/sym`, whose module prints where it was
- * loaded from, as does `real/entry.mjs`, which `link.mjs` links to.
+ * loaded from, as does `real/entry.mjs`, which `link.mjs` links to. `cjs/link.ts`
+ * links to `cjs/real/entry.ts`, which is compiled to CommonJS and imports `typed.cts` beside it.
  */
 function fixture(): string {
   const root = mkdtempSync(join(tmpdir(), "oxc-node-preserve-symlinks-"));
@@ -47,6 +48,11 @@ function fixture(): string {
       'import where from "sym";\nconst label: string = "package:";\nconsole.log(label + where);\n',
     "real/entry.mjs":
       'console.log("entry:" + (import.meta.url.endsWith("/link.mjs") ? "linked" : "real"));\n',
+    "tsconfig.json": JSON.stringify({ compilerOptions: { module: "nodenext" } }),
+    "cjs/package.json": JSON.stringify({ private: true, type: "commonjs" }),
+    "cjs/real/entry.ts": 'import { value } from "./typed.cts";\nconsole.log("entry:" + value);\n',
+    "cjs/real/typed.cts": 'const value: string = "real";\nmodule.exports = { value };\n',
+    "cjs/typed.cts": 'const value: string = "linked";\nmodule.exports = { value };\n',
   };
   for (const [name, contents] of Object.entries(files)) {
     const path = join(root, name);
@@ -57,6 +63,7 @@ function fixture(): string {
   symlinkSync(join(root, "vendor", "sym"), join(root, "node_modules", "sym"), DIR_LINK);
   if (process.platform !== "win32") {
     symlinkSync(join(root, "real", "entry.mjs"), join(root, "link.mjs"));
+    symlinkSync(join(root, "cjs", "real", "entry.ts"), join(root, "cjs", "link.ts"));
   }
   return root;
 }
@@ -108,6 +115,7 @@ describe("symlinks resolve as Node.js resolves them", () => {
       const root = fixture();
       const node = run(root, [...flags, "./link.mjs"], env).stdout;
       expect(run(root, [...flags, ...REGISTER, "./link.mjs"], env).stdout).toBe(node);
+      expect(run(root, [...flags, ...REGISTER, "./cjs/link.ts"], env).stdout).toBe(node);
     },
   );
 

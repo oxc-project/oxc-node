@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { isMainThread, MessageChannel } from "node:worker_threads";
 
-import { installOnHookThread, withLoader } from "./compiled-file.mjs";
+import { adaptResolve, installOnHookThread, withLoader } from "./compiled-file.mjs";
 import {
   createResolve,
   enableWatchReport,
@@ -161,9 +161,9 @@ let usesLoader = false;
  */
 let watchHooks = null;
 
-function resolveHook(specifier, context, nextResolve) {
-  return (watchHooks?.resolve ?? resolve)(specifier, context, nextResolve);
-}
+const resolveHook = adaptResolve((specifier, context, nextResolve) =>
+  (watchHooks?.resolve ?? resolve)(specifier, context, nextResolve),
+);
 
 function loadHook(url, context, nextLoad) {
   return (watchHooks?.load ?? load)(url, context, nextLoad);

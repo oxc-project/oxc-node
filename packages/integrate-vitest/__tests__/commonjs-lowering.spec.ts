@@ -39,7 +39,7 @@ const LOWERS =
 
 // The releases where the CommonJS loader runs a compiled file that an ES module imports: see
 // `compiled-file.mjs`. The hooks of `module.register()` do not get what the file requires there.
-const REPLACES_REQUIRE =
+const RUN_BY_LOADER =
   LOWERS &&
   (MAJOR < 24 || (MAJOR === 24 && MINOR < 18) || MAJOR === 25 || (MAJOR === 26 && MINOR < 2));
 
@@ -379,7 +379,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toContain("same: true default\n");
   });
 
-  test.skipIf(REPLACES_REQUIRE).each([
+  test.skipIf(RUN_BY_LOADER).each([
     ["without imports", "export const value = 'mock';"],
     ["with an import", "import { dep } from './dep.mjs'; export const value = `mock ${dep}`;"],
   ])("takes the source %s that an earlier `module.register()` hook returns", (_, source) => {
@@ -407,7 +407,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   // As a mock or a cache buster does. The word "from" alone does not make it import.
-  test.skipIf(REPLACES_REQUIRE).each([
+  test.skipIf(RUN_BY_LOADER).each([
     ["without imports", ""],
     ["with an import", "import './child.mjs';"],
   ])("keeps the URL that a hook gives a module %s", (_, imports) => {
@@ -478,7 +478,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     // The hook gets what an ES module imports, also below a file that a `require()` loads.
     expect(
       files.map((file) => [file, loads.filter((url) => url.endsWith(`/${file}`)).length]),
-    ).toEqual(files.map((file) => [file, REPLACES_REQUIRE && file !== "dep.mjs" ? 0 : 1]));
+    ).toEqual(files.map((file) => [file, RUN_BY_LOADER && file !== "dep.mjs" ? 0 : 1]));
   });
 
   // Node.js has the CommonJS file linked before the compiled file asks for it, and runs it
@@ -587,7 +587,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.mts")).toContain("files: shared shared\n");
   });
 
-  test.skipIf(REPLACES_REQUIRE).each<[string, Record<string, string>]>([
+  test.skipIf(RUN_BY_LOADER).each<[string, Record<string, string>]>([
     [
       "",
       {
@@ -759,6 +759,91 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
   });
 
+  test("registers a hook that waits for a later message of the program", () => {
+    const root = fixture({
+      "setup.mjs":
+        'import { register } from "node:module";\nimport { MessageChannel } from "node:worker_threads";\n' +
+        "const { port1, port2 } = new MessageChannel();\n" +
+        "const options = { parentURL: import.meta.url, data: port2, transferList: [port2] };\n" +
+        'register("./hook.mjs", options);\nport1.postMessage("./lib.ts");\nport1.unref();\n',
+      "hook.mjs":
+        "let path;\nexport function initialize(port) {\n" +
+        '  path = new Promise((resolve) => port.once("message", resolve));\n}\n' +
+        "export const resolve = async (specifier, context, nextResolve) => {\n" +
+        "  const lib = await path;\n" +
+        '  return nextResolve(specifier === "lib" ? lib : specifier, context);\n};\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import { lib } from "lib";\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("lib\n");
+  });
+
+  test("gives the hooks of `module.register()` only what the program asks for", () => {
+    const hook = (name: string, more: string) =>
+      'import { writeSync } from "node:fs";\nimport { basename } from "node:path";\n' +
+      `const log = (...args) => writeSync(1, "${name} " + args.join(" ") + "\\n");\n${more}` +
+      "export async function resolve(specifier, context, nextResolve) {\n" +
+      "  const { format, url } = await nextResolve(specifier);\n" +
+      '  if (!url.startsWith("file:")) return { format, url };\n' +
+      '  log("resolve", basename(specifier), "from", basename(context.parentURL ?? "none"));\n' +
+      `  return { format, url: url + "?${name}" };\n}\n` +
+      "export async function load(url, context, nextLoad) {\n" +
+      "  const result = await nextLoad(url);\n" +
+      '  if (url.startsWith("file:")) log("load", basename(url), result.format);\n' +
+      "  return result;\n}\n";
+    const root = fixture({
+      "setup.mjs":
+        'import { register } from "node:module";\nregister("./hooks/a.mjs", import.meta.url);\n' +
+        'try {\n  register(new URL("./hooks/c.mjs", import.meta.url));\n} catch (error) {\n' +
+        "  console.log(error.message);\n}\n",
+      "hooks/a.mjs": hook(
+        "a",
+        'import { register } from "node:module";\nexport async function initialize() {\n' +
+          "  const ready = new Promise((resolve) => (globalThis.ready = resolve));\n" +
+          '  register("./b.mjs", import.meta.url);\n  await ready;\n}\n',
+      ),
+      "hooks/b.mjs": hook("b", "export const initialize = () => globalThis.ready();\n"),
+      "hooks/c.mjs":
+        'export const initialize = () => {\n  throw new Error("no options");\n};\n' +
+        "export async function load(url, context, nextLoad) {\n" +
+        "  const result = await nextLoad(url, context);\n" +
+        '  return result.format === "commonjs"\n' +
+        "    ? { ...result, source: `${result.source}\\nexports.changed = true;` }\n" +
+        "    : result;\n}\n",
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import * as lib from "./lib.ts";\nconsole.log(lib.lib, (lib as any).changed);\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./setup.mjs").trim().split("\n")).toEqual([
+      "a resolve b.mjs from a.mjs",
+      "a load b.mjs?a module",
+      "a resolve c.mjs from data:",
+      "b resolve c.mjs from data:",
+      "a load c.mjs?a?b module",
+      "b load c.mjs?a?b module",
+      "no options",
+      "a resolve main.mts from none",
+      "b resolve main.mts from none",
+      "a load main.mts?a?b module",
+      "b load main.mts?a?b module",
+      "a resolve lib.ts from main.mts?a?b",
+      "b resolve lib.ts from main.mts?a?b",
+      "a load lib.ts?a?b commonjs",
+      "b load lib.ts?a?b commonjs",
+      "lib true",
+    ]);
+  });
+
+  test("runs an ES module after a preload that freezes `Module.prototype`", () => {
+    const root = fixture({
+      "preload.cjs": 'Object.freeze(require("node:module").prototype);\n',
+      "main.mts": "const value: number = 1;\nconsole.log(value);\nexport {};\n",
+    });
+    const args = ["--no-warnings", "--require", "./preload.cjs"];
+    expect(run(root, "./main.mts", args)).toBe("1\n");
+  });
+
   test("runs a file that declares a name twice", () => {
     const root = fixture({
       "main.ts":
@@ -781,7 +866,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   test.each([
-    ["makes `Module` read-only", 'Object.seal(require("node:module"));\n'],
+    ["seals `Module`", 'Object.seal(require("node:module"));\n'],
     [
       "patches `Module._load`",
       'const Module = require("node:module");\nconst { _load } = Module;\n' +
@@ -860,7 +945,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     },
   );
 
-  test.skipIf(REPLACES_REQUIRE)(
+  test.skipIf(RUN_BY_LOADER)(
     "lets a hook replace a TypeScript file without ES module syntax",
     () => {
       const root = fixture({
@@ -907,7 +992,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--import", "./hooks.mjs"])).toContain("name: mock\n");
   });
 
-  // Until 24.14 and 25.7, Node.js runs the hooks that it got before those of oxc-node twice.
+  // These releases run the `resolve` hooks that they got before those of oxc-node twice.
   const RESOLVES_AGAIN = (MAJOR === 24 && MINOR < 14) || (MAJOR === 25 && MINOR < 7);
   const REGISTER = "@oxc-node/core/register";
 
@@ -936,7 +1021,10 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     },
   );
 
-  test("gets the exports of a file that a hook finds through a link", () => {
+  test.each([
+    ["a hook finds", ["--import", "./hooks.mjs"], "./main.mts"],
+    ["Node.js starts", ["--preserve-symlinks-main"], "./link/lib.ts"],
+  ])("runs a file that %s through a link", (_, args, entry) => {
     const root = fixture({
       "hooks.mjs":
         'import { registerHooks } from "node:module";\n' +
@@ -944,7 +1032,12 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         '    specifier === "linked"\n' +
         '      ? { url: new URL("link/lib.ts", import.meta.url).href, format: "commonjs", shortCircuit: true }\n' +
         "      : nextResolve(specifier, context),\n});\n",
-      "real/lib.ts": 'import { sep } from "node:path";\nexport const lib: number = sep.length;\n',
+      "real/lib.ts":
+        'import { level } from "./level.cts";\nimport { dep } from "./dep.mts";\n' +
+        "export const lib: number = level + dep;\nconsole.log(lib);\n",
+      "real/level.cts": "enum Level {\n  Info = 1,\n}\nexports.level = Level.Info;\n",
+      "real/dep.mts": 'export { dep } from "./value.mjs";\n',
+      "real/value.mjs": "export const dep = 1;\n",
       "main.mts": 'import { lib } from "linked";\nconsole.log(lib);\n',
     });
     symlinkSync(
@@ -952,8 +1045,8 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       join(root, "link"),
       process.platform === "win32" ? "junction" : "dir",
     );
-    const args = ["--no-warnings", "--import", "./hooks.mjs"];
-    expect(run(root, "./main.mts", args)).toBe("1\n");
+    const output = run(root, entry, ["--no-warnings", ...args]);
+    expect(output).toBe(entry === "./main.mts" ? "2\n2\n" : "2\n");
   });
 
   test("names the file in a syntax error that only V8 finds", () => {
@@ -991,7 +1084,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
     const output = run(root, "./main.ts", ["--import", "./hooks.mjs"]);
     expect(output).toContain("runs: 1 1 1\n");
-    expect(output.match(/load shared/g) ?? []).toHaveLength(REPLACES_REQUIRE ? 0 : 1);
+    expect(output.match(/load shared/g) ?? []).toHaveLength(RUN_BY_LOADER ? 0 : 1);
   });
 
   test("reads a JSON file in a JavaScript file after such a file", () => {
@@ -1248,7 +1341,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   // Another loader can run the source of the load hook with a `module` of its own.
-  test.skipIf(!REPLACES_REQUIRE)("leaves the `require()` of another loader alone", () => {
+  test("leaves the `require()` of another loader alone", () => {
     const root = fixture({
       "hooks.mjs":
         'import { register } from "node:module";\nimport "@oxc-node/core/register";\n' +
@@ -1774,7 +1867,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toContain("global: string function lib dep\n");
   });
 
-  test.skipIf(REPLACES_REQUIRE)("gets the JSON that a hook gives for a URL with a query", () => {
+  test.skipIf(RUN_BY_LOADER)("gets the JSON that a hook gives for a URL with a query", () => {
     const root = fixture({
       "config.json": '{ "name": "disk" }',
       "preload.cjs": 'require("./config.json");\n',
