@@ -955,9 +955,6 @@ struct LoaderContext {
     keeps_es_modules: AtomicBool,
     /// Whether this environment's `require()` loads an ES module. Off by default.
     requires_es_modules: AtomicBool,
-    /// Whether `require()` compiles files on the thread that runs them, which
-    /// [`initialize_loader`] says. Off by default.
-    compiles_required_files: AtomicBool,
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
@@ -1130,12 +1127,7 @@ pub fn set_tsconfig_path(path: Option<String>) -> Result<()> {
 
 /// Initialize a loader from its JavaScript environment, already resolved by its
 /// wrapper. `None` selects discovery, without reading the parent process's env.
-///
-/// The wrapper also has to compile the files that `require()` loads, on the thread that runs
-/// them: a file that the load hook compiles to CommonJS can get the ordinary `require()` (see
-/// [`ORDINARY_REQUIRE`]).
 pub fn initialize_loader(path: Option<String>) -> Result<()> {
-    loader_context().compiles_required_files.store(true, Ordering::Relaxed);
     set_tsconfig_override(path, false, "setTsconfigPath()")
 }
 
@@ -1151,7 +1143,6 @@ pub fn initialize_loader_js(path: Option<String>, source: Option<String>) -> Res
         Some("OXC_TSCONFIG_PATH") => "OXC_TSCONFIG_PATH",
         _ => return Err(Error::new(Status::InvalidArg, "Invalid tsconfig source")),
     };
-    loader_context().compiles_required_files.store(true, Ordering::Relaxed);
     set_tsconfig_override(path, false, source)
 }
 
@@ -2401,7 +2392,7 @@ impl OxcTransformer {
         source: Either<String, &[u8]>,
     ) -> Result<RequireOutput> {
         if let Either::A(code) = &source
-            && code.ends_with(COMPILED_BY_LOAD_HOOK)
+            && code.contains(COMPILED_BY_LOAD_HOOK)
         {
             return Ok(RequireOutput { code: code.clone(), map: None });
         }
@@ -3456,9 +3447,8 @@ fn transform_program<'a>(
     // Here, and not in the AST, because the generated code of a block has an indent. The source
     // map has no positions in the line of [`ORDINARY_REQUIRE`], and nothing follows the end.
     if replaces_require {
-        let line = code.find("module._compile?.(").expect("the file starts with it");
-        let end = line + code[line..].find('\n').expect("the file has more code");
-        code.insert_str(end, " try {");
+        let start = code.find(ORDINARY_REQUIRE).expect("the generated code has this line");
+        code.insert_str(start + ORDINARY_REQUIRE.trim_end().len(), " try {");
         code.push_str(END_ORDINARY_REQUIRE);
     }
     if module_runner.is_some() {
@@ -3627,46 +3617,20 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
 
-/// Gives a file that the load hook compiles to CommonJS the ordinary `require()`, in place of the
-/// one of [`REQUIRE_READS_DISK`]. The hook has to return the source, from which
-/// `cjs-module-lexer` reads the named exports.
+/// Starts a file that the load hook compiles to CommonJS on a release of [`REQUIRE_READS_DISK`].
+/// `start()` of `compiled-file.mjs` gives the file the ordinary `require()`, in place of the one of
+/// Node.js. The hook has to return the source, from which `cjs-module-lexer` reads the named
+/// exports.
 ///
-/// Node.js makes that `require()` for each code that a module compiles. The code is a string, so
-/// a coverage report does not count its functions and branches as those of the file.
-///
-/// Node.js marks a file that its ES module loader runs, and the CommonJS loader runs a file with
-/// the mark again. Without the mark, it gives the `exports` of the file so far. So this takes the
-/// mark away while the file runs, and [`END_ORDINARY_REQUIRE`] puts it back.
-///
-/// Without [`initialize_loader`], a file keeps the `require()` of Node.js, which gets the files
-/// from the load hook: the ordinary one would not compile them.
-///
-/// Another loader can run the source with a `module` of its own, which has no `_compile()`. The
-/// file can declare any name but those in [`COMMONJS_RESERVED`].
-const ORDINARY_REQUIRE: &str = concat!(
-    "({ require } = Object.assign({ require }, module._compile?.(\"",
-    "for (const key of Object.getOwnPropertySymbols(module)) ",
-    "if (key.description === 'kIsCachedByESMLoader' && module[key]) module[key] = null; ",
-    "return { require };",
-    "\", \"\")));\n",
-);
+/// The file keeps its `require()` where nothing installed that function, and under another loader
+/// that runs the source with a `module` of its own. It can declare any name but those in
+/// [`COMMONJS_RESERVED`].
+const ORDINARY_REQUIRE: &str = "({require} = Object.assign({ require }, \
+     module.constructor?.[Symbol.for(\"@oxc-node/core:compiledFile\")]?.start(module)));\n";
 
-/// Follows the code of a file that starts with [`ORDINARY_REQUIRE`], also when the file throws:
-/// the next request has to run a file that failed again.
-///
-/// After a request for the running file, the prototype of its `exports` can be the proxy with
-/// which Node.js warns about a name that is not there yet. Node.js removes it only from a file
-/// that the CommonJS loader started.
-const END_ORDINARY_REQUIRE: &str = concat!(
-    "\n} finally {\n  module._compile?.(\"",
-    "for (const key of Object.getOwnPropertySymbols(module)) ",
-    "if (key.description === 'kIsCachedByESMLoader') module[key] ??= true; ",
-    "const value = Object(module.exports), prototype = Object.getPrototypeOf(value); ",
-    "if (prototype && prototype !== Object.prototype && value === module.exports) { ",
-    "const isProxy = globalThis.process?.getBuiltinModule?.('util').types.isProxy; ",
-    "if (isProxy?.(prototype) && !isProxy(value)) Reflect.setPrototypeOf(value, Object.prototype); }",
-    "\", \"\");\n}",
-);
+/// Follows the code of a file that starts with [`ORDINARY_REQUIRE`], also when the file throws.
+const END_ORDINARY_REQUIRE: &str = "\n} finally {\n  \
+     module.constructor?.[Symbol.for(\"@oxc-node/core:compiledFile\")]?.end(module);\n}";
 
 /// Ends a source that the load hook compiled to CommonJS. When a compiled file requires that file,
 /// Node.js gives the source to the `require()` hook. To compile it again would lose the columns of
@@ -4319,12 +4283,7 @@ fn lower_runner_to_commonjs<'a>(
         }
     }
     prelude.insert_str(helpers_start, &helpers);
-    let requires = replacements.values().any(|replacement| replacement.contains("require("))
-        || scoping.root_unresolved_references().contains_key(&Ident::from("require"));
-    let replaces_require = load_hook
-        && requires
-        && REQUIRE_READS_DISK.load(Ordering::Relaxed)
-        && loader_context().compiles_required_files.load(Ordering::Relaxed);
+    let replaces_require = load_hook && REQUIRE_READS_DISK.load(Ordering::Relaxed);
     if replaces_require {
         prelude.insert_str(helpers_start, ORDINARY_REQUIRE);
         // `cjs-module-lexer` finds such a call only outside a block. These have no effect, and a
@@ -5986,6 +5945,10 @@ fn transform_output(
                 && output.format == "commonjs"
                 && let Ok(source) = output.source.as_ref().unwrap().try_as_str()
             {
+                // Another copy of the loader compiled it.
+                if source.contains(COMPILED_BY_LOAD_HOOK) {
+                    return Ok(output);
+                }
                 // `.cts` compares before the syntax check: that check rejects module
                 // syntax instead of flipping, so running it on another hook's source
                 // would report the `.cts` verdict where the transform below reports

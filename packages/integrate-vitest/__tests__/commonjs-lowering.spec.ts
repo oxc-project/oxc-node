@@ -325,8 +325,25 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
   });
 
-  test("keeps the source position in a file that a compiled file requires first", () => {
+  // Node.js gives what the load hooks returned to the `require()` of the first file.
+  test.each<[string, string]>([
+    ["", ""],
+    [
+      " with a hook of `module.register()` that appends code",
+      'import { register } from "node:module";\nregister("./append.mjs", import.meta.url);\n',
+    ],
+    [
+      " with a hook of `module.registerHooks()` that appends code",
+      'import { registerHooks } from "node:module";\nimport { append } from "./append.mjs";\n' +
+        "registerHooks({ load: (url, context, nextLoad) => append(url, nextLoad(url, context)) });\n",
+    ],
+  ])("keeps the source position in a file that a compiled file requires first%s", (_, hooks) => {
     const root = fixture({
+      "append.mjs":
+        'export const append = (url, result) =>\n  url.endsWith("/second.ts") && result.source\n' +
+        "    ? { ...result, source: `${Buffer.from(result.source)}\\n;globalThis.loaded = 1;\\n` }\n    : result;\n" +
+        "export const load = async (url, context, nextLoad) => append(url, await nextLoad(url, context));\n",
+      "hooks.mjs": `import "@oxc-node/core/register";\n${hooks}`,
       "main.mts":
         'import "./first.ts";\nimport { stack } from "./second.ts";\nconsole.log(stack);\n',
       "first.ts": 'import { stack } from "./second";\nexport const first = stack;\n',
@@ -334,7 +351,7 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         'import { sep } from "node:path";\nexport let stack: string | undefined;\n' +
         "if (sep) {\n    stack = new Error(sep as string).stack;\n}\n",
     });
-    expect(run(root, "./main.mts")).toContain("second.ts:4:13)");
+    expect(run(root, "./main.mts", [], {}, "./hooks.mjs")).toContain("second.ts:4:13)");
   });
 
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {
@@ -980,43 +997,6 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1 1 1\n");
   });
 
-  // More code before that of a file moves the lines of a coverage report without source maps.
-  test.skipIf(!REPLACES_REQUIRE)("replaces `require()` only where a file uses it", () => {
-    const root = fixture({
-      "hooks.mjs":
-        'import { register } from "node:module";\nimport "@oxc-node/core/register";\n' +
-        'register("data:text/javascript," + encodeURIComponent(`\n' +
-        '  import { writeSync } from "node:fs";\n' +
-        "  export async function load(url, context, nextLoad) {\n" +
-        "    const result = await nextLoad(url, context);\n" +
-        '    const name = url.split("/").pop();\n' +
-        '    if (result.source && name.endsWith(".ts")) {\n' +
-        '      const replaces = Buffer.from(result.source).includes("kIsCachedByESMLoader");\n' +
-        '      writeSync(1, name + " " + replaces + "\\\\n");\n' +
-        "    }\n    return result;\n  }\n`));\n",
-      "constant.ts": "export const constant: number = 1;\n",
-      "local.ts":
-        '// require\nexport const local = (require: (name: string) => string) => require("require");\n',
-      "reexport.ts": 'export { constant } from "./constant.ts";\n',
-      "star.ts": 'export * from "./constant.ts";\n',
-      "typed.ts": 'const name: string = "typed";\nmodule.exports = { name };\n',
-      "alias.ts": 'const load = require;\nexport const alias = load("./typed.ts").name;\n',
-      // The load hook gets each file that an ES module imports.
-      "main.mts":
-        'import { local } from "./local.ts";\nimport { constant } from "./reexport.ts";\n' +
-        'import "./star.ts";\nimport { alias } from "./alias.ts";\n' +
-        'console.log("main:", local((name) => name), constant, alias);\n',
-    });
-    const output = run(root, "./main.mts", ["--no-warnings"], {}, "./hooks.mjs");
-    expect(output.trim().split("\n").sort()).toEqual([
-      "alias.ts true",
-      "local.ts false",
-      "main: require 1 typed",
-      "reexport.ts true",
-      "star.ts true",
-    ]);
-  });
-
   // Without `register.mjs`, the ordinary `require()` does not compile a file.
   test("loads files with only the hooks of `@oxc-node/core/esm`", () => {
     const root = fixture({
@@ -1065,11 +1045,18 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         'import { loadPlugins, plugins } from "./registry";\nexport const version = "1.0";\n' +
         'console.log("run app");\nloadPlugins();\nconsole.log(plugins.join());\n',
       "main.mts": 'import { version } from "./app.ts";\nconsole.log("main", version);\n',
+      // It has no `require()` of its own.
+      "global.ts":
+        'export const version = "1.0";\nconsole.log("run global");\n(globalThis as any).start();\n',
+      "feature.ts": 'import { version } from "./global";\nconsole.log("feature", version);\n',
+      "events.ts": '(globalThis as any).start = () => require("./feature");\nexport {};\n',
+      "global.mts": 'import "./events.ts";\nimport "./global.ts";\n',
     });
     for (const entry of ["./app.ts", "./main.mts"]) {
       const main = entry === "./main.mts" ? "main 1.0\n" : "";
       expect(run(root, entry, ["--no-warnings"])).toBe(`run app\na 1.0,b 1.0\n${main}`);
     }
+    expect(run(root, "./global.mts", ["--no-warnings"])).toBe("run global\nfeature 1.0\n");
   });
 
   // Another loader can run the source of the load hook with a `module` of its own.
@@ -1102,6 +1089,31 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
     const args = ["--no-warnings", "--require", "./preload.cjs"];
     expect(run(root, "./main.ts", args)).toBe("1\n");
+  });
+
+  test("is not in the files that a patched `Module.prototype._compile` gets", () => {
+    const root = fixture({
+      // As a timer does. Node.js ignores what `_compile()` returns.
+      "patch.cjs":
+        'const { basename } = require("node:path");\nconst { prototype } = require("node:module");\n' +
+        "const { _compile } = prototype;\nprototype._compile = function (code, path, ...rest) {\n" +
+        "  _compile.call(this, code, path, ...rest);\n  console.log(`compiled ${basename(path)}`);\n};\n",
+      "typed.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+      "main.mts": 'import { value } from "./lib.ts";\nconsole.log(value);\n',
+      "lib.ts": 'export { value } from "./typed";\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    // With the hooks of `module.registerHooks()`, the CommonJS loader runs both files.
+    const output = run(root, "./main.mts", args, {}, "./patch.cjs");
+    expect(output.replace("compiled lib.ts\n", "")).toBe("compiled typed.ts\n1\n");
+  });
+
+  test("runs a file whose license names the code that it starts with", () => {
+    const start = 'module.constructor?.[Symbol.for("@oxc-node/core:compiledFile")]?.start(module)';
+    const root = fixture({
+      "main.ts": `/*! ${start} */\n"use client";\nimport { sep } from "node:path";\nconsole.log(sep.length);\n`,
+    });
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1\n");
   });
 
   // Elsewhere, Node.js cannot `require()` a module on the thread of the hooks.
@@ -1164,6 +1176,20 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     );
     expect(result.stdout).toBe("a undefined true\n");
     expect(result.stderr).not.toContain("circular dependency");
+  });
+
+  // The prototype of the class is then a proxy, as the prototype with which Node.js warns.
+  test("exports a class that extends the mock of a class", () => {
+    const root = fixture({
+      "base.ts": "export class Base {\n  value = 41;\n  static what = 1;\n}\n",
+      "model.ts":
+        'import { Base } from "./base";\nclass Model extends Base {\n  value = 42;\n}\nexport = Model;\n',
+      "main.mts":
+        'import { mock } from "node:test";\nimport base from "./base.ts";\nmock.method(base, "Base");\n' +
+        'const { default: Model } = await import("./model.ts");\n' +
+        "console.log(Model.what, new Model().value);\n",
+    });
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe("1 42\n");
   });
 
   test("resolves the file that `require()` loads in a `.js` file", () => {
@@ -1234,8 +1260,10 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toContain("load shared.ts\nload dep.cts\napp: shared dep\n");
   });
 
-  // Node.js 24.8 to 24.11.0 reject a CommonJS file with such a hook.
-  const REJECTS_COMMONJS = MAJOR === 24 && (MINOR < 11 || (MINOR === 11 && PATCH === 0));
+  // Node.js 24.8 to 24.11.0 and 25.0 reject a CommonJS file with such a hook.
+  const REJECTS_COMMONJS =
+    (MAJOR === 24 && (MINOR < 11 || (MINOR === 11 && PATCH === 0))) ||
+    (MAJOR === 25 && MINOR === 0);
   test.skipIf(REJECTS_COMMONJS)("keeps such a file for a later `import()`", () => {
     const root = fixture({
       "shared.ts":
@@ -1300,16 +1328,19 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
   });
 
   test("does not call the traps of a proxy in `module.exports`", () => {
+    const main = 'import app from "./app";\nconsole.log("name:", (app as any).name);\n';
     const root = fixture({
       "app.ts":
         'import { sep } from "node:path";\nlet client: any;\n' +
         'const load = () => (client ??= require("./client.cjs"));\n' +
         "module.exports = new Proxy({ sep }, {\n  get: (_, key) => load()[key],\n" +
         "  getPrototypeOf: () => Object.getPrototypeOf(load()),\n});\n",
-      "client.cjs": 'exports.name = "client";\n',
-      "main.ts": 'import app from "./app";\nconsole.log("name:", app.name);\n',
+      "client.cjs": 'console.log("run client");\nexports.name = "client";\n',
+      "main.ts": main,
+      "main.mts": main.replace("./app", "./app.ts").replace("\n", '\nconsole.log("start");\n'),
     });
     expect(run(root, "./main.ts")).toContain("name: client\n");
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe("start\nrun client\nname: client\n");
   });
 
   test("does not call a getter for `module.exports`", () => {
@@ -1967,9 +1998,8 @@ describe.skipIf(!LOWERS)("a TypeScript file in a CommonJS package", () => {
     },
   );
 
-  // Windows lets only elevated processes create file symlinks. Hooks on their own thread
-  // resolve the target again, by its own name, and find `real.ts`.
-  test.skipIf(process.platform === "win32" || !SYNC_HOOKS)(
+  // Windows lets only elevated processes create file symlinks.
+  test.skipIf(process.platform === "win32")(
     "keeps the output a `#` name links to when no source sits beside that name",
     () => {
       // The ES module resolver cannot read `./dep#x.js`; the source beside the link's
@@ -2142,9 +2172,8 @@ describe.skipIf(!LOWERS)("a TypeScript file in a CommonJS package", () => {
     },
   );
 
-  // Windows lets only elevated processes create file symlinks. Hooks on their own thread
-  // resolve the target again, by its own name, and find `real.ts`.
-  test.skipIf(process.platform === "win32" || !SYNC_HOOKS)(
+  // Windows lets only elevated processes create file symlinks.
+  test.skipIf(process.platform === "win32")(
     "keeps a package `imports` target that is a symlink when no source is beside it",
     () => {
       // The ES module resolver tries sources beside `dep.js` only, then follows the link.
@@ -2329,9 +2358,8 @@ describe.skipIf(!LOWERS)("a TypeScript file in a CommonJS package", () => {
     expect(run(root, "./main.cts")).toMatch(/^code: MODULE_NOT_FOUND$/m);
   });
 
-  // Windows reads `\` as a separator, as the ES module resolver does everywhere. Hooks on
-  // their own thread load a TypeScript file by URL, where Node.js rejects `%5C`.
-  test.skipIf(process.platform === "win32" || !SYNC_HOOKS)(
+  // Windows reads `\` as a separator, as the ES module resolver does everywhere.
+  test.skipIf(process.platform === "win32")(
     "keeps `\\` in a require()'s file name, as Node.js does outside Windows",
     () => {
       const root = fixture({
@@ -2672,9 +2700,7 @@ describe.skipIf(!LOWERS)("a TypeScript file in a CommonJS package", () => {
     expect(run(root, "./main.ts")).toContain("last: function 4999\n");
   });
 
-  // With `module.register()`, a `module.registerHooks()` hook does not see this `require()`,
-  // and neither did the ES module oxc-node ran: both take the default branch.
-  test.skipIf(!SYNC_HOOKS)("maps a request with the conditions a resolve hook passes on", () => {
+  test("maps a request with the conditions a resolve hook passes on", () => {
     // Node.js maps `#dep` to `dev.js` with the hook's `development` condition; the ES
     // module resolver maps it the same way, not to the default branch's `prod.ts`.
     const root = fixture({

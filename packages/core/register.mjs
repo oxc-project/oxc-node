@@ -8,6 +8,7 @@ import * as workerThreads from "node:worker_threads";
 import { addHook } from "pirates";
 
 import { createResolveFilename } from "./cjs-resolve.mjs";
+import { installCompiledFile } from "./compiled-file.mjs";
 import {
   OxcTransformer,
   createResolve,
@@ -469,6 +470,7 @@ function canRegisterSyncHooks() {
  * Registers the hooks on the thread of `module.register()`.
  */
 function registerOnHookThread() {
+  installCompiledFile();
   // The hook thread has its own loader context, both natively and under WASI.
   // Freeze the effective settings here so a later setter cannot make CommonJS
   // and ESM use different configs. Send explicit discovery too: the hook thread's
