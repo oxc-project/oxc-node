@@ -8,7 +8,7 @@ import * as workerThreads from "node:worker_threads";
 import { addHook } from "pirates";
 
 import { createResolveFilename } from "./cjs-resolve.mjs";
-import { installCompiledFile } from "./compiled-file.mjs";
+import { adaptHooks, adaptRegister, isComplete, keepPath } from "./compiled-file.mjs";
 import {
   OxcTransformer,
   createResolve,
@@ -213,6 +213,9 @@ const earlierCjsHandler = Module._extensions[".cjs"];
 
 addHook(
   (code, filename) => {
+    if (isComplete(code)) {
+      return code;
+    }
     let output;
     try {
       output = transformer.transformForRequire(filename, code);
@@ -466,11 +469,14 @@ function canRegisterSyncHooks() {
   return major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
 }
 
+// `OXC_ASYNC_HOOKS` keeps the `require()` that Node.js gives a compiled file where it has none of
+// the defects that `compiled-file.mjs` names.
+const usesLoader = !canRegisterSyncHooks();
+
 /**
  * Registers the hooks on the thread of `module.register()`.
  */
 function registerOnHookThread() {
-  installCompiledFile();
   // The hook thread has its own loader context, both natively and under WASI.
   // Freeze the effective settings here so a later setter cannot make CommonJS
   // and ESM use different configs. Send explicit discovery too: the hook thread's
@@ -484,6 +490,7 @@ function registerOnHookThread() {
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
       importGlob: getImportGlob(),
+      usesLoader,
       watchPort,
     },
     transferList: watchPort ? [watchPort] : [],
@@ -528,4 +535,15 @@ if (workerThreads.isInternalThread) {
   syncBuiltinESMExports();
 } else {
   registerOnHookThread();
+  if (usesLoader) {
+    Module._resolveFilename = keepPath(Module._resolveFilename);
+    // The hooks that the program registers must not get the format that `compiled-file.mjs`
+    // gives a compiled file. A program that read these functions earlier calls those of Node.js,
+    // and its hooks get that format.
+    Module.register = adaptRegister(register);
+    if (registerHooks) {
+      Module.registerHooks = (hooks) => registerHooks(adaptHooks(hooks));
+    }
+    syncBuiltinESMExports();
+  }
 }

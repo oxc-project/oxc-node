@@ -1,89 +1,268 @@
-import { createRequire, Module } from "node:module";
+import { realpathSync } from "node:fs";
+import { Module, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
-import { types } from "node:util";
 
-// The key that `ORDINARY_REQUIRE` in `src/lib.rs` reads.
-const COMPILED_FILE = Symbol.for("@oxc-node/core:compiledFile");
+// Node.js runs the CommonJS source of an asynchronous `load` hook outside its CommonJS loader,
+// with a `require()` that has defects until 24.18 and 26.2: it runs the TypeScript text on the
+// disk (nodejs/node#62920), until 24.12 and 25.2 it cannot link an ES module that has imports
+// (nodejs/node#60380), and it fails for a JSON file that the CommonJS loader read first.
+//
+// Node.js uses this format for the CommonJS files that an ES module imports when a file requires
+// that module. It reads the named exports from the source of the hook, and its CommonJS loader runs
+// that source, as later releases do. The hooks of the program do not know the format, so they get
+// "commonjs".
+const RUN_BY_LOADER = "commonjs-sync";
+
+// `COMPILED_BY_LOAD_HOOK` in `src/lib.rs`.
+const COMPILED = "\n// Compiled by @oxc-node/core";
+
+// The end of a source with that format, which the CommonJS loader gives to the `require()` hook. A
+// hook of the program can have removed `COMPILED`.
+const COMPLETE = "\n// Ready to run: @oxc-node/core";
+
+// Registered in place of each hook module of the program, with the URL of that module.
+const ADAPTER = new URL("./hook-adapter.mjs", import.meta.url).href;
+
+// The end of the parent URL in the request for a hook module.
+const REGISTERS = "#@oxc-node/core:register";
 
 /**
- * Installs the functions that a file calls first and last when the `load` hook compiled it to
- * CommonJS and the hooks run on the thread of `module.register()`. A loader calls this on each
- * thread that runs such files. On the thread of the program, it also has to compile the files that
- * `require()` loads. Without this, a file keeps the `require()` of Node.js, which gets those files
- * from the hooks.
+ * Whether a hook returned this code to run as it is.
+ *
+ * @param {string} code
+ * @returns {boolean}
  */
-export function installCompiledFile() {
-  // Read before a program can replace it.
-  const { _compile: compile } = Module.prototype;
-  const warningPrototype = readWarningPrototype();
-
-  /**
-   * Gives the file the ordinary `require()`, which Node.js makes for each code that a module
-   * compiles.
-   *
-   * Node.js marks a file that its ES module loader runs, and the CommonJS loader runs a file with
-   * the mark again. Without the mark, it gives the `exports` of the file so far.
-   *
-   * @param {any} module
-   * @returns {{ require: NodeJS.Require } | undefined}
-   */
-  function start(module) {
-    const mark = findMark(module);
-    if (mark && module[mark]) {
-      module[mark] = null;
-    }
-    return compile.call(module, "return { require };", "");
-  }
-
-  /**
-   * Does what Node.js does after a file that the CommonJS loader ran, also when the file threw:
-   * the next request has to run it again.
-   *
-   * @param {any} module
-   */
-  function end(module) {
-    const mark = findMark(module);
-    if (mark && module[mark] === null) {
-      module[mark] = true;
-    }
-    // Not `module.exports`: a file can put a getter or a proxy there, which must not run yet.
-    const exports = Object.getOwnPropertyDescriptor(module, "exports")?.value;
-    if (
-      exports != null &&
-      !types.isProxy(exports) &&
-      Object.getPrototypeOf(exports) === warningPrototype
-    ) {
-      Reflect.setPrototypeOf(exports, Object.prototype);
-    }
-  }
-
-  Object.defineProperty(Module, COMPILED_FILE, { configurable: true, value: { start, end } });
+export function isComplete(code) {
+  return code.endsWith(COMPLETE);
 }
 
-/** @param {any} module */
-function findMark(module) {
-  return Object.getOwnPropertySymbols(module).find(
-    (key) => key.description === "kIsCachedByESMLoader",
+/**
+ * @template {{ format?: string | null, source?: unknown }} Result
+ * @param {string} url
+ * @param {Result} result
+ * @returns {Result}
+ */
+function runByLoader(url, result) {
+  const { format, source } = result;
+  if (format !== "commonjs" || source == null || !hasPath(url)) {
+    return result;
+  }
+  const code =
+    typeof source === "string"
+      ? source
+      : new TextDecoder().decode(/** @type {Uint8Array} */ (source));
+  return { ...result, format: RUN_BY_LOADER, source: isComplete(code) ? code : code + COMPLETE };
+}
+
+/**
+ * @param {string} url
+ * @returns {boolean}
+ */
+function hasPath(url) {
+  try {
+    return url.startsWith("file:") && fileURLToPath(url) !== "";
+  } catch {
+    // A host in the URL, for example.
+    return false;
+  }
+}
+
+/**
+ * Has the CommonJS loader keep the path of a file that it runs for an ES module. It resolves that
+ * path again, and for a symbolic link, or a file that is not on the disk, it would not find the
+ * module. Such a path is from a `resolve` hook or from `--preserve-symlinks-main`.
+ *
+ * @template {(request: string, parent: any, ...rest: any[]) => string} ResolveFilename
+ * @param {ResolveFilename} resolveFilename Node.js' `Module._resolveFilename`
+ * @returns {ResolveFilename}
+ */
+export function keepPath(resolveFilename) {
+  return /** @type {ResolveFilename} */ (
+    function (request, parent, ...rest) {
+      const find = () => Reflect.apply(resolveFilename, this, [request, parent, ...rest]);
+      if (parent != null || Module._cache[request]?.loaded !== false) {
+        return find();
+      }
+      try {
+        const path = find();
+        // Another path is from a patch of the program.
+        return path === realpathSync(request) ? request : path;
+      } catch {
+        return request;
+      }
+    }
   );
 }
 
 /**
- * The prototype that Node.js gives to the `exports` of a running file when another file requires
- * it: a proxy that warns about each name that is not there yet.
+ * The requests that `withLoader` handles, and whether this package compiled the file. Node.js
+ * gives all hooks of a request the same `context`.
+ *
+ * @type {WeakMap<object, boolean>}
  */
-function readWarningPrototype() {
-  const require = createRequire(import.meta.url);
-  const filename = require.resolve(fileURLToPath(import.meta.url));
-  const cached = Module._cache[filename];
-  // A module that is in the cache and not loaded is a running file.
-  Module._cache[filename] = new Module(filename);
-  try {
-    return Object.getPrototypeOf(require(filename));
-  } finally {
-    if (cached) {
-      Module._cache[filename] = cached;
-    } else {
-      delete Module._cache[filename];
+const requests = new WeakMap();
+
+/**
+ * Has the CommonJS loader run the files that the `load` hook of this package compiles. The outermost
+ * hook that this function returned changes the format, so the hooks that it calls get "commonjs".
+ *
+ * @param {import('node:module').LoadHook} load
+ * @returns {import('node:module').LoadHook}
+ */
+export function withLoader(load) {
+  return async (url, context, nextLoad) => {
+    if (url.startsWith(ADAPTER)) {
+      return nextLoad(url, context);
     }
+    const outermost = !requests.has(context);
+    if (outermost) {
+      requests.set(context, false);
+    }
+    try {
+      const result = await load(url, context, nextLoad);
+      const source = result?.source;
+      if (typeof source === "string" && source.endsWith(COMPILED)) {
+        requests.set(context, true);
+      }
+      return outermost && result && requests.get(context) ? runByLoader(url, result) : result;
+    } finally {
+      if (outermost) {
+        requests.delete(context);
+      }
+    }
+  };
+}
+
+/**
+ * The function to use in place of `module.register()`. Node.js then registers `hook-adapter.mjs`,
+ * which wraps the hooks of the module that the program names.
+ *
+ * @param {typeof import('node:module').register} register
+ * @returns {typeof import('node:module').register}
+ */
+export function adaptRegister(register) {
+  return (specifier, parentURL, options) => {
+    if (parentURL != null && typeof parentURL === "object" && !(parentURL instanceof URL)) {
+      options = parentURL;
+      parentURL = options.parentURL;
+    }
+    return register(specifier, `${parentURL ?? "data:"}${REGISTERS}`, options);
+  };
+}
+
+/**
+ * What the `resolve` hooks returned for each hook module of the program.
+ *
+ * @type {Map<string, import('node:module').ResolveFnOutput>}
+ */
+const hookModules = new Map();
+
+/**
+ * Has `resolve` find the hook modules that `adaptRegister` asks for. The outermost hook is always
+ * one that this function returned, so no hook of the program gets a request for `hook-adapter.mjs`.
+ *
+ * @param {import('node:module').ResolveHook} resolve
+ * @returns {import('node:module').ResolveHook}
+ */
+export function adaptResolve(resolve) {
+  return (specifier, context, nextResolve) => {
+    const { parentURL } = context;
+    if (parentURL?.endsWith(REGISTERS)) {
+      return resolveHookModule(resolve, specifier, context, nextResolve);
+    }
+    if (parentURL?.startsWith(ADAPTER)) {
+      const found = hookModules.get(specifier);
+      return found ? { ...found, shortCircuit: true } : nextResolve(specifier, context);
+    }
+    return resolve(specifier, context, nextResolve);
+  };
+}
+
+/**
+ * @param {import('node:module').ResolveHook} resolve
+ * @param {Parameters<import('node:module').ResolveHook>} request
+ */
+async function resolveHookModule(resolve, ...[specifier, context, nextResolve]) {
+  // A hook can call `nextResolve` without a context, and the next hook then gets this object.
+  context.parentURL = context.parentURL?.slice(0, -REGISTERS.length);
+  const found = await resolve(specifier, context, nextResolve);
+  if (typeof found?.url !== "string") {
+    return found;
   }
+  hookModules.set(found.url, found);
+  return {
+    ...found,
+    url: `${ADAPTER}?hook=${encodeURIComponent(found.url)}`,
+    format: "module",
+  };
+}
+
+/**
+ * Hides the format from a synchronous `load` hook of the program.
+ *
+ * @param {import('node:module').LoadHookSync} load
+ * @returns {import('node:module').LoadHookSync}
+ */
+function hideFormat(load) {
+  return (url, context, nextLoad) => {
+    let hidden = false;
+    const result = load(url, context, (...args) => {
+      const loaded = nextLoad(...args);
+      if (loaded?.format !== RUN_BY_LOADER) {
+        return loaded;
+      }
+      hidden = true;
+      return { ...loaded, format: "commonjs" };
+    });
+    return hidden && result ? runByLoader(url, result) : result;
+  };
+}
+
+/**
+ * Node.js 24.8 to 24.13 and 25.0 to 25.6 give the path of a file to the `resolve` hooks again when
+ * the CommonJS loader runs the file for an ES module. A hook of the program must not get the path
+ * that it returned.
+ *
+ * @param {import('node:module').ResolveHookSync} resolve
+ * @returns {import('node:module').ResolveHookSync}
+ */
+function resolveOnce(resolve) {
+  return (specifier, context, nextResolve) =>
+    context.parentURL === undefined && Module._cache[specifier]?.loaded === false
+      ? nextResolve(specifier, context)
+      : resolve(specifier, context, nextResolve);
+}
+
+/**
+ * The hooks to give to `module.registerHooks()` in place of these hooks of the program.
+ *
+ * @param {import('node:module').RegisterHooksOptions} hooks
+ * @returns {import('node:module').RegisterHooksOptions}
+ */
+export function adaptHooks({ load, resolve }) {
+  return {
+    load: typeof load === "function" ? hideFormat(load) : load,
+    resolve: typeof resolve === "function" ? resolveOnce(resolve) : resolve,
+  };
+}
+
+let installed = false;
+
+/**
+ * The thread of `module.register()` loads the hook modules of the program, and these can register
+ * more hooks. It has no `require()` hook, and Node.js would strip the types of a compiled file.
+ */
+export function installOnHookThread() {
+  if (installed) {
+    return;
+  }
+  installed = true;
+  Module._resolveFilename = keepPath(Module._resolveFilename);
+  Module.register = adaptRegister(Module.register);
+  syncBuiltinESMExports();
+  const { _compile } = Module.prototype;
+  // A `--require` preload, which Node.js runs on this thread too, can have frozen the prototype.
+  Reflect.set(Module.prototype, "_compile", function (code, path, format) {
+    return Reflect.apply(_compile, this, [code, path, isComplete(code) ? "commonjs" : format]);
+  });
 }
