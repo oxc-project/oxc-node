@@ -888,6 +888,7 @@ dependencies = [
  "oxc_resolver",
  "oxc_sourcemap",
  "phf",
+ "rustc-hash",
  "serde_json",
  "simdutf8",
  "tracing",

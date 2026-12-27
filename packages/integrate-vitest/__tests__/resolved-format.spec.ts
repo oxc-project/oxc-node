@@ -400,3 +400,55 @@ describe("tsconfig node* module settings leave the format to the package (issue 
     expect(run(root, "./entry.ts")).toContain("entry.ts: module undefined undefined");
   });
 });
+
+describe("a symbolic link to a file of another package", () => {
+  const RUNS_AS = {
+    commonjs: "linked: commonjs function object",
+    module: "linked: module undefined undefined",
+  };
+  const linked = (project: keyof typeof RUNS_AS, target: keyof typeof RUNS_AS, file: string) =>
+    fixture({
+      "package.json": JSON.stringify({ private: true, type: project }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } }),
+      "other/package.json": JSON.stringify({ private: true, type: target }),
+      [`other/src/${file}`]: `${probe("linked")}\n`,
+      "relative.mts": `await import("./${file}");\n`,
+      "directory.mts": `await import("./linked/${file}");\n`,
+      "alias.mts": `await import("@/${file}");\n`,
+    });
+
+  describe.each([
+    ["module", "commonjs"],
+    ["commonjs", "module"],
+  ] as const)("from a type:%s project to a type:%s package", (project, target) => {
+    // Windows needs a privilege to create a link to a file.
+    test
+      .skipIf(process.platform === "win32")
+      .each(["dep.js", "dep.ts", "dep.tsx", "dep.jsx", "dep"])(
+      "%s runs as its own package says",
+      (file) => {
+        const root = linked(project, target, file);
+        symlinkSync(join("other", "src", file), join(root, file));
+        for (const entry of ["./relative.mts", "./alias.mts", `./${file}`]) {
+          expect.soft(run(root, entry), entry).toContain(RUNS_AS[target]);
+        }
+      },
+    );
+
+    test.each(["dep.js", "dep.ts", "dep.tsx"])("%s in a linked directory does too", (file) => {
+      const root = linked(project, target, file);
+      // `junction` is the only link type that Windows allows without a privilege.
+      const type = process.platform === "win32" ? "junction" : "dir";
+      symlinkSync(join(root, "other", "src"), join(root, "linked"), type);
+      expect(run(root, "./directory.mts")).toContain(RUNS_AS[target]);
+    });
+  });
+
+  // It keeps the path of the link, and with it the package.
+  test.skipIf(process.platform === "win32")("`--preserve-symlinks` keeps the package", () => {
+    const root = linked("module", "commonjs", "dep.js");
+    symlinkSync(join("other", "src", "dep.js"), join(root, "dep.js"));
+    const env = { NODE_OPTIONS: "--preserve-symlinks" };
+    expect(run(root, "./relative.mts", env)).toContain(RUNS_AS.module);
+  });
+});
