@@ -8,7 +8,7 @@ import { afterAll, describe, expect, test } from "vitest";
 /**
  * `import.meta.glob`, expanded by the transform as Vite expands it, once
  * `OXC_IMPORT_GLOB` turns it on. Each case runs a script under the register
- * hooks: the in-thread hooks on Node.js 24.18 and 26.2 or later, the `module.register()`
+ * hooks: the in-thread hooks on the releases that `SYNC_HOOKS` names, the `module.register()`
  * thread on the other releases, and the `pirates` hook for `require()`.
  */
 const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.meta.url)));

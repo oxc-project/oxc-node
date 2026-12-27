@@ -5,7 +5,6 @@ import {
   installRequire,
   registerInThread,
   registerOffThread,
-  runsCommonJsSource,
 } from "./loader.mjs";
 import { installSignalAck } from "./signal-ack.mjs";
 
@@ -48,25 +47,29 @@ installRequire(loader);
  * Whether `module.registerHooks()` can be relied on for everything this loader does.
  *
  * `registerHooks` itself landed in v22.15.0 and v23.5.0, but two defects kept it from
- * being a drop-in replacement for far longer, both verified against release binaries:
+ * being a drop-in replacement for longer:
  *
  * - Until https://github.com/nodejs/node/pull/59011 a synchronous resolve hook had its
  *   `conditions` overridden, which breaks CommonJS named-export detection for a package
  *   imported from ESM: `import { jsx } from 'react/jsx-runtime'` fails with "does not
- *   provide an export named 'jsx'". Fixed in v24.5.0, backported to v22.19.0, and never
- *   backported to the end-of-life 23.x line.
- * - The one that `runsCommonJsSource()` names. The `load` hook only defers a CommonJS
- *   result when its source is the file itself. When another hook, or a fileless URL,
- *   supplies the source, it is transformed and returned, so this defect can still reach
- *   it. The releases with the fix are therefore the floor: there the synchronous hooks are
- *   complete regardless of what a hook returns.
+ *   provide an export named 'jsx'". Fixed in v24.5.0 and v22.19.0.
+ * - Until https://github.com/nodejs/node/pull/59929 a synchronous load hook could not
+ *   return a null source for a CommonJS file, which leaves the file to the CommonJS
+ *   loader. Fixed in v24.11.1 and v22.22.3.
+ *
+ * The defect that `runsCommonJsSource()` names is in more releases, but `loader.mjs` has the
+ * CommonJS loader run the files that it compiles there.
  *
  * Every other release keeps `module.register()`, deprecation warning included.
  *
+ * @param {string} [version]
  * @returns {boolean}
  */
-function canRegisterSyncHooks() {
-  return typeof NodeModule.registerHooks === "function" && runsCommonJsSource();
+function canRegisterSyncHooks(version = process.versions.node) {
+  const [major, minor, patch] = version.split(".", 3).map((part) => Number.parseInt(part, 10));
+  const since = (fixedMinor, fixedPatch) =>
+    minor > fixedMinor || (minor === fixedMinor && patch >= fixedPatch);
+  return major >= 26 || (major === 24 && since(11, 1)) || (major === 22 && since(22, 3));
 }
 
 // The values that turn `OXC_TRANSFORM_ALL` off do the same here.

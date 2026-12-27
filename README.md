@@ -457,9 +457,9 @@ extension rewriting.
 
 ### Module hooks
 
-`@oxc-node/core/register` uses the synchronous `module.registerHooks()` on Node.js 24.18
-and later 24.x releases, and from 26.2. Other releases run the hooks on the thread of
-`module.register()`.
+`@oxc-node/core/register` uses the synchronous `module.registerHooks()` on Node.js 22.22.3
+and later 22.x releases, 24.11.1 and later 24.x releases, and from 26.0. Other releases run
+the hooks on the thread of `module.register()`.
 
 When your program calls `module.register()`, oxc-node first moves its own hooks to that
 thread. Your hook then gets each specifier as the program wrote it, and can be a
@@ -609,9 +609,9 @@ Node.js cannot `require()` an ES module that an `import()` still loads. It fails
 `ERR_REQUIRE_ESM_RACE_CONDITION`, or with `ERR_INTERNAL_ASSERTION` in old releases. This can
 occur when a program imports files in parallel and a compiled one shares an ES module
 with the others, for example `Promise.all()` over the routes of
-[`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 24.18
-and later 24.x releases, and from 26.2, you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks)
-instead. Node.js 26.14 loads most ES modules synchronously
+[`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 22.x, on
+24.18 and later 24.x releases, and from 26.2, you can set
+[`OXC_ASYNC_HOOKS=1`](#module-hooks) instead. Node.js 26.14 loads most ES modules synchronously
 ([nodejs/node#62530](https://github.com/nodejs/node/pull/62530)), so this is rare there.
 
 On Node.js before 24.18, 25.x, 26.0 and 26.1, the hooks that your program registers with
