@@ -108,6 +108,9 @@
     };
   };
 
+  // Throws the `RangeError` of a full call stack now, and not from code that undoes a change.
+  const needStack = (calls) => calls > 0 && needStack(calls - 1);
+
   // The functions on the call stack. `util.getCallSites()` gives no more than 200, and then
   // `Error` gives all of them. This does not call an accessor that the program put there.
   const getFrames = () => {
@@ -115,6 +118,7 @@
     if (sites.length < 200) {
       return sites;
     }
+    needStack(100);
     const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
     const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
     const define = (name, descriptor) =>
@@ -137,7 +141,7 @@
         return frames;
       }
     } catch {
-      // The program froze `Error`, or the call stack is almost full.
+      // The program froze `Error`.
     } finally {
       define("stackTraceLimit", limit);
       define("prepareStackTrace", prepare);
@@ -226,6 +230,7 @@
       }
       sharesJson = true;
       Module._extensions[".json"] = function (file, path) {
+        needStack(100);
         Reflect.apply(read, this, arguments);
         const cache = Module._cache;
         const entry = Object.getOwnPropertyDescriptor(cache, path);
