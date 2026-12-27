@@ -30,12 +30,13 @@ type Callback = Box<dyn Fn(napi_value) -> napi_value>;
 pub enum Value {
     Undefined,
     Null,
+    Boolean(bool),
     String(String),
     /// A `Buffer`.
     Bytes(Rc<[u8]>),
     Array(Vec<napi_value>),
     Object(Vec<(String, napi_value)>),
-    /// Called with its first argument.
+    /// Called with its first argument, or with a null pointer.
     Function(Callback),
 }
 
@@ -74,10 +75,22 @@ pub fn object<const N: usize>(properties: [(&str, napi_value); N]) -> napi_value
 
 /// The JavaScript environment: `process`, with no variable that oxc-node reads.
 pub fn env() -> Env {
-    let process = object([("env", object([])), ("execArgv", value(Value::Array(Vec::new())))]);
+    let process = object([
+        ("env", object([])),
+        ("execArgv", value(Value::Array(Vec::new()))),
+        ("getBuiltinModule", value(Value::Function(Box::new(builtin_module)))),
+    ]);
     let global = object([("process", process)]);
     // Only the functions here read this pointer: see `napi_get_global`.
     Env::from_raw(global.cast())
+}
+
+/// `node:worker_threads` of the main thread, and `node:inspector` without a debugger.
+fn builtin_module(_name: napi_value) -> napi_value {
+    object([
+        ("isMainThread", value(Value::Boolean(true))),
+        ("url", value(Value::Function(Box::new(|_| value(Value::Undefined))))),
+    ])
 }
 
 /// `callback` as the JavaScript function a hook is given to call the next one.
@@ -168,11 +181,19 @@ node_api! {
         let kind = match unsafe { get(handle) } {
             Value::Undefined => ValueType::napi_undefined,
             Value::Null => ValueType::napi_null,
+            Value::Boolean(_) => ValueType::napi_boolean,
             Value::String(_) => ValueType::napi_string,
             Value::Bytes(_) | Value::Array(_) | Value::Object(_) => ValueType::napi_object,
             Value::Function(_) => ValueType::napi_function,
         };
         unsafe { put(result, kind) }
+    }
+
+    fn napi_get_value_bool(handle: napi_value, result: *mut bool) {
+        let Value::Boolean(boolean) = (unsafe { get(handle) }) else {
+            return Status::napi_boolean_expected;
+        };
+        unsafe { put(result, *boolean) }
     }
 
     fn napi_create_string_utf8(from: *const c_char, length: isize, result: *mut napi_value) {
@@ -276,11 +297,11 @@ node_api! {
         arguments: *const napi_value,
         result: *mut napi_value,
     ) {
-        assert!(count > 0, "a hook calls the next one with a specifier or a URL");
         let Value::Function(callback) = (unsafe { get(function) }) else {
             return Status::napi_function_expected;
         };
-        unsafe { put(result, callback(*arguments)) }
+        let argument = if count > 0 { unsafe { *arguments } } else { ptr::null_mut() };
+        unsafe { put(result, callback(argument)) }
     }
 
     fn napi_is_promise(_handle: napi_value, result: *mut bool) {
@@ -372,7 +393,6 @@ not_needed! {
     napi_get_value_int32
     napi_get_value_uint32
     napi_get_value_int64
-    napi_get_value_bool
     napi_get_value_string_latin1
     napi_get_value_string_utf16
     napi_coerce_to_bool

@@ -989,7 +989,7 @@ struct LoaderContext {
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
     /// Whether the maps that the loader adds to its code carry the source of the file, by
-    /// [`maps_are_inspected`]. Unset for an embedder without a JavaScript invocation.
+    /// [`settle_maps_with_source`]. Unset for an embedder without a JavaScript invocation.
     maps_with_source: OnceLock<bool>,
 }
 
@@ -1313,6 +1313,8 @@ pub fn freeze_tsconfig(cwd: String) -> FrozenTsconfig {
 /// config or emit diagnostics; it prevents later changes to the selected config.
 pub fn freeze_tsconfig_js(env: Env, cwd: String) -> Result<FrozenTsconfig> {
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    // The thread of the asynchronous loader is a worker, which follows this one.
+    settle_maps_with_source(&env);
     Ok(freeze_tsconfig(cwd))
 }
 
@@ -1639,34 +1641,31 @@ fn preserve_symlinks(env: &Env) -> PreserveSymlinks {
     })
 }
 
-/// Whether something may read the source of a file from its source map: a debugger, or a coverage
-/// tool.
-fn maps_are_inspected(
-    coverage: Option<&str>,
-    node_options: Option<&str>,
-    exec_argv: &[String],
-) -> bool {
-    let node_options = node_options.map(split_node_options).unwrap_or_default();
-    coverage.is_some_and(|directory| !directory.is_empty())
-        || node_options.iter().chain(exec_argv).any(|arg| {
-            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-            matches!(
-                name.replace('_', "-").as_str(),
-                "--inspect" | "--inspect-brk" | "--inspect-brk-node" | "--inspect-wait"
-            )
-        })
-}
-
-/// Settles [`LoaderContext::maps_with_source`] for this thread. In doubt, the maps have it.
+/// Settles [`LoaderContext::maps_with_source`] for this thread: whether something may read the
+/// source of a file from its source map, a debugger or a coverage tool. In doubt, the maps have it.
+///
+/// A debugger attaches to the workers of a process too, but the inspector of a worker does not
+/// tell. So a worker follows the main thread, and its maps have the source when the loader does
+/// not run there.
 fn settle_maps_with_source(env: &Env) {
+    static MAIN_THREAD: OnceLock<bool> = OnceLock::new();
     loader_context().maps_with_source.get_or_init(|| {
         let read = || -> Result<bool> {
             let process: Object = env.get_global()?.get_named_property("process")?;
-            let exec_argv: Vec<String> = process.get_named_property("execArgv")?;
             let process_env: Object = process.get_named_property("env")?;
             let coverage: Option<String> = process_env.get_named_property("NODE_V8_COVERAGE")?;
-            let node_options: Option<String> = process_env.get_named_property("NODE_OPTIONS")?;
-            Ok(maps_are_inspected(coverage.as_deref(), node_options.as_deref(), &exec_argv))
+            if coverage.is_some_and(|directory| !directory.is_empty()) {
+                return Ok(true);
+            }
+            let builtin: Function<&str, Object> = process.get_named_property("getBuiltinModule")?;
+            if !builtin.call("node:worker_threads")?.get_named_property("isMainThread")? {
+                return Ok(MAIN_THREAD.get().copied().unwrap_or(true));
+            }
+            // The inspector has a URL once it is active, however it was started.
+            let inspector = builtin.call("node:inspector")?;
+            let url: Function<(), Option<String>> = inspector.get_named_property("url")?;
+            let active = url.call(())?.is_some();
+            Ok(*MAIN_THREAD.get_or_init(|| active))
         };
         read().unwrap_or(true)
     });
@@ -7133,22 +7132,6 @@ mod tests {
             split_node_options(r#" --a  "b c" --d="e \" f" "#),
             ["--a", "b c", r#"--d=e " f"#]
         );
-    }
-
-    #[test]
-    fn maps_are_inspected_by_a_debugger_and_by_coverage() {
-        let inspected = |coverage: Option<&str>, options: Option<&str>, argv: &[&str]| {
-            let argv = argv.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
-            maps_are_inspected(coverage, options, &argv)
-        };
-        assert!(!inspected(None, None, &["--enable-source-maps", "--import", "x"]));
-        // Coverage is off with an empty directory, and a port alone starts no inspector.
-        assert!(!inspected(Some(""), None, &["--inspect-port=0"]));
-        assert!(inspected(Some("coverage"), None, &[]));
-        assert!(inspected(None, Some("--import x --inspect"), &[]));
-        for flag in ["--inspect", "--inspect=0", "--inspect-brk", "--inspect_wait"] {
-            assert!(inspected(None, None, &[flag]), "{flag}");
-        }
     }
 
     #[test]
