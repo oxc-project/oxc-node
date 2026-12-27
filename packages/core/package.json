@@ -25,6 +25,7 @@
     "importer.mjs",
     "index.d.ts",
     "index.js",
+    "linking-require.mjs",
     "register.mjs",
     "signal-ack.d.mts",
     "signal-ack.mjs",

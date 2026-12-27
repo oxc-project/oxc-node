@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import * as NodeModule from "node:module";
 import { pathToFileURL } from "node:url";
 import util from "node:util";
-import { runInThisContext } from "node:vm";
 import { isMainThread } from "node:worker_threads";
 
 import { addHook } from "pirates";
@@ -15,7 +14,6 @@ import {
   freezeTsconfig,
   freezeTransformDeps,
   getImportGlob,
-  getLinkingRequire,
   initTracing,
   load as oxcLoad,
   takeWatchDependencies,
@@ -23,6 +21,7 @@ import {
   transformsDep,
   tsconfigPathCandidates,
 } from "./index.js";
+import { installLinkingRequire } from "./linking-require.mjs";
 import { installSignalAck } from "./signal-ack.mjs";
 import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
 
@@ -449,19 +448,10 @@ if (canRegisterSyncHooks()) {
   // environment can be an older snapshot than the registering worker's.
   // That thread has no `process.send`, so its watch reports use `watchPort`.
   const watchPort = watch ? createRelay(watch, takeWatchDependencies, takeWatchGlobs) : undefined;
-  // A file that the hooks compile to CommonJS calls this on this thread, with its `require()`.
-  const linkingRequire = getLinkingRequire();
-  if (linkingRequire) {
-    runInThisContext(linkingRequire, { filename: "@oxc-node/core/linking_require.js" })(
-      Module,
-      (id) => process.getBuiltinModule(id),
-    );
-  }
   register("@oxc-node/core/esm", {
     parentURL: import.meta.url,
     data: {
-      // Not there if the program made `Module` read-only.
-      linkingRequire: "__oxcNodeRequire" in Module,
+      linkingRequire: installLinkingRequire(),
       tsconfig: freezeTsconfig(process.cwd()),
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.

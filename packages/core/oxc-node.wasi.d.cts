@@ -84,10 +84,10 @@ export declare function freezeTransformDeps(): string;
 export declare function getImportGlob(): boolean;
 
 /**
- * The script of a function that `register.mjs` calls with `Module` and
- * `process.getBuiltinModule`, on the thread that runs the program: it wraps the `require()`
- * that this version of Node.js gives a file compiled to CommonJS. Nothing where Node.js needs
- * no such function. The thread that compiles the files then needs [`set_linking_require`].
+ * The script of a function that takes `Module` and a function that gives a built-in module by
+ * its `node:` name. A thread that runs files compiled to CommonJS calls it once: it wraps the
+ * `require()` that this version of Node.js gives such a file. Nothing where Node.js needs no
+ * such function. The thread that compiles the files then needs [`set_linking_require`].
  */
 export declare function getLinkingRequire(): string | null;
 
@@ -213,7 +213,7 @@ export declare function setTransformDeps(mode?: string | undefined | null): void
 export declare function setImportGlob(enabled: boolean): void;
 
 /**
- * Whether the thread that runs the files that this one compiles has what
+ * Whether each thread that runs a file that this one compiles has what
  * [`get_linking_require`] gives. Without it, each file carries the script.
  */
 export declare function setLinkingRequire(installed: boolean): void;

@@ -37,10 +37,14 @@ const LOWERS =
       ? MINOR >= 8
       : MAJOR >= 25;
 
-// The releases where a compiled file starts with `src/linking_require.js`.
+// The releases where `src/linking_require.js` changes the `require()` of a compiled file.
 const WRAPS_REQUIRE =
   LOWERS &&
   (MAJOR < 24 || (MAJOR === 24 && MINOR < 18) || MAJOR === 25 || (MAJOR === 26 && MINOR < 2));
+
+// The releases where the thread of the hooks of `module.register()` can `require()` a module.
+const REGISTERS_COMMONJS_HOOKS =
+  !SYNC_HOOKS && ((MAJOR === 24 && MINOR >= 12) || (MAJOR === 25 && MINOR >= 2) || MAJOR > 25);
 
 function fixture(
   files: Record<string, string>,
@@ -721,6 +725,79 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts")).toContain("same: data true true\n");
   });
 
+  // Elsewhere, Node.js 24 cannot load the file in `main.ts`.
+  test.skipIf(!WRAPS_REQUIRE).each([
+    ["a file that is read again", "delete require.cache[file];\nrequire(file);\n"],
+    ["a mock", "require.cache[file]!.exports = { value: 2 };\n"],
+  ])("reads the new value of a JSON file after %s", (_, change) => {
+    const root = fixture({
+      "data.json": '{ "value": 1 }\n',
+      "late.json": '{ "value": 1 }\n',
+      "typed.ts":
+        'const fs: typeof import("node:fs") = require("node:fs");\n' +
+        "exports.value = (name: string): number => require(name).value;\n" +
+        "exports.change = (name: string) => {\nconst file = require.resolve(name);\n" +
+        `fs.writeFileSync(file, '{ "value": 2 }');\n${change}};\n`,
+      "script.js": 'exports.value = () => require("./data.json").value;\n',
+      "late.mts": 'export { default } from "./late.json" with { type: "json" };\n',
+      "main.ts":
+        'import { change, value } from "./typed";\nimport * as script from "./script.js";\n' +
+        'const own = () => require("./data.json").value;\n' +
+        'const values = () => [value("./data.json"), own(), script.value()].join(" ");\n' +
+        'console.log("before:", values(), value("./late.json"));\n' +
+        'change("./data.json");\nchange("./late.json");\nconsole.log("after:", values());\n' +
+        'import("./late.mts").then((late: any) => console.log("late:", late.default.value));\n',
+    });
+    const args = ["--no-warnings"];
+    expect(run(root, "./main.ts", args)).toBe("before: 1 1 1 1\nafter: 2 2 2\nlate: 2\n");
+  });
+
+  test.skipIf(!WRAPS_REQUIRE)(
+    "reads a JSON file with a handler that the program adds later",
+    () => {
+      const root = fixture({
+        "typed.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+        "data.json": '{ "host": "$HOST" }\n',
+        "script.js": 'exports.host = require("./data.json").host;\n',
+        "main.ts":
+          'import "./typed";\nimport { createRequire } from "node:module";\n' +
+          'const load = createRequire(__filename);\nconst read = load.extensions[".json"]!;\n' +
+          'load.extensions[".json"] = (module, file) => {\n  read(module, file);\n' +
+          '  module.exports = { host: module.exports.host.replace("$HOST", "localhost") };\n};\n' +
+          'const hosts = [load("./data.json"), require("./script.js"), require("./data.json")];\n' +
+          'console.log(hosts.map(({ host }) => host).join(" "));\n',
+      });
+      const args = ["--no-warnings"];
+      expect(run(root, "./main.ts", args)).toBe("localhost localhost localhost\n");
+    },
+  );
+
+  test("reads a JSON file after a program restores `require.extensions`", () => {
+    const root = fixture({
+      "first.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+      "second.ts": 'const data: object = require("./data.json");\nmodule.exports = data;\n',
+      "data.json": '{ "value": 2 }\n',
+      "script.js": 'exports.value = require("./data.json").value;\n',
+      "main.ts":
+        'import { Module } from "node:module";\nconst extensions = (Module as any)._extensions;\n' +
+        'const saved = { ...extensions };\nconst first = require("./first");\n' +
+        "Object.assign(extensions, saved);\n" +
+        'console.log(first.value, require("./second").value, require("./script.js").value);\n',
+    });
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1 2 2\n");
+  });
+
+  test("runs a program that freezes `require.extensions`", () => {
+    const root = fixture({
+      "typed.ts": 'const data: object = require("./data.json");\nmodule.exports = data;\n',
+      "data.json": '{ "value": 1 }\n',
+      "main.ts":
+        'import { Module } from "node:module";\nObject.freeze((Module as any)._extensions);\n' +
+        'console.log(require("./typed").value);\n',
+    });
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1\n");
+  });
+
   // Prints how each file gets its `require()`: from a short call, from the script that makes
   // it, or from Node.js.
   const SHOWS_REQUIRE = (core: string) => ({
@@ -779,6 +856,36 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       "main.ts script\nlocal.ts Node.js\nreexport.ts script\nconstant.ts Node.js\n" +
         "star.ts script\nalias.ts script\nmain: require 1 1 typed\n",
     );
+  });
+
+  test("runs without `process.getBuiltinModule`", () => {
+    const root = fixture({
+      "preload.cjs": "delete process.getBuiltinModule;\n",
+      "typed.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+      "main.ts": 'import { value } from "./typed";\nconsole.log(value);\n',
+    });
+    const args = ["--no-warnings", "--require", "./preload.cjs"];
+    expect(run(root, "./main.ts", args)).toBe("1\n");
+  });
+
+  // Elsewhere, Node.js cannot `require()` a module on the thread of the hooks, or `register.mjs`
+  // does not use that thread.
+  test.skipIf(!REGISTERS_COMMONJS_HOOKS)("compiles the hooks that a program registers", () => {
+    const root = fixture({
+      "typed.ts": 'const text: string = "hello";\nmodule.exports = { text };\n',
+      "hooks.ts":
+        'import { text } from "./typed.ts";\nimport { basename } from "node:path";\n' +
+        "export const load = async (url: string, context: object, nextLoad: Function) =>\n" +
+        '  basename(url) === "virtual.txt"\n' +
+        '    ? { format: "module", source: `export default "${text}"`, shortCircuit: true }\n' +
+        "    : nextLoad(url, context);\n",
+      "virtual.txt": "",
+      "main.mts":
+        'import { register } from "node:module";\nregister("./hooks.ts", import.meta.url);\n' +
+        'const url = new URL("./virtual.txt", import.meta.url).href;\n' +
+        "console.log((await import(url)).default);\n",
+    });
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe("hello\n");
   });
 
   // Elsewhere, Node.js keeps the module job of such a file.
@@ -985,6 +1092,44 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
         "console.log(plugins.plugin === plugin, plugin);\n",
     });
     expect(run(root, "./main.mts", ["--no-warnings"])).toBe("run registry\ntrue name: undefined\n");
+  });
+
+  test("compiles a TypeScript file below a module that an ES module linked", () => {
+    const root = fixture({
+      "settings.ts": "const limit: number = 5;\nmodule.exports = { limit };\n",
+      "b.ts": 'import { limit } from "./settings";\nexport const b: string = "b" + limit;\n',
+      "a.ts": 'import { b } from "./b";\nexport const a: string = "a" + b;\n',
+      // Node.js links `b.ts` for this module, before `a.ts` requires it.
+      "main.mts": 'import { a } from "./a.ts";\nimport { b } from "./b.ts";\nconsole.log(a, b);\n',
+    });
+    expect(run(root, "./main.mts", ["--no-warnings"])).toBe("ab5 b5\n");
+  });
+
+  // The time for it depends on the number of functions on the call stack.
+  test("reads the call stack only for a request that can run a file", () => {
+    const root = fixture({
+      "preload.cjs":
+        'const util = require("node:util");\nconst { getCallSites } = util;\nlet count = 0;\n' +
+        "util.getCallSites = (...args) => { count += 1; return getCallSites(...args); };\n" +
+        "globalThis.readCount = () => { const before = count; count = 0; return before; };\n",
+      "typed.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+      "compiled.ts": "export const value: number = 2;\n",
+      "data.json": '{ "value": 3 }',
+      "linked.mjs": 'import "node:os";\nexport const value = 4;\n',
+      "requests.ts":
+        'const names = ["./typed", "./compiled", "./data.json", "./linked.mjs", "node:path"];\n' +
+        "export const request = () => names.map((name) => require(name).value);\n",
+      "nested.mjs":
+        'import requests from "./requests.ts";\nconst { request } = requests;\nrequest();\n' +
+        'globalThis.readCount();\nconsole.log("nested:", ...request(), globalThis.readCount());\n',
+      "main.ts":
+        'import { request } from "./requests";\nrequest();\n(globalThis as any).readCount();\n' +
+        'console.log("main:", ...request(), (globalThis as any).readCount());\nrequire("./nested.mjs");\n',
+    });
+    const args = ["--no-warnings", "--require", "./preload.cjs"];
+    expect(run(root, "./main.ts", args)).toBe(
+      "main: 1 2 3 4 undefined 0\nnested: 1 2 3 4 undefined 0\n",
+    );
   });
 
   test("does not give the exports of a file that failed to a later request", () => {

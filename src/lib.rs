@@ -3600,8 +3600,8 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
 /// return the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs
 /// that source with a `require()` of its own, the only one without a `cache`.
 ///
-/// This is a function that puts `linking_require.js` on `Module`, for all the files of the
-/// thread that runs them. `register.mjs` calls it there, and each file then has only
+/// This is a function that puts `linking_require.js` on `Module`, for all the files that a
+/// thread runs. `linking-require.mjs` calls it there, and each file then has only
 /// [`CALL_LINKING_REQUIRE`].
 static LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
     let allocator = Allocator::default();
@@ -3649,16 +3649,16 @@ static INLINE_LINKING_REQUIRE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The script of a function that `register.mjs` calls with `Module` and
-/// `process.getBuiltinModule`, on the thread that runs the program: it wraps the `require()`
-/// that this version of Node.js gives a file compiled to CommonJS. Nothing where Node.js needs
-/// no such function. The thread that compiles the files then needs [`set_linking_require`].
+/// The script of a function that takes `Module` and a function that gives a built-in module by
+/// its `node:` name. A thread that runs files compiled to CommonJS calls it once: it wraps the
+/// `require()` that this version of Node.js gives such a file. Nothing where Node.js needs no
+/// such function. The thread that compiles the files then needs [`set_linking_require`].
 #[cfg_attr(feature = "napi", napi)]
 pub fn get_linking_require() -> Option<String> {
     REQUIRE_READS_DISK.load(Ordering::Relaxed).then(|| LINKING_REQUIRE.clone())
 }
 
-/// Whether the thread that runs the files that this one compiles has what
+/// Whether each thread that runs a file that this one compiles has what
 /// [`get_linking_require`] gives. Without it, each file carries the script.
 #[cfg_attr(feature = "napi", napi)]
 pub fn set_linking_require(installed: bool) {

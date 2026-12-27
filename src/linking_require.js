@@ -34,12 +34,16 @@
   // The files that the load hook left to the CommonJS loader, by URL, and whether the `require()`
   // of a compiled file keeps them too.
   const allUncompiled = Object.create(null);
+  // The URLs that a compiled file loaded in another way. Node.js does not run these again.
+  const allLoaded = Object.create(null);
+  // The last file that `loadNext` read, with its URL.
+  let disk;
   // The number of ES modules that run an import for this now.
   let running = 0;
   // The symbol with which Node.js marks a file that the CommonJS loader did not start.
   let unstarted;
-  // Whether `shareJson` ran.
-  let sharesJson = false;
+  // The handler of `shareJson`.
+  let readSharedJson;
 
   // Whether an ES module has the start and the end of a static import or a re-export. Text in
   // a comment can match too, which costs only the import by another module.
@@ -60,10 +64,8 @@
     parentURL?.startsWith("file:") &&
     toPath(parentURL) === filename;
 
-  const fromDisk = (path) => ({
-    format: "commonjs",
-    source: fs.readFileSync(path, "utf8"),
-  });
+  const fromText = (source) => ({ format: "commonjs", source });
+  const fromDisk = (path) => fromText(fs.readFileSync(path, "utf8"));
 
   // With a hook like these, Node.js 24.8 to 24.11.0 reject the null source that stands for a
   // CommonJS file on the disk.
@@ -79,7 +81,8 @@
       ) {
         throw error;
       }
-      return { ...fromDisk(toPath(url)), shortCircuit: true, fromDisk: true };
+      disk = { ...fromDisk(toPath(url)), url };
+      return { format: disk.format, source: disk.source, shortCircuit: true };
     }
   };
 
@@ -172,6 +175,10 @@
     return () => undo.forEach((restore) => restore());
   };
 
+  // Whether a request for this URL runs no file, so that nothing has to know the callers.
+  const isLoaded = (url) =>
+    url.startsWith("node:") || (/^file:[^?#]+$/.test(url) && Module._cache[toPath(url)]?.loaded);
+
   return (load, module) => {
     if (load.cache) {
       // Another loader runs the file, with an ordinary `require()`.
@@ -222,14 +229,14 @@
     };
 
     // The `require()` of a JavaScript file fails for a JSON file that the CommonJS loader read
-    // first. This lets Node.js keep each one for it, with the same `exports`.
+    // first. This lets Node.js keep each one for it, with the `exports` that the CommonJS loader
+    // has at the time of the request. The program can replace the handler or freeze the object.
     const shareJson = () => {
       const read = Module._extensions[".json"];
-      if (sharesJson || !read) {
+      if (!read || read === readSharedJson) {
         return;
       }
-      sharesJson = true;
-      Module._extensions[".json"] = function (file, path) {
+      readSharedJson = function (file, path) {
         needStack(100);
         Reflect.apply(read, this, arguments);
         const cache = Module._cache;
@@ -246,11 +253,14 @@
           enumerable: true,
           get: () => undefined,
           set(json) {
-            json.exports = file.exports;
+            Object.defineProperty(json, "exports", {
+              get: () => (Module._cache[path] ?? file).exports,
+            });
           },
         });
         try {
-          load(path);
+          // Node.js runs the step again for a request that has the type of a JSON file.
+          load(`node:${url}`);
         } catch {
           // The CommonJS loader has the file, so this is not an error.
         } finally {
@@ -259,6 +269,7 @@
           Object.defineProperty(cache, path, entry);
         }
       };
+      Reflect.set(Module._extensions, ".json", readSharedJson);
     };
 
     // Runs an ES module that imports the module with these results.
@@ -282,14 +293,32 @@
     };
 
     const linkingRequire = (id) => {
+      needStack(100);
       const before = current;
-      const restore = startCallers();
+      let restore;
       try {
         // `load` ends the process for an ES module that the CommonJS loader linked and that
         // still runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
         if (running > 0) {
           shareJson();
-          return module.require(id);
+          const hooks = registerHooks({
+            resolve(specifier, context, nextResolve) {
+              const result = nextResolve(specifier, context);
+              if (current === hooks && isFrom(context, module.filename, true)) {
+                hooks.deregister();
+                if (!isLoaded(result.url)) {
+                  restore ??= startCallers();
+                }
+              }
+              return result;
+            },
+          });
+          current = hooks;
+          try {
+            return module.require(id);
+          } finally {
+            hooks.deregister();
+          }
         }
         let resolved;
         let uncompiled;
@@ -304,6 +333,9 @@
             }
             resolver.deregister();
             resolved = nextResolve(specifier, context);
+            if (!allLoaded[resolved.url] && !isLoaded(resolved.url)) {
+              restore = startCallers();
+            }
             // The CommonJS loader forgets a file that failed, and other code can delete one.
             uncompiled = allUncompiled[resolved.url];
             if (uncompiled?.linked || (uncompiled && Module._cache[toPath(resolved.url)])) {
@@ -341,13 +373,13 @@
               throw hooks;
             } else if (
               result.format === "commonjs" &&
-              (result.fromDisk || result.source == null) &&
+              (result.source == null || (disk?.url === url && disk.source === result.source)) &&
               /^file:[^?#]+\.(?:[cm]?ts|[jt]sx)(?:[?#]|$)/.test(url)
             ) {
               // The next hooks ran already, so the CommonJS loader gets the text from here. This
               // reads the file once, because the file can replace `fs.readFileSync`.
-              let disk = result.fromDisk ? result : undefined;
-              loaded = () => (disk ??= fromDisk(toPath(url)));
+              let text = result.source == null ? undefined : fromText(result.source);
+              loaded = () => (text ??= fromDisk(toPath(url)));
               uncompiled = allUncompiled[url] = { linked: false };
               throw hooks;
             }
@@ -356,7 +388,11 @@
         });
         current = hooks;
         try {
-          return load(id);
+          const exports = load(id);
+          if (resolved) {
+            allLoaded[resolved.url] = true;
+          }
+          return exports;
         } catch (error) {
           if (error !== hooks) {
             throw error;
@@ -400,13 +436,15 @@
         link(resolved, loaded);
         current = provide(module.filename, resolved);
         try {
-          return load(id);
+          const exports = load(id);
+          allLoaded[resolved.url] = true;
+          return exports;
         } finally {
           current.deregister();
         }
       } finally {
         current = before;
-        restore();
+        restore?.();
       }
     };
     return Object.assign(linkingRequire, load);

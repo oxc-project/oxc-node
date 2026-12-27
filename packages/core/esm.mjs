@@ -16,6 +16,7 @@ import {
   takeWatchDependencies,
   takeWatchGlobs,
 } from "./index.js";
+import { installLinkingRequire } from "./linking-require.mjs";
 import { reportLoads, withFlush } from "./watch-report.mjs";
 
 initTracing();
@@ -200,9 +201,8 @@ function initialize(data) {
   if (typeof data?.importGlob === "boolean") {
     setImportGlob(data.importGlob);
   }
-  if (data?.linkingRequire) {
-    setLinkingRequire(true);
-  }
+  // This thread also runs files that it compiles: the hooks that the program registers later.
+  setLinkingRequire(data?.linkingRequire === true && installLinkingRequire());
 }
 
 export { initialize, loadHook as load, resolveHook as resolve };
