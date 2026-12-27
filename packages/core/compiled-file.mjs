@@ -1,4 +1,3 @@
-import { realpathSync } from "node:fs";
 import { Module, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -83,13 +82,19 @@ export function keepPath(resolveFilename) {
       if (parent != null || Module._cache[request]?.loaded !== false) {
         return find();
       }
+      // Node.js keeps the result of this function for the call of `find`.
+      const found = Module._findPath(request, [], rest[0]);
+      let path;
       try {
-        const path = find();
-        // Another path is from a patch of the program.
-        return path === realpathSync(request) ? request : path;
-      } catch {
-        return request;
+        path = find();
+      } catch (error) {
+        if (!found && error?.code === "MODULE_NOT_FOUND") {
+          return request;
+        }
+        throw error;
       }
+      // Another path is from a patch of the program.
+      return path === found ? request : path;
     }
   );
 }
@@ -142,7 +147,8 @@ export function withLoader(load) {
  */
 export function adaptRegister(register) {
   return (specifier, parentURL, options) => {
-    if (parentURL != null && typeof parentURL === "object" && !(parentURL instanceof URL)) {
+    // As in Node.js: the program can have replaced the global `URL`.
+    if (parentURL != null && typeof parentURL === "object" && !("href" in parentURL)) {
       options = parentURL;
       parentURL = options.parentURL;
     }
@@ -171,8 +177,8 @@ export function adaptResolve(resolve) {
       return resolveHookModule(resolve, specifier, context, nextResolve);
     }
     if (parentURL?.startsWith(ADAPTER)) {
-      const found = hookModules.get(specifier);
-      return found ? { ...found, shortCircuit: true } : nextResolve(specifier, context);
+      const found = hookModules.get(specifier) ?? { url: import.meta.url, format: "module" };
+      return { ...found, shortCircuit: true };
     }
     return resolve(specifier, context, nextResolve);
   };

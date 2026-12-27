@@ -835,6 +835,62 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     ]);
   });
 
+  test("registers a hook after the program replaced `URL`", () => {
+    const root = fixture({
+      "setup.mjs":
+        'import { register } from "node:module";\nimport { pathToFileURL } from "node:url";\n' +
+        "globalThis.URL = class extends URL {};\n" +
+        'register("./hook.mjs", pathToFileURL(import.meta.filename));\n',
+      "hook.mjs":
+        "export const resolve = (specifier, context, nextResolve) =>\n" +
+        '  nextResolve(specifier === "lib" ? "./lib.ts" : specifier, context);\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import { lib } from "lib";\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "@oxc-node/core/register"];
+    expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("lib\n");
+  });
+
+  test("gives a hook `commonjs` after an earlier hook that adds a new query to each URL", () => {
+    const register = (hook: string) =>
+      `import { register } from "node:module";\nregister("${hook}", import.meta.url);\n`;
+    const root = fixture({
+      "early.mjs": register("./query.mjs"),
+      "query.mjs":
+        "let count = 0;\nexport async function resolve(specifier, context, nextResolve) {\n" +
+        "  const result = await nextResolve(specifier, context);\n" +
+        '  if (!result.url.startsWith("file:")) return result;\n' +
+        "  return { ...result, url: `${result.url}?${count++}` };\n}\n",
+      "setup.mjs": `import "@oxc-node/core/register";\n${register("./format.mjs")}`,
+      "format.mjs":
+        'import { writeSync } from "node:fs";\n' +
+        "export async function load(url, context, nextLoad) {\n" +
+        "  const result = await nextLoad(url, context);\n" +
+        '  if (url.includes("/lib.ts")) writeSync(1, `${result.format}\\n`);\n  return result;\n}\n',
+      "lib.ts": 'export const lib: string = "lib";\n',
+      "main.mts": 'import { lib } from "./lib.ts";\nconsole.log(lib);\n',
+    });
+    const args = ["--no-warnings", "--import", "./early.mjs"];
+    expect(run(root, "./main.mts", args, {}, "./setup.mjs")).toBe("commonjs\nlib\n");
+  });
+
+  test("keeps the error of a preload that hides a file from the CommonJS loader", () => {
+    const root = fixture({
+      "preload.cjs":
+        'const { Module } = require("node:module");\nconst { _resolveFilename } = Module;\n' +
+        "Module._resolveFilename = function (request, ...rest) {\n" +
+        '  if (!request.includes("optional")) return _resolveFilename.call(this, request, ...rest);\n' +
+        '  throw Object.assign(new Error("hidden"), { code: "MODULE_NOT_FOUND" });\n};\n',
+      "optional.cjs": 'console.log("run optional.cjs");\n',
+      "optional.ts": 'const name: string = "optional.ts";\nconsole.log("run", name);\n',
+      "main.mts":
+        'for (const path of ["./optional.cjs", "./optional.ts"]) {\n' +
+        "  await import(path).catch((error) => console.log(error.message));\n}\n",
+    });
+    const args = ["--no-warnings", "--require", "./preload.cjs"];
+    expect(run(root, "./main.mts", args)).toBe("hidden\nhidden\n");
+  });
+
   test("runs an ES module after a preload that freezes `Module.prototype`", () => {
     const root = fixture({
       "preload.cjs": 'Object.freeze(require("node:module").prototype);\n',
