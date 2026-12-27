@@ -10,11 +10,13 @@ import {
   initializeLoader,
   load as oxcLoad,
   setImportGlob,
+  setLinkingRequire,
   setTransformDeps,
   setTsconfigPath,
   takeWatchDependencies,
   takeWatchGlobs,
 } from "./index.js";
+import { installLinkingRequire } from "./linking-require.mjs";
 import { reportLoads, withFlush } from "./watch-report.mjs";
 
 initTracing();
@@ -170,7 +172,7 @@ function loadHook(url, context, nextLoad) {
  * The watch port is taken first, on every binding: a native one shares its queue
  * with the main thread but still needs someone to drain it after these hooks run.
  *
- * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
+ * @param {{ tsconfig?: { path?: string | null, source?: string | null }, tsconfigPath?: string | null, transformDeps?: string | null, importGlob?: boolean, linkingRequire?: boolean, watchPort?: import('node:worker_threads').MessagePort } | undefined} data
  */
 function initialize(data) {
   const port = data?.watchPort;
@@ -199,6 +201,8 @@ function initialize(data) {
   if (typeof data?.importGlob === "boolean") {
     setImportGlob(data.importGlob);
   }
+  // This thread also runs files that it compiles: the hooks that the program registers later.
+  setLinkingRequire(data?.linkingRequire === true && installLinkingRequire());
 }
 
 export { initialize, loadHook as load, resolveHook as resolve };

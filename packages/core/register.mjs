@@ -21,6 +21,7 @@ import {
   transformsDep,
   tsconfigPathCandidates,
 } from "./index.js";
+import { installLinkingRequire } from "./linking-require.mjs";
 import { installSignalAck } from "./signal-ack.mjs";
 import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
 
@@ -450,6 +451,7 @@ if (canRegisterSyncHooks()) {
   register("@oxc-node/core/esm", {
     parentURL: import.meta.url,
     data: {
+      linkingRequire: installLinkingRequire(),
       tsconfig: freezeTsconfig(process.cwd()),
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
