@@ -325,6 +325,18 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     });
   });
 
+  test("keeps the source position in a file that a compiled file requires first", () => {
+    const root = fixture({
+      "main.mts":
+        'import "./first.ts";\nimport { stack } from "./second.ts";\nconsole.log(stack);\n',
+      "first.ts": 'import { stack } from "./second";\nexport const first = stack;\n',
+      "second.ts":
+        'import { sep } from "node:path";\nexport let stack: string | undefined;\n' +
+        "if (sep) {\n    stack = new Error(sep as string).stack;\n}\n",
+    });
+    expect(run(root, "./main.mts")).toContain("second.ts:4:13)");
+  });
+
   test("runs again after it failed, as Node.js runs a CommonJS module", () => {
     const root = fixture({
       ...ESM_WITH_IMPORTS,

@@ -2400,6 +2400,11 @@ impl OxcTransformer {
         path: String,
         source: Either<String, &[u8]>,
     ) -> Result<RequireOutput> {
+        if let Either::A(code) = &source
+            && code.ends_with(COMPILED_BY_LOAD_HOOK)
+        {
+            return Ok(RequireOutput { code: code.clone(), map: None });
+        }
         let output = self.transform_js(env, path, source)?;
         let map = output.source_map();
         Ok(RequireOutput { code: output.code, map })
@@ -3662,6 +3667,11 @@ const END_ORDINARY_REQUIRE: &str = concat!(
     "if (isProxy?.(prototype) && !isProxy(value)) Reflect.setPrototypeOf(value, Object.prototype); }",
     "\", \"\");\n}",
 );
+
+/// Ends a source that the load hook compiled to CommonJS. When a compiled file requires that file,
+/// Node.js gives the source to the `require()` hook. To compile it again would lose the columns of
+/// the source map.
+const COMPILED_BY_LOAD_HOOK: &str = "\n// Compiled by @oxc-node/core";
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -5768,9 +5778,10 @@ fn load_commonjs_esm(
             glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
+        let source = code_with_inline_map(transformed) + COMPILED_BY_LOAD_HOOK;
         return Ok(Some(LoadFnOutput {
             format: "commonjs".to_owned(),
-            source: Some(transformed_source(transformed)),
+            source: Some(Either4::A(source)),
             response_url: Some(url.to_owned()),
         }));
     }
