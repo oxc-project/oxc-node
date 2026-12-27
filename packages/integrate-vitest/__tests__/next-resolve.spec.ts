@@ -49,6 +49,7 @@ describe("createLastResolve", () => {
     "main.ts": "",
     "dep.ts": "",
     "a b.ts": "",
+    "data.json": "{}",
     "addon.node": "",
     "node_modules/esm/package.json": json({ type: "module", exports: "./index.js" }),
     "node_modules/esm/index.js": "",
@@ -69,7 +70,11 @@ describe("createLastResolve", () => {
 
   function resolve(
     specifier: string,
-    { parent = "main.ts", hook = createLastResolve, attributes = {} } = {},
+    {
+      parent = "main.ts",
+      hook = createLastResolve,
+      attributes = {} as Record<string, string> | null,
+    } = {},
   ) {
     const asked: string[] = [];
     const answer = hook(
@@ -149,6 +154,16 @@ describe("createLastResolve", () => {
     const entry = pathToFileURL(join(root, "main.ts")).href;
     expect(resolve(entry, { parent: "" }).asked).toEqual([entry]);
     expect(resolve("./dep.js", { attributes: { type: "json" } }).asked).toHaveLength(1);
+  });
+
+  // `mock.module()` of `node:test` sends null on Node.js 20, 22 and 24 before 24.11.1.
+  test.each([
+    ["createLastResolve", createLastResolve],
+    ["createResolve", createResolve],
+  ])("%s takes null for no import attributes", (_, hook) => {
+    for (const specifier of ["./dep.js", "./data.json", "./missing.js", "node:fs"]) {
+      expect(resolve(specifier, { hook, attributes: null })).toEqual(resolve(specifier, { hook }));
+    }
   });
 
   test("createResolve passes the file to `nextResolve`", () => {

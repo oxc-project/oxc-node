@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 import { SYNC_HOOKS } from "./helpers/watch.js";
@@ -2075,6 +2075,184 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       "main.cts": `require("./setup.mjs");\n${load}`,
     });
     expect(run(root, entry)).toContain("runs: 1\n");
+  });
+
+  // The package of the link has no `"type": "module"`, but the package of the file has.
+  test.each(["./main.mts", "./main.cts"])("runs a linked file once from %s", (entry) => {
+    const root = fixture({
+      "shared/package.json": '{ "type": "module" }',
+      "shared/src/setup.ts": "(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n",
+      "app/package.json": "{}",
+      "main.mts":
+        'import "./app/shared/setup.ts";\nconsole.log("runs:", (globalThis as any).runs);\n',
+      "main.cts":
+        'require("./app/shared/setup.ts");\n' +
+        'import("./app/shared/setup.ts").then(() => console.log("runs:", (globalThis as any).runs));\n',
+    });
+    symlinkSync(join(root, "shared/src"), join(root, "app/shared"), "junction");
+    expect(run(root, entry)).toContain("runs: 1\n");
+  });
+
+  // The flags keep the path of the link, and with it the package.
+  test.skipIf(process.platform === "win32").each([
+    ["--preserve-symlinks", "./app/main.ts"],
+    ["--preserve-symlinks-main", "./app/link.ts"],
+  ])("runs a linked file in the format of the link with `%s`", (flag, entry) => {
+    const root = fixture({
+      "shared/package.json": '{ "type": "module" }',
+      "shared/src/setup.ts": 'const name: string = "setup";\nconsole.log("ran", name);\n',
+      "app/package.json": "{}",
+      "app/main.ts": 'import "./link.ts";\n',
+    });
+    symlinkSync("../shared/src/setup.ts", join(root, "app/link.ts"));
+    // Not through the link of the fixture, from where the WASI binding cannot be found.
+    const register = pathToFileURL(join(CORE, "register.mjs")).href;
+    expect(run(root, entry, [flag], {}, register)).toContain("ran setup\n");
+  });
+
+  // Node.js takes the format of such a file from the nearest `package.json`.
+  test("keeps the CommonJS files of an ES module package when it compiles dependencies", () => {
+    const root = fixture({
+      "node_modules/dual/package.json": '{ "type": "module" }',
+      "node_modules/dual/cjs/package.json": "{}",
+      "node_modules/dual/cjs/setup.js": "globalThis.runs = (globalThis.runs ?? 0) + 1;\n",
+      "main.cts":
+        'import("dual/cjs/setup.js").then(() => {\n' +
+        '  require("dual/cjs/setup.js");\n' +
+        '  console.log("runs:", (globalThis as any).runs);\n' +
+        "});\n",
+    });
+    expect(run(root, "./main.cts", undefined, { OXC_TRANSFORM_ALL: "1" })).toContain("runs: 1\n");
+  });
+
+  test("takes the format of a compiled dependency from that file, not from a `.ts` beside it", () => {
+    const root = fixture({
+      "node_modules/dual/package.json": '{ "type": "module" }',
+      "node_modules/dual/cjs/package.json": '{ "type": "commonjs" }',
+      "node_modules/dual/cjs/setup.jsx": 'console.log("ran setup");\n',
+      "node_modules/dual/cjs/setup.ts": 'throw new Error("the other file");\n',
+      "main.mts": 'import "./node_modules/dual/cjs/setup.jsx";\n',
+    });
+    expect(run(root, "./main.mts", undefined, { OXC_TRANSFORM_ALL: "1" })).toContain("ran setup\n");
+  });
+
+  test.each([
+    ["legacy.es6", 'exports.name = "legacy";\n'],
+    ["legacy.js", 'if (false) {\n  function exports() {}\n}\nexports.name = "legacy";\n'],
+  ])("keeps `exports` in %s of an ES module package", (file, legacy) => {
+    const root = fixture({
+      "esm/package.json": '{ "type": "module" }',
+      [`esm/${file}`]: legacy,
+      "main.cts": `console.log("name:", require("./esm/${file}").name);\n`,
+    });
+    expect(run(root, "./main.cts")).toContain("name: legacy\n");
+  });
+
+  test("keeps the top-level `this` in the decorator of a parameter", () => {
+    const root = fixture(
+      {
+        "esm/package.json": '{ "type": "module" }',
+        "esm/legacy.ts":
+          'const inject = (target: any) => () => {\n  target.name = "legacy";\n};\n' +
+          "class Service {\n  constructor(@inject(this) value: unknown) {}\n}\n",
+        "main.cts": 'console.log("name:", require("./esm/legacy").name);\n',
+      },
+      { ...NODENEXT, experimentalDecorators: true },
+    );
+    expect(run(root, "./main.cts")).toContain("name: legacy\n");
+  });
+
+  // `import()` runs these files as ES modules, so `require()` has to do the same.
+  describe.each([
+    ["the package", "esm/package.json", '{ "type": "module" }'],
+    ["the tsconfig", "esm/tsconfig.json", '{ "compilerOptions": { "module": "esnext" } }'],
+  ])("a TypeScript file that %s makes an ES module", (_, config, source) => {
+    const setup = "(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n";
+    const report = 'console.log("runs:", (globalThis as any).runs);\n';
+
+    test.each(["./main.ts", "./main.cts"])("runs once without module syntax from %s", (entry) => {
+      const root = fixture({
+        [config]: source,
+        "esm/setup.ts": setup,
+        "main.ts": `import "./esm/setup";\nimport("./esm/setup.ts").then(() => ${report.trim().slice(0, -1)});\n`,
+        "main.cts": `require("./esm/setup");\nimport("./esm/setup.ts").then(() => ${report.trim().slice(0, -1)});\n`,
+      });
+      expect(run(root, entry)).toContain("runs: 1\n");
+    });
+
+    test("runs once when `--import` loads it before the program", () => {
+      const root = fixture({
+        [config]: source,
+        "esm/setup.ts": setup,
+        "main.ts": `import "./esm/setup";\n${report}`,
+      });
+      // The loader comes first, as in `node --import @oxc-node/core/register --import ./setup.ts`.
+      const args = ["--import", "@oxc-node/core/register", "--import", "./esm/setup.ts"];
+      expect(run(root, "./main.ts", args)).toContain("runs: 1\n");
+    });
+
+    test("gets its helpers with `import`", () => {
+      const root = fixture({
+        [config]: source,
+        "esm/setup.ts":
+          "const seen = (value: any, context: any) => {\n" +
+          "  (globalThis as any).seen = context.name;\n" +
+          "};\n" +
+          "@seen\nclass Setup {}\n",
+        "main.ts": 'import "./esm/setup";\nconsole.log("decorated:", (globalThis as any).seen);\n',
+      });
+      expect(run(root, "./main.ts")).toContain("decorated: Setup\n");
+    });
+
+    test.each([
+      ["module.exports", 'module.exports = { name: "legacy" };\n'],
+      ["export =", 'const legacy = { name: "legacy" };\nexport = legacy;\n'],
+      ["a `var` of the same name", 'var exports = exports || {};\nexports.name = "legacy";\n'],
+      [
+        "a `declare` in a namespace",
+        'namespace Legacy {\n  declare const exports: any;\n  exports.name = "legacy";\n}\n',
+      ],
+      ["this", '(function (this: any) {\n  this.name = "legacy";\n}).call(this);\n'],
+      [
+        "this in a computed key",
+        'class Legacy {\n  static [((this as any).name = "legacy")] = 1;\n}\n',
+      ],
+    ])("stays CommonJS for `require()` when it uses %s", (_name, legacy) => {
+      const root = fixture({
+        [config]: source,
+        "esm/legacy.ts": legacy,
+        "main.cts": 'console.log("name:", require("./esm/legacy").name);\n',
+      });
+      expect(run(root, "./main.cts")).toContain("name: legacy\n");
+    });
+
+    test.each([
+      ["require", "require"],
+      ["a declared `require`", "require", "declare const require: any;\n"],
+      ["__filename", "__filename"],
+      ["__dirname", "__dirname"],
+      ["arguments", "arguments"],
+      ["eval", 'eval("require")'],
+    ])(
+      "keeps the variables of CommonJS for a file that reads %s",
+      (_name, variable, declared = "") => {
+        const root = fixture({
+          [config]: source,
+          "esm/legacy.ts": `${declared}(globalThis as any).read = typeof ${variable};\n(globalThis as any).value = ${variable};\n`,
+          "main.cts": 'require("./esm/legacy");\nconsole.log("read:", (globalThis as any).read);\n',
+        });
+        expect(run(root, "./main.cts")).toMatch(/read: (function|string|object)\n/);
+      },
+    );
+
+    test("runs once when it names a variable of CommonJS only in a type", () => {
+      const root = fixture({
+        [config]: source,
+        "esm/setup.ts": `declare const module: any;\ntype Load = typeof require;\ntype Root = typeof this;\n${setup}`,
+        "main.cts": `require("./esm/setup");\nimport("./esm/setup.ts").then(() => ${report.trim().slice(0, -1)});\n`,
+      });
+      expect(run(root, "./main.cts")).toContain("runs: 1\n");
+    });
   });
 
   test.each([

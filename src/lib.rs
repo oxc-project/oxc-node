@@ -9,7 +9,7 @@ use std::{
     io, iter, mem,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -29,7 +29,8 @@ use oxc::{
             FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
             JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
             PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget, Statement, StringLiteral,
-            TSModuleReference, TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
+            TSModuleReference, TSTypeQuery, TaggedTemplateExpression, TemplateLiteral,
+            ThisExpression, VariableDeclaration,
         },
         builder::{AstBuild, AstBuilder},
     },
@@ -42,7 +43,7 @@ use oxc::{
     semantic::{Scoping, SemanticBuilder, SymbolId},
     span::{SPAN, SourceType, Span},
     str::Ident,
-    syntax::{module_record::ModuleRecord, node::NodeId, scope::ScopeFlags},
+    syntax::{module_record::ModuleRecord, node::NodeId, reference::Reference, scope::ScopeFlags},
     transformer::{
         ClassPropertiesOptions, CompilerAssumptions, DecoratorOptions, ES2022Options,
         ES2026Options, EnvOptions, HelperLoaderOptions, JsxOptions, JsxRuntime, Module,
@@ -58,6 +59,7 @@ use oxc_resolver::{
 };
 use oxc_sourcemap::{SourceMap, Token};
 use phf::Set;
+use rustc_hash::FxHashMap;
 
 #[cfg(all(
     not(target_arch = "x86"),
@@ -969,10 +971,12 @@ struct LoaderContext {
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
     /// What [`package_file_format`] found for the `.js` files of each directory.
-    package_formats: Mutex<HashMap<PathBuf, PackageFormat>>,
+    package_formats: DirectoryMap<PackageFormat>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
     /// each with where the scans end.
     scanned_unreadable: Mutex<HashMap<OsString, Vec<ScanEnd>>>,
+    /// What [`declared_format`] found for each directory of the project.
+    declared_formats: DirectoryMap<Option<&'static str>>,
     /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
     scanned_unowned: Mutex<HashSet<OsString>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
@@ -990,6 +994,40 @@ thread_local! {
     static LOADER_CONTEXT: RefCell<Arc<LoaderContext>> =
         RefCell::new(Arc::new(LoaderContext::default()));
     static LOADER_ENVIRONMENT: RefCell<Option<EnvironmentSource>> = const { RefCell::new(None) };
+}
+
+/// A value for each directory. The bytes of the path are the key, because the hash of a [`Path`]
+/// is slow, and each resolve looks a directory up.
+struct DirectoryMap<T>(Mutex<FxHashMap<Box<[u8]>, T>>);
+
+impl<T> Default for DirectoryMap<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Copy> DirectoryMap<T> {
+    /// The value for the directory of `file`.
+    fn get(&self, file: &Path) -> Option<T> {
+        self.lock().get(directory_bytes(file)?).copied()
+    }
+
+    fn insert(&self, file: &Path, value: T) {
+        if let Some(directory) = directory_bytes(file) {
+            self.lock().insert(directory.into(), value);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FxHashMap<Box<[u8]>, T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The path of `file` up to its last separator.
+fn directory_bytes(file: &Path) -> Option<&[u8]> {
+    let bytes = file.as_os_str().as_encoded_bytes();
+    let is_separator = |byte: &u8| *byte == b'/' || cfg!(windows) && *byte == b'\\';
+    bytes.iter().rposition(is_separator).map(|separator| &bytes[..separator])
 }
 
 fn loader_context() -> Arc<LoaderContext> {
@@ -2407,7 +2445,7 @@ impl OxcTransformer {
         let (resolver, tsconfig_source) =
             context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd));
         let resolved_tsconfig = tsconfig_source.for_path(resolver, &lookup_path);
-        let Transformed { mut output, module_by_extension, .. } = oxc_transform(
+        oxc_transform(
             src_path,
             Some(Path::new(&self.cwd)),
             &source,
@@ -2417,17 +2455,8 @@ impl OxcTransformer {
             false,
             self.helper_module_name.as_deref(),
             None,
-        )?;
-        // `pirates` gives Node.js the code without the format of the file, and Node.js then
-        // runs code without module syntax as CommonJS. An `import()` of the same file runs it
-        // again, as an ES module. Only the loaders name a helper module.
-        if module_by_extension
-            && self.helper_module_name.is_some()
-            && context.requires_es_modules.load(Ordering::Relaxed)
-        {
-            output.code.push_str("\nexport {};\n");
-        }
-        Ok(output)
+        )
+        .map(|transformed| transformed.output)
     }
 
     #[cfg(feature = "napi")]
@@ -2808,13 +2837,6 @@ fn is_commonjs_file(path: &Path) -> bool {
     }
 }
 
-/// Whether the file has the `.mts` or `.mjs` extension of an ES module.
-fn has_module_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mts") || ext.eq_ignore_ascii_case("mjs"))
-}
-
 /// Whether Node.js runs the file as an ES module whatever its syntax: a `.mts`/`.mjs`
 /// extension, or an ambiguous one inside a `"type": "module"` package.
 fn is_module_file(path: &Path) -> bool {
@@ -2825,19 +2847,171 @@ fn is_module_file(path: &Path) -> bool {
     }
 }
 
+/// Whether a file without module syntax runs as an ES module: `import` gives it that format, and
+/// it does not need the CommonJS wrapper. `require()` then has to run it as one too. Otherwise
+/// the file runs twice, once in each format.
+fn is_module_by_format(
+    path: &Path,
+    compiler_options: Option<&CompilerOptions>,
+    program: &Program<'_>,
+    module_record: &ModuleRecord<'_>,
+) -> bool {
+    let context = loader_context();
+    context.requires_es_modules.load(Ordering::Relaxed)
+        && !has_esm_syntax(program, module_record)
+        && imports_as_module(&context, path, compiler_options)
+        // The parser takes an extension that it does not know, such as `.es6`, for a module.
+        && if program.source_type.is_module() && source_type_from_path(path).is_some() {
+            parsed_as_esm(program, module_record)
+        } else {
+            !uses_commonjs_scope(program)
+        }
+}
+
+/// Whether the resolve hook, or Node.js where the hook leaves the format to it, reports `module`
+/// for the file.
+fn imports_as_module(
+    context: &LoaderContext,
+    path: &Path,
+    compiler_options: Option<&CompilerOptions>,
+) -> bool {
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    let module = match extension {
+        Some("mts" | "mjs") => return true,
+        Some("cts" | "cjs") => return false,
+        Some("ts" | "tsx") => compiler_options.and_then(|options| options.module.as_deref()),
+        _ => None,
+    };
+    if module.is_some_and(is_es_module_setting) {
+        return true;
+    }
+    let Some((base, _)) = context.resolver_and_tsconfig.get() else { return false };
+    let is_dependency = in_node_modules(path);
+    let format = if is_dependency && !deps_mode().resolves_format(extension) {
+        package_file_format(context, &path_resolver(base), path).flatten()
+    } else {
+        declared_format(context, base, path, None, is_dependency)
+    };
+    format == Some("module")
+}
+
+/// Whether the file reads what only the CommonJS wrapper gives it: one of its variables, or
+/// `this` at the top level. A `declare`d variable is the one of the wrapper. A `var` of the same
+/// name is too, until the file assigns it, and so is the name of a function in a block.
+fn uses_commonjs_scope(program: &Program<'_>) -> bool {
+    /// Finds `this` and `arguments` outside functions.
+    struct WrapperFinder(bool);
+
+    impl<'a> Visit<'a> for WrapperFinder {
+        fn visit_this_expression(&mut self, _it: &ThisExpression) {
+            self.0 = true;
+        }
+
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            self.0 |= it.name == "arguments";
+        }
+
+        fn visit_ts_type_query(&mut self, _it: &TSTypeQuery<'a>) {}
+
+        fn visit_function(&mut self, _it: &oxc::ast::ast::Function<'a>, _flags: ScopeFlags) {}
+
+        // Only the decorators, also those of parameters, and the computed keys run outside the
+        // class.
+        fn visit_class_element(&mut self, it: &ClassElement<'a>) {
+            let decorators = match it {
+                ClassElement::MethodDefinition(method) => {
+                    for parameter in &method.value.params.items {
+                        self.visit_decorators(&parameter.decorators);
+                    }
+                    &method.decorators
+                }
+                ClassElement::PropertyDefinition(property) => &property.decorators,
+                ClassElement::AccessorProperty(accessor) => &accessor.decorators,
+                ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => return,
+            };
+            self.visit_decorators(decorators);
+            if it.computed()
+                && let Some(key) = it.property_key()
+            {
+                self.visit_property_key(key);
+            }
+        }
+    }
+
+    let mut wrapper = WrapperFinder(false);
+    wrapper.visit_program(program);
+    wrapper.0 || {
+        // A direct `eval` can read each of the others.
+        let is_wrapper_name = |name: &str| {
+            matches!(name, "require" | "module" | "exports" | "__filename" | "__dirname" | "eval")
+        };
+        let scoping = SemanticBuilder::new().build(program).semantic.into_scoping();
+        scoping.root_unresolved_references().iter().any(|(name, references)| {
+            is_wrapper_name(name)
+                && references.iter().any(|&id| scoping.get_reference(id).is_value())
+        }) || scoping.symbol_ids().any(|symbol| {
+            let flags = scoping.symbol_flags(symbol);
+            let hoists = flags.is_function_scoped_declaration() || flags.is_function();
+            is_wrapper_name(scoping.symbol_name(symbol))
+                && (flags.is_ambient()
+                    || hoists && scoping.symbol_scope_id(symbol) == scoping.root_scope_id())
+                && scoping.get_resolved_references(symbol).any(Reference::is_value)
+        })
+    }
+}
+
 /// The `type` of the nearest `package.json`, once the resolver is set up.
 fn package_type(path: &Path) -> Option<PackageType> {
     let context = loader_context();
-    let (Some((resolver, _)), Some(directory), Some(name)) = (
-        context.resolver_and_tsconfig.get(),
-        path.parent(),
-        path.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return None;
+    let (resolver, _) = context.resolver_and_tsconfig.get()?;
+    resolve_own(resolver, path)?.package_json()?.r#type()
+}
+
+/// Resolves a file by its own path. The resolution that found it describes the package of the
+/// request, and a symbolic link there can lead to a file of another package.
+fn resolve_own(resolver: &Resolver, path: &Path) -> Option<Resolution> {
+    let name = format!("./{}", path.file_name()?.to_str()?);
+    let (directory, specifier) = resolver_request(path.parent()?, &name)?;
+    resolver.resolve(&directory, &specifier).ok()
+}
+
+/// The resolver for a path that a resolution gave. It finds that file and no other: a link stays
+/// one where Node.js keeps its path, as with `--preserve-symlinks`.
+fn path_resolver(base: &Resolver) -> Arc<Resolver> {
+    resolver_for_conditions(base, &[], ExtensionOrder::Exact, false, false)
+}
+
+/// The format that the `type` of the nearest `package.json` gives a file whose extension does not
+/// name one. `found` is the resolution that led to it, if there is one.
+fn declared_format(
+    context: &LoaderContext,
+    base: &Resolver,
+    path: &Path,
+    found: Option<&Resolution>,
+    is_dependency: bool,
+) -> Option<&'static str> {
+    // Two files of a directory can differ in `node_modules`, by their extension.
+    let formats = (!is_dependency).then_some(&context.declared_formats);
+    if let Some(format) = formats.and_then(|formats| formats.get(path)) {
+        return format;
+    }
+    let own = resolve_own(&path_resolver(base), path);
+    let file = own.as_ref().or(found)?;
+    let format = match file.module_type() {
+        Some(ModuleType::Module) => Some("module"),
+        Some(ModuleType::CommonJs) => Some("commonjs"),
+        // The resolver reads the `type` for `.js` and `.ts` files only.
+        _ => {
+            file.package_json().and_then(|package_json| package_json.r#type()).map(|ty| match ty {
+                PackageType::Module => "module",
+                PackageType::CommonJs => "commonjs",
+            })
+        }
     };
-    resolver_request(directory, &format!("./{name}"))
-        .and_then(|(directory, specifier)| resolver.resolve(&directory, &specifier).ok())
-        .and_then(|resolution| resolution.package_json().and_then(|json| json.r#type()))
+    if let Some(formats) = formats {
+        formats.insert(path, format);
+    }
+    format
 }
 
 /// Whether `program` awaits at its top level: an `await`, a `for await` or an
@@ -2918,8 +3092,6 @@ struct Transformed {
     output: Output,
     /// A file reported as CommonJS is an ES module, and is compiled as one.
     flipped_to_module: bool,
-    /// Only its `.mjs` or `.mts` extension makes the file an ES module: its syntax does not.
-    module_by_extension: bool,
 }
 
 // The callers pass a grab-bag of parse and transform decisions; grouping them into a
@@ -3011,10 +3183,16 @@ fn oxc_transform<S: TryAsStr>(
         && parsed_as_esm(&program, &module_record)
         && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
     let flip_to_module = flip_to_module && !lower_to_commonjs;
-    let module_by_extension = has_module_extension(src_path)
-        && !is_es_module
-        && !has_esm_syntax(&program, &module_record)
-        && parsed_as_esm(&program, &module_record);
+    // `pirates` gives Node.js the code without the format of the file, and Node.js runs code
+    // without module syntax as CommonJS. The `export {}` that is added below makes it a module.
+    // Only the loaders name a helper module, and only `pirates` asks them for CommonJS.
+    let module_by_format = matches!(module_target, Some(Module::CommonJS))
+        && helper_module_name.is_some()
+        && is_module_by_format(src_path, compiler_options, &program, &module_record);
+    if module_by_format {
+        // The transform imports its helpers for a module, and `require()`s them for a script.
+        program.source_type = program.source_type.with_module(true);
+    }
 
     let has_module_syntax =
         source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
@@ -3035,7 +3213,7 @@ fn oxc_transform<S: TryAsStr>(
     let mut commonjs_runner = ModuleRunner::commonjs();
     let module_runner = if lower_to_commonjs { Some(&mut commonjs_runner) } else { module_runner };
 
-    let output = transform_program(
+    let mut output = transform_program(
         &allocator,
         src_path,
         &mut program,
@@ -3048,7 +3226,10 @@ fn oxc_transform<S: TryAsStr>(
         module_runner,
         glob_importer(&module_record, src_path, cwd),
     )?;
-    Ok(Transformed { output, flipped_to_module: flip_to_module, module_by_extension })
+    if module_by_format {
+        output.code.push_str("\nexport {};\n");
+    }
+    Ok(Transformed { output, flipped_to_module: flip_to_module })
 }
 
 /// The importer for the `import.meta.glob` pass of [`transform_program`], or `None` where it
@@ -5017,11 +5198,22 @@ fn breaks_inside(line_starts: &[usize], mut ranges: Vec<(u32, u32)>) -> Vec<bool
 pub struct ResolveContext {
     /// Export conditions of the relevant `package.json`
     pub conditions: Vec<String>,
-    /// An object whose key-value pairs represent the assertions for the module to import
-    pub import_attributes: HashMap<String, String>,
+    /// An object whose key-value pairs represent the assertions for the module to import.
+    /// `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+    pub import_attributes: Either<HashMap<String, String>, Null>,
 
     #[napi(js_name = "parentURL")]
     pub parent_url: Option<String>,
+}
+
+impl ResolveContext {
+    /// The import attributes, or `None` for a request without any.
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        match &self.import_attributes {
+            Either::A(attributes) if !attributes.is_empty() => Some(attributes),
+            _ => None,
+        }
+    }
 }
 
 #[napi(object)]
@@ -5524,11 +5716,11 @@ fn resolve_file<'env>(
     // and `commonjs-typescript` send a dependency this process transforms
     // back to Node.js' type-stripping translator, which refuses
     // `node_modules` outright before `load` can run (issue #821).
-    if !context.import_attributes.is_empty() {
+    if let Some(attributes) = context.attributes() {
         tracing::debug!(
             "short-circuiting import attributes resolve: {}, attributes: {:?}",
             specifier,
-            context.import_attributes
+            attributes
         );
         return fixup_typescript_dep_format(next_resolve.call((specifier, Some(context)).into())?);
     };
@@ -5549,9 +5741,8 @@ fn resolve_file<'env>(
         // `.wasm`, addons) stay deferred either way.
         let transformable_dependency =
             || deps_mode().resolves_format(p.extension().and_then(|ext| ext.to_str()));
-        if !p.to_str().map(|p| p.contains(NODE_MODULES_PATH)).unwrap_or(false)
-            || transformable_dependency()
-        {
+        let is_dependency = in_node_modules(p);
+        if !is_dependency || transformable_dependency() {
             let format = {
                 let ext = p.extension().and_then(|ext| ext.to_str());
 
@@ -5570,38 +5761,20 @@ fn resolve_file<'env>(
                             {
                                 return Some(default_module);
                             }
-                            match resolution.module_type() {
-                                Some(ModuleType::Module) => Some("module"),
-                                Some(ModuleType::CommonJs) => Some("commonjs"),
+                            match ext {
+                                "js" | "ts" | "jsx" | "tsx" | "es" | "es6" => None,
                                 // `.wasm` and other non-JavaScript formats have their
-                                // own answer; keep the previous CommonJS default
-                                // rather than reclassify them by package type.
-                                Some(_) => Some("commonjs"),
-                                // `esm_file_format` consults the package `type` only
-                                // for `.js`/`.ts`, and Node's own ESM_FILE_FORMAT
-                                // also answers with it for extensionless files.
-                                // Extend the fallback to the other source
-                                // extensions oxc registers; every other extension
-                                // keeps the CommonJS default.
-                                None => match ext {
-                                    "js" | "ts" | "jsx" | "tsx" | "es" | "es6" => None,
-                                    _ => Some("commonjs"),
-                                },
+                                // own answer; keep the CommonJS default rather than
+                                // reclassify them by package type.
+                                _ => Some("commonjs"),
                             }
                         }
                     })
-                    // Extensions the loader accepts but the resolver does not
-                    // classify (`.jsx`/`.tsx`/`.es`/`.es6`), plus extensionless
-                    // files, fall back to the resolved package.json `type`:
-                    // `"type": "module"` files run as ESM.
+                    // Node's own ESM_FILE_FORMAT also answers with the package `type`
+                    // for extensionless files, and the source extensions oxc registers
+                    // are treated the same way.
                     .or_else(|| {
-                        resolution
-                            .package_json()
-                            .and_then(|package_json| package_json.r#type())
-                            .map(|ty| match ty {
-                                PackageType::Module => "module",
-                                PackageType::CommonJs => "commonjs",
-                            })
+                        declared_format(&state, base_resolver, p, Some(&resolution), is_dependency)
                     })
                     .unwrap_or("commonjs");
                 tracing::debug!(path = ?p, format = ?format);
@@ -5612,7 +5785,7 @@ fn resolve_file<'env>(
             }
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
-            if settled && let Some(format) = package_file_format(&package_resolver(), p) {
+            if settled && let Some(format) = package_file_format(&state, &package_resolver(), p) {
                 return Ok(Either::A(settled_output(url, format)));
             }
             return add_short_circuit(url, None, context, next_resolve);
@@ -5637,7 +5810,8 @@ fn resolve_file<'env>(
 /// The format to report for a JSON module: `json` when the caller wrote an import
 /// attribute, `module` otherwise so that [`load`] can synthesise its named exports.
 fn json_format(context: &ResolveContext) -> &'static str {
-    if context.import_attributes.contains_key("type") { "json" } else { "module" }
+    let has_type = context.attributes().is_some_and(|attributes| attributes.contains_key("type"));
+    if has_type { "json" } else { "module" }
 }
 
 // Same rationale as `ResolveContext` above: kept compiled for marshalling
@@ -6684,22 +6858,18 @@ type PackageFormat = Option<Option<&'static str>>;
 /// The [`PackageFormat`] of `path`. The resolution that found it describes the package of the
 /// request, and a symbolic link there can lead to a file of another package. So this looks from
 /// the file itself, once for each directory.
-fn package_file_format(resolver: &Resolver, path: &Path) -> PackageFormat {
+fn package_file_format(context: &LoaderContext, resolver: &Resolver, path: &Path) -> PackageFormat {
     match path.extension()?.to_str()? {
         "mjs" => return Some(Some("module")),
         "cjs" => return Some(Some("commonjs")),
         "js" => {}
         _ => return None,
     }
-    let directory = path.parent()?;
-    let context = loader_context();
-    let formats = || context.package_formats.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(format) = formats().get(directory) {
-        return *format;
+    let formats = &context.package_formats;
+    if let Some(format) = formats.get(path) {
+        return format;
     }
-    let name = format!("./{}", path.file_name()?.to_str()?);
-    let (base, specifier) = resolver_request(directory, &name)?;
-    let file = resolver.resolve(&base, &specifier).ok()?;
+    let file = resolve_own(resolver, path)?;
     if file.path() != path {
         return None;
     }
@@ -6710,7 +6880,7 @@ fn package_file_format(resolver: &Resolver, path: &Path) -> PackageFormat {
         Some(ModuleType::CommonJs) => Some("commonjs"),
         _ => None,
     });
-    formats().insert(directory.to_path_buf(), format);
+    formats.insert(path, format);
     format
 }
 
