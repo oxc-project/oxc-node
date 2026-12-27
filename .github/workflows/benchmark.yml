@@ -30,7 +30,7 @@ jobs:
   seabed:
     name: Seabed
     # Seabed's tools are built for this image only.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       id-token: write # Authenticates the upload to Seabed.
