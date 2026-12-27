@@ -303,7 +303,7 @@ export declare function transformsDep(path: string): boolean
 
 /**
  * The files a tsconfig `paths` alias or `baseUrl` maps a bare `require()` request to,
- * in the order to try them. Not checked on disk: `register.mjs` resolves each one with
+ * in the order to try them. Not checked on disk: `loader.mjs` resolves each one with
  * Node.js' CommonJS resolution, ahead of the request itself.
  *
  * An import resolves through [`create_resolve`], which applies the importer's tsconfig

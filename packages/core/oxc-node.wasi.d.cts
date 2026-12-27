@@ -98,7 +98,7 @@ export declare function getImportGlob(): boolean;
  * send a wrapper that forwards the answer to another binding back to the
  * environment variable instead.
  *
- * `register.mjs` hands it to the `module.register()` hook thread. Under WASI
+ * `loader.mjs` hands it to the `module.register()` hook thread. Under WASI
  * that thread instantiates its own copy of the binding, which starts out with
  * no override of its own.
  */
@@ -107,7 +107,7 @@ export declare function getTransformDeps(): string | null;
 /**
  * The path last passed to [`set_tsconfig_path`], exactly as given, or `null`.
  *
- * `register.mjs` hands it to the `module.register()` hook thread. Under WASI
+ * `loader.mjs` hands it to the `module.register()` hook thread. Under WASI
  * that thread instantiates its own copy of the binding, which starts out with
  * no override of its own.
  */
@@ -282,7 +282,7 @@ export declare function transformModuleRunner(
 
 /**
  * Whether the mode in effect transforms a `node_modules` file at `path`, for
- * the `pirates` matcher in `register.mjs`. Asking the binding keeps
+ * the `pirates` matcher in `loader.mjs`. Asking the binding keeps
  * `OXC_TRANSFORM_ALL`'s grammar and the TypeScript-family extensions in one
  * place, and — unlike a mode snapshotted at module evaluation — honours a
  * `setTransformDeps` call made after `@oxc-node/core/register` loaded.
