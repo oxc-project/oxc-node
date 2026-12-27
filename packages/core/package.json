@@ -21,6 +21,7 @@
     "cjs-resolve.d.mts",
     "cjs-resolve.mjs",
     "compiled-file.mjs",
+    "esm-outermost.mjs",
     "esm.mjs",
     "importer.d.mts",
     "importer.mjs",

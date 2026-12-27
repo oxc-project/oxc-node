@@ -8,7 +8,7 @@ import * as workerThreads from "node:worker_threads";
 import { addHook } from "pirates";
 
 import { createResolveFilename } from "./cjs-resolve.mjs";
-import { installRunner, removeRunner } from "./compiled-file.mjs";
+import { adaptHooks, isComplete } from "./compiled-file.mjs";
 import {
   OxcTransformer,
   createResolve,
@@ -213,9 +213,8 @@ const earlierCjsHandler = Module._extensions[".cjs"];
 
 addHook(
   (code, filename) => {
-    const compiled = removeRunner(code);
-    if (compiled !== undefined) {
-      return compiled;
+    if (isComplete(code)) {
+      return code;
     }
     let output;
     try {
@@ -470,6 +469,10 @@ function canRegisterSyncHooks() {
   return major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
 }
 
+// `OXC_ASYNC_HOOKS` keeps the `require()` that Node.js gives a compiled file where it has none of
+// the defects that `compiled-file.mjs` names.
+const usesLoader = !canRegisterSyncHooks();
+
 /**
  * Registers the hooks on the thread of `module.register()`.
  */
@@ -487,8 +490,7 @@ function registerOnHookThread() {
       transformDeps: freezeTransformDeps(),
       // No deadline: the switch as it is now, on the thread that registers.
       importGlob: getImportGlob(),
-      // `OXC_ASYNC_HOOKS` keeps the `require()` of Node.js where it has no such defects.
-      addsRunner: !canRegisterSyncHooks() && installRunner(),
+      usesLoader,
       watchPort,
     },
     transferList: watchPort ? [watchPort] : [],
@@ -533,4 +535,18 @@ if (workerThreads.isInternalThread) {
   syncBuiltinESMExports();
 } else {
   registerOnHookThread();
+  if (usesLoader) {
+    // The hooks that the program registers must not get the format that `compiled-file.mjs`
+    // gives a compiled file. A program that read these functions earlier calls those of Node.js,
+    // and its hooks get that format.
+    Module.register = (...args) => {
+      const result = register(...args);
+      register("./esm-outermost.mjs", import.meta.url);
+      return result;
+    };
+    if (registerHooks) {
+      Module.registerHooks = (hooks) => registerHooks(adaptHooks(hooks));
+    }
+    syncBuiltinESMExports();
+  }
 }
