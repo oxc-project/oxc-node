@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   cpSync,
   mkdirSync,
@@ -14,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { helperTag } from "@oxc-node/core";
 import { afterAll, describe, expect, test } from "vitest";
 
 /**
@@ -364,12 +364,7 @@ const hasNativeBinding = readdirSync(CORE).some((name) => name.endsWith(".node")
 // The tag a copy stamps into its helper specifiers is the hash of its folder's URL,
 // which Node.js realpaths — `/tmp` is `/private/tmp` on macOS — so the same function
 // derives it here to write tagged specifiers into test files.
-const copyTag = (copy: string) =>
-  "c" +
-  createHash("sha256")
-    .update(`${pathToFileURL(realpathSync(copy)).href}/`)
-    .digest("hex")
-    .slice(0, 12);
+const copyTag = (copy: string) => helperTag(`${pathToFileURL(realpathSync(copy)).href}/`);
 
 describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => {
   // Copies must be real directories, not symlinks to one path: Node.js keys the module

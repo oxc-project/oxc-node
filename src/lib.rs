@@ -4,7 +4,9 @@ use std::{
     collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
-    fs, io, iter, mem,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io, iter, mem,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock, PoisonError,
@@ -944,6 +946,8 @@ struct LoaderContext {
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
+    /// What [`package_file_format`] found for the `.js` files of each directory.
+    package_formats: Mutex<HashMap<PathBuf, PackageFormat>>,
     /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
     /// each with where that scan ends.
     scanned_unreadable: Mutex<HashSet<(PathBuf, ScanEnd)>>,
@@ -1450,6 +1454,16 @@ fn first_preload_is(names: &[String], node_options: Option<&str>, exec_argv: &[S
         *first = first.or(value);
     }
     required.or(imported).is_some_and(|first| names.iter().any(|name| name == first))
+}
+
+/// The tag that a copy of the loader puts in the helper imports that it emits, such as `c0123` in
+/// `@oxc-node/core@c0123/helpers/decorate`. It tells the copies in one process apart by their
+/// `directory`, and is the same on each thread.
+#[cfg_attr(feature = "napi", napi)]
+pub fn helper_tag(directory: String) -> String {
+    let mut hasher = DefaultHasher::new();
+    directory.hash(&mut hasher);
+    format!("c{:016x}", hasher.finish())
 }
 
 /// Whether one of `names` is the first module that Node.js preloads in this process, so that no
@@ -4958,11 +4972,22 @@ fn breaks_inside(line_starts: &[usize], mut ranges: Vec<(u32, u32)>) -> Vec<bool
 pub struct ResolveContext {
     /// Export conditions of the relevant `package.json`
     pub conditions: Vec<String>,
-    /// An object whose key-value pairs represent the assertions for the module to import
-    pub import_attributes: HashMap<String, String>,
+    /// An object whose key-value pairs represent the assertions for the module to import.
+    /// `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+    pub import_attributes: Either<HashMap<String, String>, Null>,
 
     #[napi(js_name = "parentURL")]
     pub parent_url: Option<String>,
+}
+
+impl ResolveContext {
+    /// The import attributes, or `None` for a request without any.
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        match &self.import_attributes {
+            Either::A(attributes) if !attributes.is_empty() => Some(attributes),
+            _ => None,
+        }
+    }
 }
 
 #[napi(object)]
@@ -5465,11 +5490,11 @@ fn resolve_file<'env>(
     // and `commonjs-typescript` send a dependency this process transforms
     // back to Node.js' type-stripping translator, which refuses
     // `node_modules` outright before `load` can run (issue #821).
-    if !context.import_attributes.is_empty() {
+    if let Some(attributes) = context.attributes() {
         tracing::debug!(
             "short-circuiting import attributes resolve: {}, attributes: {:?}",
             specifier,
-            context.import_attributes
+            attributes
         );
         return fixup_typescript_dep_format(next_resolve.call((specifier, Some(context)).into())?);
     };
@@ -5578,7 +5603,8 @@ fn resolve_file<'env>(
 /// The format to report for a JSON module: `json` when the caller wrote an import
 /// attribute, `module` otherwise so that [`load`] can synthesise its named exports.
 fn json_format(context: &ResolveContext) -> &'static str {
-    if context.import_attributes.contains_key("type") { "json" } else { "module" }
+    let has_type = context.attributes().is_some_and(|attributes| attributes.contains_key("type"));
+    if has_type { "json" } else { "module" }
 }
 
 // Same rationale as `ResolveContext` above: kept compiled for marshalling
@@ -6617,33 +6643,42 @@ fn node_keeps_url(path: &Path, url: &str) -> bool {
         && !has_encoded_separator(url)
 }
 
-/// The format that Node.js reports for `path`, a JavaScript file in `node_modules`. `Some(None)` is
-/// a `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
+/// The format that Node.js reports for a JavaScript file in `node_modules`. `Some(None)` is a
+/// `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
 /// it loads the file. `None` leaves the answer to Node.js.
-#[allow(clippy::option_option)]
-fn package_file_format(resolver: &Resolver, path: &Path) -> Option<Option<&'static str>> {
+type PackageFormat = Option<Option<&'static str>>;
+
+/// The [`PackageFormat`] of `path`. The resolution that found it describes the package of the
+/// request, and a symbolic link there can lead to a file of another package. So this looks from
+/// the file itself, once for each directory.
+fn package_file_format(resolver: &Resolver, path: &Path) -> PackageFormat {
     match path.extension()?.to_str()? {
-        "mjs" => Some(Some("module")),
-        "cjs" => Some(Some("commonjs")),
-        "js" => {
-            // The resolution that found `path` describes the package of the request, and a symbolic
-            // link there can lead to a file of another package. This one starts from the file.
-            let name = format!("./{}", path.file_name()?.to_str()?);
-            let (directory, specifier) = resolver_request(path.parent()?, &name)?;
-            let file = resolver.resolve(&directory, &specifier).ok()?;
-            // Without a `package.json` in the package, the resolver goes on to the one above
-            // `node_modules`, and Node.js does not.
-            if file.path() != path || file.package_json().is_none() {
-                return None;
-            }
-            Some(match file.module_type() {
-                Some(ModuleType::Module) => Some("module"),
-                Some(ModuleType::CommonJs) => Some("commonjs"),
-                _ => None,
-            })
-        }
-        _ => None,
+        "mjs" => return Some(Some("module")),
+        "cjs" => return Some(Some("commonjs")),
+        "js" => {}
+        _ => return None,
     }
+    let directory = path.parent()?;
+    let context = loader_context();
+    let formats = || context.package_formats.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(format) = formats().get(directory) {
+        return *format;
+    }
+    let name = format!("./{}", path.file_name()?.to_str()?);
+    let (base, specifier) = resolver_request(directory, &name)?;
+    let file = resolver.resolve(&base, &specifier).ok()?;
+    if file.path() != path {
+        return None;
+    }
+    // Without a `package.json` in the package, the resolver goes on to the one above
+    // `node_modules`, and Node.js does not.
+    let format = file.package_json().map(|_| match file.module_type() {
+        Some(ModuleType::Module) => Some("module"),
+        Some(ModuleType::CommonJs) => Some("commonjs"),
+        _ => None,
+    });
+    formats().insert(directory.to_path_buf(), format);
+    format
 }
 
 /// The answer of the resolve hook that needs no `nextResolve`.

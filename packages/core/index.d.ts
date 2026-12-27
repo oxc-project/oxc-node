@@ -123,6 +123,13 @@ export declare function getTransformDeps(): string | null
 export declare function getTsconfigPath(): string | null
 
 /**
+ * The tag that a copy of the loader puts in the helper imports that it emits, such as `c0123` in
+ * `@oxc-node/core@c0123/helpers/decorate`. It tells the copies in one process apart by their
+ * `directory`, and is the same on each thread.
+ */
+export declare function helperTag(directory: string): string
+
+/**
  * Initialize this loader from a frozen tsconfig selection. A missing or empty path
  * selects discovery without reading environment variables. The optional source
  * preserves the original diagnostic label: `setTsconfigPath()`, `TS_NODE_PROJECT`,
@@ -197,8 +204,11 @@ export interface RequireOutput {
 export interface ResolveContext {
   /** Export conditions of the relevant `package.json` */
   conditions: Array<string>
-  /** An object whose key-value pairs represent the assertions for the module to import */
-  importAttributes: Record<string, string>
+  /**
+   * An object whose key-value pairs represent the assertions for the module to import.
+   * `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+   */
+  importAttributes: Record<string, string> | null
   parentURL?: string
 }
 

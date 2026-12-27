@@ -6,7 +6,11 @@
 //
 // Public as `@oxc-node/core/signal-ack`, for a loader of its own (issue #871).
 // The protocol is in the README, "Embedding the watcher".
-import { connect } from "node:net";
+import { createRequire } from "node:module";
+
+// Not `import`, so that only a process that acks loads `node:net`. Node.js before 20.16 and 22.3
+// has no `getBuiltinModule`, and a copy of this file bundled to CommonJS has no `import.meta.url`.
+const builtin = process.getBuiltinModule?.bind(process) ?? createRequire(import.meta.url);
 
 /**
  * Ack every SIGINT this process gets, for as long as the app listens for SIGINT
@@ -56,7 +60,7 @@ export function installSignalAck() {
     installed = true;
     raise();
     if (!socket) {
-      socket = connect(path);
+      socket = builtin("node:net").connect(path);
       socket.on("error", () => {
         socket = null;
       });

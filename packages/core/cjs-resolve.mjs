@@ -1,21 +1,25 @@
 // The CommonJS resolver, public as `@oxc-node/core/cjs-resolve` for a custom loader.
 // Importing it loads no binding: the caller passes its own.
-import { readFileSync, realpathSync, statSync } from "node:fs";
 import * as NodeModule from "node:module";
-import {
+
+import { flush } from "./watch-report.mjs";
+
+// Faster than `import`: see `watch-report.mjs`.
+const builtin =
+  process.getBuiltinModule?.bind(process) ?? NodeModule.createRequire(import.meta.url);
+const { readFileSync, realpathSync, statSync } = builtin("node:fs");
+const {
   basename,
   dirname,
   extname,
   isAbsolute,
   join,
   relative,
-  resolve as resolvePath,
+  resolve: resolvePath,
   sep,
-} from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseEnv } from "node:util";
-
-import { flush } from "./watch-report.mjs";
+} = builtin("node:path");
+const { fileURLToPath, pathToFileURL } = builtin("node:url");
+const { parseEnv } = builtin("node:util");
 
 const { Module } = NodeModule;
 // Older Node.js versions have no `isBuiltin`.
