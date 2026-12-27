@@ -36,11 +36,11 @@ export const SYNC_HOOKS =
   (major === 24 && (minor > 11 || (minor === 11 && patch >= 1))) ||
   (major === 22 && (minor > 22 || (minor === 22 && patch >= 3)));
 /**
- * Whether files imported in parallel load on the thread of `module.register()` when a compiled one
- * shares an ES module with the others.
+ * Whether files imported in parallel always load on the thread of `module.register()` when a
+ * compiled one shares an ES module with the others. On other releases it depends on the timing.
  */
 export const LOADS_ROUTES_ON_HOOK_THREAD =
-  major === 22 || (major === 24 && minor >= 18) || (major === 26 && minor >= 2) || major > 26;
+  major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
 /** Whether Node.js can `require()` the loader on the thread of `module.register()`. */
 export const REQUIRES_ON_HOOK_THREAD =
   (major === 24 && minor >= 12) || (major === 25 && minor >= 2) || major > 25;

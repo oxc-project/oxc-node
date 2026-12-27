@@ -609,9 +609,9 @@ Node.js cannot `require()` an ES module that an `import()` still loads. It fails
 `ERR_REQUIRE_ESM_RACE_CONDITION`, or with `ERR_INTERNAL_ASSERTION` in old releases. This can
 occur when a program imports files in parallel and a compiled one shares an ES module
 with the others, for example `Promise.all()` over the routes of
-[`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 22.x, on
-24.18 and later 24.x releases, and from 26.2, you can set
-[`OXC_ASYNC_HOOKS=1`](#module-hooks) instead. Node.js 26.14 loads most ES modules synchronously
+[`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 24.18
+and later 24.x releases, and from 26.2, you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks)
+instead. Node.js 26.14 loads most ES modules synchronously
 ([nodejs/node#62530](https://github.com/nodejs/node/pull/62530)), so this is rare there.
 
 On Node.js before 24.18, 25.x, 26.0 and 26.1, the hooks that your program registers with
