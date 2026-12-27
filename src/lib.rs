@@ -2021,8 +2021,22 @@ fn loader_requires_esm(major: u32, minor: u32, patch: u32) -> bool {
     }
 }
 
-/// Whether the `require()` that Node.js gives to source from a load hook cannot link an ES
-/// module that has imports. Set, as above, once `detect_runtime_syntax` runs.
+/// Whether the `require()` that Node.js gives to source from a load hook runs the text on the
+/// disk of a CommonJS file whose source the hook leaves out, with the types of a TypeScript
+/// file. Set, as above, once `detect_runtime_syntax` runs.
+static REQUIRE_READS_DISK: AtomicBool = AtomicBool::new(false);
+
+/// Whether a Node.js version sets [`REQUIRE_READS_DISK`], among those that
+/// [`loader_requires_esm`] accepts. nodejs/node#62920 fixed it in 24.18.0 and 26.2.0.
+fn loader_reads_disk(major: u32, minor: u32) -> bool {
+    match major {
+        24 => minor < 18,
+        26 => minor < 2,
+        major => major < 26,
+    }
+}
+
+/// Whether that `require()` also cannot link an ES module that has imports.
 static REQUIRE_CANNOT_LINK: AtomicBool = AtomicBool::new(false);
 
 /// Whether a Node.js version sets [`REQUIRE_CANNOT_LINK`], among those that
@@ -2058,6 +2072,8 @@ pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
     if let Ok(version) = env.get_node_version() {
         NATIVE_EXPLICIT_RESOURCE_MANAGEMENT
             .store(version.major >= NATIVE_EXPLICIT_RESOURCE_MANAGEMENT_SINCE, Ordering::Relaxed);
+        REQUIRE_READS_DISK
+            .store(loader_reads_disk(version.major, version.minor), Ordering::Relaxed);
         REQUIRE_CANNOT_LINK
             .store(loader_cannot_link(version.major, version.minor), Ordering::Relaxed);
         context.keeps_es_modules.store(
@@ -3576,10 +3592,11 @@ const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
 
-/// Lets a file that the load hook compiles to CommonJS load an ES module that has imports,
-/// where [`REQUIRE_CANNOT_LINK`] says that its `require()` cannot. The hook has to return
-/// the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs that
-/// source with a `require()` of its own.
+/// Lets a file that the load hook compiles to CommonJS load a TypeScript file that the
+/// CommonJS loader compiles, where [`REQUIRE_READS_DISK`] says that its `require()` cannot,
+/// and an ES module that has imports, where [`REQUIRE_CANNOT_LINK`] does. The hook has to
+/// return the source, from which `cjs-module-lexer` reads the named exports, and Node.js runs
+/// that source with a `require()` of its own.
 const LINKING_REQUIRE: &str = include_str!("linking_require.js");
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
@@ -4056,8 +4073,9 @@ fn lower_runner_to_commonjs<'a>(
     }
 
     let mut prelude = String::from("\"use strict\";\n");
-    if load_hook && REQUIRE_CANNOT_LINK.load(Ordering::Relaxed) {
-        prelude.push_str(LINKING_REQUIRE);
+    if load_hook && REQUIRE_READS_DISK.load(Ordering::Relaxed) {
+        let cannot_link = REQUIRE_CANNOT_LINK.load(Ordering::Relaxed);
+        prelude.push_str(&LINKING_REQUIRE.replace("CANNOT_LINK", &cannot_link.to_string()));
     }
     let helpers_start = prelude.len();
     prelude.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
@@ -7305,6 +7323,23 @@ mod tests {
                 lowers,
                 "{version:?}"
             );
+        }
+    }
+
+    #[test]
+    fn loader_reads_disk_versions() {
+        for (version, reads_disk) in [
+            ((22, 24), true),
+            ((24, 11), true),
+            ((24, 17), true),
+            ((24, 18), false),
+            ((25, 1), true),
+            ((25, 9), true),
+            ((26, 1), true),
+            ((26, 2), false),
+            ((27, 0), false),
+        ] {
+            assert_eq!(super::loader_reads_disk(version.0, version.1), reads_disk, "{version:?}");
         }
     }
 
