@@ -42,8 +42,8 @@
   let running = 0;
   // The symbol with which Node.js marks a file that the CommonJS loader did not start.
   let unstarted;
-  // The handler of `shareJson`.
-  let readSharedJson;
+  // The handlers of `shareJson`. The program can put an earlier one back.
+  const sharedJson = new WeakSet();
 
   // Whether an ES module has the start and the end of a static import or a re-export. Text in
   // a comment can match too, which costs only the import by another module.
@@ -233,10 +233,10 @@
     // has at the time of the request. The program can replace the handler or freeze the object.
     const shareJson = () => {
       const read = Module._extensions[".json"];
-      if (!read || read === readSharedJson) {
+      if (!read || sharedJson.has(read)) {
         return;
       }
-      readSharedJson = function (file, path) {
+      const readShared = function (file, path) {
         needStack(100);
         Reflect.apply(read, this, arguments);
         const cache = Module._cache;
@@ -269,7 +269,8 @@
           Object.defineProperty(cache, path, entry);
         }
       };
-      Reflect.set(Module._extensions, ".json", readSharedJson);
+      sharedJson.add(readShared);
+      Reflect.set(Module._extensions, ".json", readShared);
     };
 
     // Runs an ES module that imports the module with these results.

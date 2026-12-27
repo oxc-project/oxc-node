@@ -787,6 +787,21 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
     expect(run(root, "./main.ts", ["--no-warnings"])).toBe("1 2 2\n");
   });
 
+  test("keeps one handler for JSON files while a program replaces and restores it", () => {
+    const root = fixture({
+      "typed.ts": "const value: number = 1;\nmodule.exports = { value };\n",
+      "main.ts":
+        'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\n' +
+        'const file = load.resolve("./typed.ts");\n' +
+        'const read = () => {\n  delete load.cache[file];\n  require("./typed");\n' +
+        '  return load.extensions[".json"]!;\n};\nconst first = read();\n' +
+        "for (let round = 0; round < 3; round += 1) {\n" +
+        '  load.extensions[".json"] = (module, path) => first(module, path);\n  read();\n' +
+        '  load.extensions[".json"] = first;\n  console.log(read() === first);\n}\n',
+    });
+    expect(run(root, "./main.ts", ["--no-warnings"])).toBe("true\ntrue\ntrue\n");
+  });
+
   test("runs a program that freezes `require.extensions`", () => {
     const root = fixture({
       "typed.ts": 'const data: object = require("./data.json");\nmodule.exports = data;\n',
