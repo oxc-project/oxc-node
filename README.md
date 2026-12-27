@@ -442,7 +442,8 @@ relative path resolves against the working directory, just as theirs does. The
 config is read once per JavaScript thread, so call `setTsconfigPath` before the
 first transform or resolve. On the asynchronous `module.register()` path, call it
 before importing `@oxc-node/core/register`, which fixes the config for the hook
-thread. Calling it later with a different path throws.
+thread. On the synchronous path, the first `module.register()` call of the
+program does that. Calling it later with a different path throws.
 
 Each worker has independent configuration and resolver caches. A worker can select
 a different tsconfig or clear its config variables without changing its parent.
@@ -453,6 +454,33 @@ The supported `tsconfig.json` options are used for resolution and
 transformation. These include path aliases, module and JSX settings, legacy
 decorators and decorator metadata, class-field semantics, and relative import
 extension rewriting.
+
+### Module hooks
+
+`@oxc-node/core/register` uses the synchronous `module.registerHooks()` on Node.js 24.18
+and later 24.x releases, and from 26.2. Other releases run the hooks on the thread of
+`module.register()`.
+
+When your program calls `module.register()`, oxc-node first moves its own hooks to that
+thread. Your hook then gets each specifier as the program wrote it, and can be a
+TypeScript file. oxc-node does not see the call of a program that read `register` from
+`node:module` before it loaded `@oxc-node/core/register`. Such a program can read
+`register` later, or set `OXC_ASYNC_HOOKS=1` to use that thread from the start:
+
+```js
+const { register } = require("node:module");
+
+process.env.OXC_ASYNC_HOOKS = "1";
+require("@oxc-node/core/register");
+register("./hooks.js", require("node:url").pathToFileURL(__filename));
+```
+
+Absent, empty, `0` and `false` keep the synchronous hooks.
+
+Node.js runs the last hook of `module.registerHooks()` first. A `resolve` hook that your
+program registers before `@oxc-node/core/register` gets the URL that oxc-node found, so
+register it after that import. Register a `load` hook that returns TypeScript before the
+import. oxc-node compiles its source until the hooks move to the other thread.
 
 ### Decorators
 
@@ -570,6 +598,15 @@ from a file loaded that way needs
 has from 22.22.3. Earlier releases fail with `TypeError: Cannot read properties of
 undefined (reading 'exports')`.
 
+Node.js cannot `require()` an ES module that an `import()` still loads. It fails with
+`ERR_REQUIRE_ESM_RACE_CONDITION`, or with `ERR_INTERNAL_ASSERTION` in old releases. This can
+occur when a program imports files in parallel and a compiled one shares an ES module
+with the others, for example `Promise.all()` over the routes of
+[`import.meta.glob`](#glob-imports). Await one import after the other. On Node.js 24.18
+and later 24.x releases, and from 26.2, you can set [`OXC_ASYNC_HOOKS=1`](#module-hooks)
+instead. Node.js 26.14 loads most ES modules synchronously
+([nodejs/node#62530](https://github.com/nodejs/node/pull/62530)), so this is rare there.
+
 ### Dependencies
 
 The loader does not transform files in `node_modules` by default. Set
@@ -595,10 +632,11 @@ way takes precedence over `OXC_TRANSFORM_ALL`, and `null`
 clears the override. The mode is read once per JavaScript thread, so call
 `setTransformDeps` before the first transform or resolve; on the
 `module.register()` path the deadline is the `register` import itself, which
-fixes the mode for the hook thread. Calling it later with a different mode
-throws. Native hook threads and WASI copies both receive the mode in effect when
-`@oxc-node/core/register` is imported. Workers can choose different dependency
-policies without changing each other.
+fixes the mode for the hook thread. On the synchronous path, the first
+`module.register()` call of the program does that. Calling it later with a
+different mode throws. Native hook threads and WASI copies both receive the mode
+in effect at that deadline. Workers can choose different dependency policies
+without changing each other.
 
 `OXC_TRANSFORM_ALL=typescript` predates no older release: a version before
 this one reads any non-empty, non-`0`/`false` value as transform-all, so if an
@@ -628,8 +666,8 @@ The binding reads the variable when it transforms a file, so the loader,
 the loader can call `setImportGlob(true)` or `setImportGlob(false)` instead,
 whatever the variable says; `getImportGlob()` returns the value in effect. The
 switch is per JavaScript thread and has no deadline: a file transformed after
-the call follows it. `@oxc-node/core/register` passes it on to the
-`module.register()` hook thread.
+the call follows it. The `module.register()` hook thread keeps the value from when
+[the hooks go there](#module-hooks).
 
 ```js
 import { setImportGlob } from "@oxc-node/core";

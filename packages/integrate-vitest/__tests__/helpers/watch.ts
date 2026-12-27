@@ -24,7 +24,18 @@ import { fileURLToPath } from "node:url";
 export const CLI = fileURLToPath(new URL("../../../cli/dist/index.js", import.meta.url));
 const CORE = dirname(fileURLToPath(new URL("../../../core/register.mjs", import.meta.url)));
 const CLI_PACKAGE = fileURLToPath(new URL("../../../cli", import.meta.url));
-export const MAJOR = Number(process.versions.node.split(".")[0]);
+const [major, minor] = process.versions.node.split(".", 2).map(Number);
+export const MAJOR = major;
+/**
+ * Whether this release runs the hooks on the thread of the program, with
+ * `module.registerHooks()`. The others run them on a thread of their own, with
+ * `module.register()`.
+ */
+export const SYNC_HOOKS =
+  major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
+/** Whether Node.js can `require()` the loader on the thread of `module.register()`. */
+export const REQUIRES_ON_HOOK_THREAD =
+  (major === 24 && minor >= 12) || (major === 25 && minor >= 2) || major > 25;
 export const POSIX = process.platform !== "win32";
 /** These run under QEMU in CI, where file events and timers are too slow to time. */
 export const EMULATED = ["s390x", "ppc64", "arm"].includes(process.arch);

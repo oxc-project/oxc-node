@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import * as NodeModule from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import util from "node:util";
-import { isMainThread } from "node:worker_threads";
+// `isInternalThread` is not in Node.js before 22.14, and an ES module cannot import such a name.
+import * as workerThreads from "node:worker_threads";
 
 import { addHook } from "pirates";
 
@@ -26,7 +27,7 @@ import { installSignalAck } from "./signal-ack.mjs";
 import { createRelay, flush, reportLoads, watchSink, withFlush } from "./watch-report.mjs";
 
 // A no-op unless oxnode set OXNODE_SIGNAL_ACK for this process.
-if (isMainThread) {
+if (workerThreads.isMainThread) {
   installSignalAck();
 }
 
@@ -39,7 +40,14 @@ if (watch) {
 }
 
 // Destructure from NodeModule namespace to support older Node.js versions
-const { Module, createRequire, register, registerHooks, setSourceMapsSupport } = NodeModule;
+const {
+  Module,
+  createRequire,
+  register,
+  registerHooks,
+  setSourceMapsSupport,
+  syncBuiltinESMExports,
+} = NodeModule;
 
 const DEFAULT_EXTENSIONS = new Set([
   ".js",
@@ -203,8 +211,16 @@ const REQUIRE_ASYNC_MODULE_MESSAGE =
 const CJS_HANDLER = Symbol.for("@oxc-node/core:cjsHandler");
 const earlierCjsHandler = Module._extensions[".cjs"];
 
+// What the synchronous `load` hook compiled to CommonJS, by path. Node.js gives it to the
+// handler of the file, and to compile it again would lose the columns of its source map.
+const compiled = new Map();
+
 addHook(
   (code, filename) => {
+    if (compiled.get(filename) === code) {
+      compiled.delete(filename);
+      return code;
+    }
     let output;
     try {
       output = transformer.transformForRequire(filename, code);
@@ -310,6 +326,36 @@ function isCommonJsRequire(context) {
 }
 
 /**
+ * Calls the binding with a hook that it can call, and throws what the hook threw. The binding
+ * throws a new error with only the message, under WASI always, and elsewhere for an error that
+ * Node.js brought from the thread of `module.register()`.
+ *
+ * @template {(...args: any[]) => any} Next
+ * @template Result
+ * @param {Next} next
+ * @param {(next: Next) => Result} call
+ * @returns {Result}
+ */
+function callBinding(next, call) {
+  let failed = false;
+  let thrown;
+  const keepError = (...args) => {
+    try {
+      return next(...args);
+    } catch (error) {
+      failed = true;
+      thrown = error;
+      throw error;
+    }
+  };
+  try {
+    return call(/** @type {Next} */ (keepError));
+  } catch (error) {
+    throw failed ? thrown : error;
+  }
+}
+
+/**
  * @type {import('node:module').ResolveHook}
  */
 function resolve(specifier, context, nextResolve) {
@@ -346,13 +392,15 @@ function resolve(specifier, context, nextResolve) {
       throw error;
     }
   }
-  return createResolve(
-    {
-      getCurrentDirectory: () => process.cwd(),
-    },
-    specifier,
-    context,
-    nextResolve,
+  return callBinding(nextResolve, (next) =>
+    createResolve(
+      {
+        getCurrentDirectory: () => process.cwd(),
+      },
+      specifier,
+      context,
+      next,
+    ),
   );
 }
 
@@ -370,7 +418,7 @@ function load(url, context, nextLoad) {
   // file, so transforming it here would run the transform twice (issue #820). A source
   // that is not the file came from another hook and is kept — for a `data:` or custom
   // scheme there is no file to defer to.
-  const result = oxcLoad(url, context, nextLoad, HELPER_MODULE_NAME);
+  const result = callBinding(nextLoad, (next) => oxcLoad(url, context, next, HELPER_MODULE_NAME));
   // A CommonJS result carrying no source of its own is left to the CommonJS machinery,
   // which compiles it through the `pirates` hook above and its accurate inline source
   // map. Returning transformed source here instead costs stack trace precision: a throw
@@ -390,6 +438,9 @@ function load(url, context, nextLoad) {
     // it incorrectly until https://github.com/nodejs/node/pull/62920.
     return { format: result.format, source: null, responseURL: result.responseURL ?? url };
   }
+  if (result.format === "commonjs" && url.startsWith("file:")) {
+    compiled.set(fileURLToPath(url), result.source);
+  }
   return result;
 }
 
@@ -407,14 +458,14 @@ function load(url, context, nextLoad) {
  * - Until https://github.com/nodejs/node/pull/62920 `require()` inside an imported
  *   CommonJS module short-circuited incorrectly whenever a synchronous load hook handed
  *   back source for it, so a `.ts` entry point in a CommonJS package could not
- *   `require()` its own files. Fixed in v26.2.0. The `load` hook above only defers a
- *   CommonJS result when its source is the file itself — when another hook, or a
- *   fileless URL, supplies the source it is transformed and returned — so this defect
- *   can still reach it. v26.2.0 stays the floor anyway: it is the first release where
- *   the synchronous hooks are complete regardless of what a hook returns, and every
- *   runtime below it keeps exactly the behaviour it has today.
+ *   `require()` its own files. Fixed in v24.18.0 and v26.2.0, and never in a 22.x or 25.x
+ *   release. The `load` hook above only defers a CommonJS result when its source is the
+ *   file itself. When another hook, or a fileless URL, supplies the source, it is
+ *   transformed and returned, so this defect can still reach it. The releases with the
+ *   fix are therefore the floor: there the synchronous hooks are complete regardless of
+ *   what a hook returns.
  *
- * Below v26.2.0 `module.register()` therefore stays in use, deprecation warning included.
+ * Every other release keeps `module.register()`, deprecation warning included.
  *
  * @returns {boolean}
  */
@@ -423,25 +474,13 @@ function canRegisterSyncHooks() {
     return false;
   }
   const [major, minor] = process.versions.node.split(".", 2).map(Number);
-  return major > 26 || (major === 26 && minor >= 2);
+  return major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
 }
 
-// `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and
-// runs the hooks on a separate thread. Prefer the synchronous, in-thread
-// `module.registerHooks()` on every runtime that implements it completely.
-if (canRegisterSyncHooks()) {
-  initTracing();
-  // A hook records what it read or looked for, and then reports it. Only a load expands
-  // globs.
-  registerHooks(
-    watch
-      ? {
-          load: withFlush(reportLoads(load, watch), watch, takeWatchDependencies, takeWatchGlobs),
-          resolve: withFlush(resolve, watch, takeWatchDependencies),
-        }
-      : { load, resolve },
-  );
-} else {
+/**
+ * Registers the hooks on the thread of `module.register()`.
+ */
+function registerOnHookThread() {
   // The hook thread has its own loader context, both natively and under WASI.
   // Freeze the effective settings here so a later setter cannot make CommonJS
   // and ESM use different configs. Send explicit discovery too: the hook thread's
@@ -460,4 +499,44 @@ if (canRegisterSyncHooks()) {
     },
     transferList: watchPort ? [watchPort] : [],
   });
+}
+
+// The values that turn `OXC_TRANSFORM_ALL` off do the same here.
+const asyncHooks = !["", "0", "false"].includes(process.env.OXC_ASYNC_HOOKS ?? "");
+
+// `module.register()` is deprecated — DEP0205, runtime-deprecated since v25.9.0 — and
+// runs the hooks on a separate thread. Prefer the synchronous, in-thread
+// `module.registerHooks()` on every runtime that implements it completely.
+if (workerThreads.isInternalThread) {
+  // Node.js runs the `--require` preloads again on the thread of `module.register()`. The
+  // thread that started it registers the hooks, and to register them here ends the program.
+} else if (!asyncHooks && canRegisterSyncHooks()) {
+  initTracing();
+  // A hook records what it read or looked for, and then reports it. Only a load expands
+  // globs.
+  let hooks = registerHooks(
+    watch
+      ? {
+          load: withFlush(reportLoads(load, watch), watch, takeWatchDependencies, takeWatchGlobs),
+          resolve: withFlush(resolve, watch, takeWatchDependencies),
+        }
+      : { load, resolve },
+  );
+  // Node.js runs these hooks before all hooks of `module.register()`. One that the program
+  // registers there would get the URL that `resolve` found in place of the specifier, and
+  // nothing would compile it if it is a TypeScript file. So the first call moves these hooks
+  // to that thread, where they are registered before the hook of the program. A program that
+  // read `register` earlier calls the function of Node.js: it needs `OXC_ASYNC_HOOKS`.
+  Module.register = (...args) => {
+    if (hooks) {
+      // First, because it throws when Node.js cannot start that thread.
+      registerOnHookThread();
+      hooks.deregister();
+      hooks = undefined;
+    }
+    return register(...args);
+  };
+  syncBuiltinESMExports();
+} else {
+  registerOnHookThread();
 }

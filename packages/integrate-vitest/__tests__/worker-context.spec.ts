@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, onTestFinished, test } from "vitest";
 
+import { SYNC_HOOKS } from "./helpers/watch.js";
+
 const CORE = fileURLToPath(new URL("../../core", import.meta.url));
 const FIELDS = `let writes = 0;
 class Base { set value(value: number) { writes++; } }
@@ -287,8 +289,7 @@ import { setTsconfigPath, setTransformDeps } from "@oxc-node/core";
 setTsconfigPath("one.json");
 setTransformDeps("typescript");
 await import("@oxc-node/core/register");
-const [major, minor] = process.versions.node.split(".").map(Number);
-const synchronous = major > 26 || (major === 26 && minor >= 2);
+const synchronous = ${SYNC_HOOKS};
 if (synchronous) {
   // In-thread hooks keep the existing first-resolve/transform deadline.
   setTsconfigPath("two.json");

@@ -334,8 +334,8 @@ test("setTsconfigPath applies to the ESM resolve and load hooks", () => {
   const root = createProject({
     "elsewhere/tsconfig.json": DECORATORS_TSCONFIG,
     "sub/entry.ts": DECORATED,
-    // An ES module is transformed on the `module.register()` hook thread below
-    // Node.js 26.2, which under WASI has its own copy of the binding.
+    // Without `module.registerHooks()`, an ES module is transformed on the hook thread,
+    // which under WASI has its own copy of the binding.
     "sub/entry.mts": DECORATED,
     "setup.mjs": `import { fileURLToPath } from "node:url";
 import { setTsconfigPath } from "@oxc-node/core";
