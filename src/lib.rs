@@ -962,6 +962,9 @@ struct LoaderContext {
     /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
     /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
     import_glob: Mutex<Option<bool>>,
+    /// Whether the maps that the loader adds to its code carry the source of the file, by
+    /// [`maps_are_inspected`]. Unset for an embedder without a JavaScript invocation.
+    maps_with_source: OnceLock<bool>,
 }
 
 thread_local! {
@@ -1548,6 +1551,58 @@ fn preserve_symlinks(env: &Env) -> PreserveSymlinks {
             read().unwrap_or_default()
         })
     })
+}
+
+/// Whether something may read the source of a file from its source map: a debugger, or a coverage
+/// tool.
+fn maps_are_inspected(
+    coverage: Option<&str>,
+    node_options: Option<&str>,
+    exec_argv: &[String],
+) -> bool {
+    let node_options = node_options.map(split_node_options).unwrap_or_default();
+    coverage.is_some_and(|directory| !directory.is_empty())
+        || node_options.iter().chain(exec_argv).any(|arg| {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            matches!(
+                name.replace('_', "-").as_str(),
+                "--inspect" | "--inspect-brk" | "--inspect-brk-node" | "--inspect-wait"
+            )
+        })
+}
+
+/// Settles [`LoaderContext::maps_with_source`] for this thread. In doubt, the maps have it.
+fn settle_maps_with_source(env: &Env) {
+    loader_context().maps_with_source.get_or_init(|| {
+        let read = || -> Result<bool> {
+            let process: Object = env.get_global()?.get_named_property("process")?;
+            let exec_argv: Vec<String> = process.get_named_property("execArgv")?;
+            let process_env: Object = process.get_named_property("env")?;
+            let coverage: Option<String> = process_env.get_named_property("NODE_V8_COVERAGE")?;
+            let node_options: Option<String> = process_env.get_named_property("NODE_OPTIONS")?;
+            Ok(maps_are_inspected(coverage.as_deref(), node_options.as_deref(), &exec_argv))
+        };
+        read().unwrap_or(true)
+    });
+}
+
+/// The map that the loader adds to its code. It leaves out the source where only Node.js reads
+/// the map, which takes the line that an error report shows from the file.
+fn loader_map(mut map: SourceMap<'static>) -> SourceMap<'static> {
+    let with_source = loader_context().maps_with_source.get().copied().unwrap_or(true);
+    if !with_source && map.get_sources().flatten().all(is_file_reference) {
+        map.set_source_contents(Vec::new());
+    }
+    map
+}
+
+/// Whether Node.js, which reads `source` as a URL, finds the file that it names: the load hook
+/// writes a URL, and the `require()` hook a path.
+fn is_file_reference(source: &str) -> bool {
+    source.starts_with("file:")
+        || source.starts_with('/')
+            && !source
+                .contains(|c: char| matches!(c, '%' | '#' | '?' | '\\') || c.is_ascii_control())
 }
 
 /// A resolver for one set of export conditions, one [`ExtensionOrder`] and
@@ -2437,8 +2492,9 @@ impl OxcTransformer {
         {
             return Ok(RequireOutput { code: code.clone(), map: None });
         }
+        settle_maps_with_source(&env);
         let output = self.transform_js(env, path, source)?;
-        let map = output.source_map();
+        let map = output.map.map(|map| loader_map(map).to_json_string());
         Ok(RequireOutput { code: output.code, map })
     }
 
@@ -5636,6 +5692,7 @@ pub fn load<'env>(
     // The environment comes from the callback: embedders call this without an `Env`.
     let env = Env::from_raw(next_load.value().env);
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    settle_maps_with_source(&env);
     tracing::debug!(url = ?url, context = ?context, "load");
     if url.starts_with("data:") || {
         match context.format {
@@ -5878,7 +5935,7 @@ fn transformed_source(output: Output) -> Either4<String, Uint8Array, Buffer, Nul
 fn code_with_inline_map(output: Output, end: &str) -> String {
     match output.map {
         Some(sm) => {
-            let sm = sm.to_data_url();
+            let sm = loader_map(sm).to_data_url();
             const SOURCEMAP_PREFIX: &str = "\n//# sourceMappingURL=";
             let len = output.code.len() + SOURCEMAP_PREFIX.len() + sm.len() + end.len();
             let mut output_code = String::with_capacity(len);
@@ -6861,6 +6918,22 @@ mod tests {
             split_node_options(r#" --a  "b c" --d="e \" f" "#),
             ["--a", "b c", r#"--d=e " f"#]
         );
+    }
+
+    #[test]
+    fn maps_are_inspected_by_a_debugger_and_by_coverage() {
+        let inspected = |coverage: Option<&str>, options: Option<&str>, argv: &[&str]| {
+            let argv = argv.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+            maps_are_inspected(coverage, options, &argv)
+        };
+        assert!(!inspected(None, None, &["--enable-source-maps", "--import", "x"]));
+        // Coverage is off with an empty directory, and a port alone starts no inspector.
+        assert!(!inspected(Some(""), None, &["--inspect-port=0"]));
+        assert!(inspected(Some("coverage"), None, &[]));
+        assert!(inspected(None, Some("--import x --inspect"), &[]));
+        for flag in ["--inspect", "--inspect=0", "--inspect-brk", "--inspect_wait"] {
+            assert!(inspected(None, None, &[flag]), "{flag}");
+        }
     }
 
     #[test]
