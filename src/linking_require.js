@@ -23,13 +23,14 @@
     // The program removed it.
     return (load) => load;
   }
-  const { fileURLToPath: toPath, pathToFileURL } = builtin("node:url");
+  const { fileURLToPath: toPath } = builtin("node:url");
   const { getCallSites, TextDecoder, types } = builtin("node:util");
   const { escape } = builtin("node:querystring");
   const decoder = new TextDecoder();
   const { runInNewContext } = builtin("node:vm");
   // Not its `readFileSync`, which a test can replace for a time.
   const fs = builtin("node:fs");
+  const { parse } = JSON;
   // The files that the load hook left to the CommonJS loader, by URL, and whether the `require()`
   // of a compiled file keeps them too.
   const allUncompiled = Object.create(null);
@@ -43,11 +44,8 @@
   let running = 0;
   // The symbol with which Node.js marks a file that the CommonJS loader did not start.
   let unstarted;
-  // Marks the function of `shareJson`, for the other copies of this script.
-  const SHARES_JSON = Symbol.for("@oxc-node/core:sharesJson");
-  // That function, and the one that it calls. The program can put the second one back.
-  let loadShared;
-  let loadFile;
+  // The last value of each JSON file that the CommonJS loader read, by path.
+  const allJson = Object.create(null);
 
   // Whether an ES module has the start and the end of a static import or a re-export. Text in
   // a comment can match too, which costs only the import by another module.
@@ -160,12 +158,107 @@
     return () => undo.forEach((restore) => restore());
   };
 
-  // Whether a request with this result runs no file. The loader of ES modules does not look at
-  // `Module._cache`, where a program can put a mock.
-  const isLoaded = ({ format, url }) =>
-    allLoaded[url] ||
-    url.startsWith("node:") ||
-    (!/^module\b/.test(format) && /^file:[^?#]+$/.test(url) && Module._cache[toPath(url)]?.loaded);
+  // Whether a request with this result runs no file. Only the loader of ES modules has import
+  // attributes. It does not run a file of `allLoaded` again, even one that still runs, and it
+  // does not look at `Module._cache`, where a program can put a mock.
+  const isLoaded = ({ importAttributes }, { format, url }) => {
+    if (url.startsWith("node:") || (importAttributes !== undefined && allLoaded[url])) {
+      return true;
+    }
+    try {
+      return (
+        !/^module\b/.test(format) &&
+        /^file:[^?#]+$/.test(url) &&
+        Module._cache[toPath(url)]?.loaded === true
+      );
+    } catch {
+      // A hook of the program can give a URL that is no path.
+      return false;
+    }
+  };
+
+  // Whether an accessor that calls this got its own call from this file of Node.js.
+  const isCalledFrom = (file, name) => {
+    const site = getCallSites(3, { sourceMap: false })[2];
+    return (
+      site?.scriptName === `node:internal/modules/${file}` &&
+      (name === undefined || site.functionName === name)
+    );
+  };
+
+  const isJson = (path) => {
+    try {
+      parse(fs.readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // The `require()` of a JavaScript file fails for a JSON file that the CommonJS loader read
+  // first, because Node.js then does not keep the file for it. This hides the file from the
+  // function of Node.js that looks for it.
+  const keepJson = (file, path) => {
+    const found = Object.getOwnPropertyDescriptor(Module._cache, path);
+    if (found?.value !== file || !found.configurable) {
+      return;
+    }
+    allJson[path] = file.exports;
+    let entry = file;
+    let hides;
+    Object.defineProperty(Module._cache, path, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (!isCalledFrom("esm/translators", "jsonStrategy")) {
+          return entry;
+        }
+        // That function then parses the text of the file, which can have changed. A handler of
+        // the program can also read a file that is not JSON.
+        hides ??= isJson(path);
+        return hides ? undefined : entry;
+      },
+      set(value) {
+        if (!isCalledFrom("esm/translators", "jsonStrategy")) {
+          entry = value;
+          return;
+        }
+        // The program can read the file again or replace its `exports`.
+        Object.defineProperty(value, "exports", {
+          get() {
+            const cached = Module._cache[path];
+            return cached ? cached.exports : allJson[path];
+          },
+        });
+      },
+    });
+  };
+
+  // Calls `keepJson` for each JSON file that the CommonJS loader reads from now on. Programs mark,
+  // compare and restore the handler, so only the CommonJS loader gets another one.
+  const shareJson = () => {
+    const found = Object.getOwnPropertyDescriptor(Module._extensions, ".json");
+    if (typeof found?.value !== "function" || !found.configurable) {
+      return;
+    }
+    let handler = found.value;
+    const readShared = function (file, path) {
+      const result = Reflect.apply(handler, this, arguments);
+      keepJson(file, path);
+      return result;
+    };
+    Object.defineProperty(Module._extensions, ".json", {
+      configurable: true,
+      enumerable: true,
+      get: () =>
+        typeof handler === "function" && isCalledFrom("cjs/loader") ? readShared : handler,
+      set(value) {
+        handler = value;
+      },
+    });
+  };
+
+  shareJson();
 
   return (load, module) => {
     if (load.cache) {
@@ -216,72 +309,6 @@
       return hooks;
     };
 
-    // The `require()` of a JavaScript file fails for a JSON file that the CommonJS loader read
-    // first. This lets Node.js keep each one for it. It leaves `require.extensions` as it is,
-    // because programs mark, compare and restore the handlers.
-    const shareJson = () => {
-      const found = Module.prototype.load;
-      if (loadShared ? found !== loadFile : typeof found !== "function" || found[SHARES_JSON]) {
-        return;
-      }
-      loadFile = found;
-      loadShared ??= function (path) {
-        const isJson = /[^\\/]\.json$/.test(path);
-        if (isJson) {
-          needStack(100);
-        }
-        const result = Reflect.apply(loadFile, this, arguments);
-        if (isJson) {
-          keepJson(this, path);
-        }
-        return result;
-      };
-      loadShared[SHARES_JSON] = true;
-      Reflect.set(Module.prototype, "load", loadShared);
-    };
-
-    // Makes Node.js keep a JSON file that the CommonJS loader read.
-    const keepJson = (file, path) => {
-      const cache = Module._cache;
-      const entry = Object.getOwnPropertyDescriptor(cache, path);
-      const { href: url } = pathToFileURL(path);
-      // Node.js uses the normalized path.
-      if (entry?.value !== file || !entry.configurable || toPath(url) !== path) {
-        return;
-      }
-      const before = current;
-      // The type keeps this apart from the modules of an `import` of the file.
-      const resolved = { url, importAttributes: { type: "oxc-node" } };
-      current = provide(module.filename, resolved, () => ({ format: "json", source: "null" }));
-      // Node.js puts its own module here, unless it finds one.
-      Object.defineProperty(cache, path, {
-        configurable: true,
-        enumerable: true,
-        get: () => undefined,
-        set(json) {
-          // The program can read the file again or replace its `exports`.
-          Object.defineProperty(json, "exports", {
-            configurable: true,
-            get: () => (Module._cache[path] ?? file).exports,
-            set(value) {
-              Object.defineProperty(json, "exports", { value, writable: true });
-            },
-          });
-          // If a `load` hook makes an ES module of the file, Node.js then sets the `exports`.
-          json.loaded = false;
-        },
-      });
-      try {
-        load(`node:${url}`);
-      } catch {
-        // The CommonJS loader has the file, so this is not an error.
-      } finally {
-        current.deregister();
-        current = before;
-        Object.defineProperty(cache, path, entry);
-      }
-    };
-
     // Runs an ES module that imports the module with these results.
     const link = (resolved, loaded) => {
       const importer = new Module(`${module.filename}?import=${escape(resolved.url)}`);
@@ -304,6 +331,8 @@
 
     const linkingRequire = (id) => {
       needStack(100);
+      // The program can remove the handler and add it again.
+      shareJson();
       const before = current;
       // The time to find the callers depends on the number of functions on the call stack, so
       // this waits for a request that can run a file. Other code can make that one: a hook or a
@@ -312,7 +341,7 @@
       const watcher = registerHooks({
         resolve(specifier, context, nextResolve) {
           const result = nextResolve(specifier, context);
-          if (!restore && !isLoaded(result)) {
+          if (!restore && !isLoaded(context, result)) {
             watcher.deregister();
             restore = startCallers();
           }
@@ -323,7 +352,6 @@
         // `load` ends the process for an ES module that the CommonJS loader linked and that
         // still runs. The CommonJS loader throws `ERR_REQUIRE_CYCLE_MODULE`.
         if (running > 0) {
-          shareJson();
           return module.require(id);
         }
         let resolved;
@@ -405,7 +433,6 @@
           hooks.deregister();
         }
         if (uncompiled) {
-          shareJson();
           const path = toPath(resolved.url);
           let exports;
           // The resolve hooks of the program ran already. This is not `module.require()`, which the
@@ -435,7 +462,6 @@
         if (loaded === undefined) {
           return cached.exports;
         }
-        shareJson();
         link(resolved, loaded);
         current = provide(module.filename, resolved);
         try {
