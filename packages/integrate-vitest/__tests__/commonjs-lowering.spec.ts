@@ -1208,8 +1208,10 @@ describe.skipIf(!LOWERS)("a file compiled to CommonJS that imports an ES module"
       // The thread of the hooks runs a preload too.
       'const { isMainThread } = require("node:worker_threads");\n' +
         'if (isMainThread) require("node:module").registerHooks({\n' +
-        "  resolve: (specifier, context, nextResolve) =>\n" +
-        '    nextResolve(specifier.endsWith("/virtual.js") ? require("./alias.js").url : specifier, context),\n' +
+        "  resolve(specifier, context, nextResolve) {\n" +
+        '    if (!specifier.endsWith("/virtual.js")) return nextResolve(specifier, context);\n' +
+        '    const { file, url } = require("./alias.js");\n' +
+        '    return nextResolve(context.conditions.includes("import") ? url : file, context);\n  },\n' +
         "});\n",
     ],
     [

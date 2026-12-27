@@ -310,6 +310,33 @@ function isCommonJsRequire(context) {
 }
 
 /**
+ * Calls the binding with a hook that it can call. Under WASI, the binding throws a new error with
+ * only the message of what the hook threw, so this throws the error of the hook.
+ *
+ * @template {(...args: any[]) => any} Next
+ * @template Result
+ * @param {Next} next
+ * @param {(next: Next) => Result} call
+ * @returns {Result}
+ */
+function callBinding(next, call) {
+  let thrown;
+  const keepError = (...args) => {
+    try {
+      return next(...args);
+    } catch (error) {
+      thrown = error;
+      throw error;
+    }
+  };
+  try {
+    return call(/** @type {Next} */ (keepError));
+  } catch (error) {
+    throw thrown && thrown.message === error?.message ? thrown : error;
+  }
+}
+
+/**
  * @type {import('node:module').ResolveHook}
  */
 function resolve(specifier, context, nextResolve) {
@@ -346,13 +373,15 @@ function resolve(specifier, context, nextResolve) {
       throw error;
     }
   }
-  return createResolve(
-    {
-      getCurrentDirectory: () => process.cwd(),
-    },
-    specifier,
-    context,
-    nextResolve,
+  return callBinding(nextResolve, (next) =>
+    createResolve(
+      {
+        getCurrentDirectory: () => process.cwd(),
+      },
+      specifier,
+      context,
+      next,
+    ),
   );
 }
 
@@ -370,7 +399,7 @@ function load(url, context, nextLoad) {
   // file, so transforming it here would run the transform twice (issue #820). A source
   // that is not the file came from another hook and is kept — for a `data:` or custom
   // scheme there is no file to defer to.
-  const result = oxcLoad(url, context, nextLoad, HELPER_MODULE_NAME);
+  const result = callBinding(nextLoad, (next) => oxcLoad(url, context, next, HELPER_MODULE_NAME));
   // A CommonJS result carrying no source of its own is left to the CommonJS machinery,
   // which compiles it through the `pirates` hook above and its accurate inline source
   // map. Returning transformed source here instead costs stack trace precision: a throw
