@@ -379,7 +379,7 @@ test.each([
       'console.log(value, requests.includes("./value"));',
     ].join("\n"),
   });
-  expect(run(root, ["./main.ts"])).toBe("7 true\n");
+  expect(run(root, ["--no-warnings", "./main.ts"])).toBe("7 true\n");
 });
 
 // `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
