@@ -33,14 +33,14 @@ oxnode watch --include "./config/*.json" --exclude "src/**/*.test.ts" ./src/serv
 oxnode watch --inspect --clear-screen=false ./src/index.ts
 ```
 
-| Command                          | Watcher          |
-| -------------------------------- | ---------------- |
-| `oxnode watch ./src/server.ts`   | oxnode's own     |
-| `oxnode --watch ./src/server.ts` | Node's `--watch` |
+| Command                          | Watcher            |
+| -------------------------------- | ------------------ |
+| `oxnode watch ./src/server.ts`   | oxnode's own       |
+| `oxnode --watch ./src/server.ts` | Node.js' `--watch` |
 
 Both restart on the files the app loads, on `tsconfig.json` and the files it
 `extends`, and on imports that did not resolve yet (not under `oxnode --watch`
-on Linux with Node 22 or 24). With `oxnode watch`, press Return to rerun, and
+on Linux with Node.js 22 or 24). With `oxnode watch`, press Return to rerun, and
 Ctrl+C to stop. Run `oxnode watch --help` for every option.
 
 A script file named exactly `watch` now runs as `oxnode ./watch`.

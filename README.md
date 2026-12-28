@@ -1,19 +1,65 @@
 # `oxc-node`
 
 [![Build Status][ci-badge]][ci-url]
+[![Benchmark against Node.js][bench-badge]][bench-url]
 [![npmjs.com][npm-badge]][npm-url]
 
 Run TypeScript directly in Node.js, powered by
-[Oxc](https://github.com/oxc-project/oxc).
+[Oxc](https://github.com/oxc-project/oxc), and start it
+[faster than Node.js itself does](#faster-than-nodejs-type-stripping).
 
-`oxc-node` adds module resolution and transformation hooks to Node. When Node
-loads a file, `oxc-node` resolves the import with
+`oxc-node` adds module resolution and transformation hooks to Node.js. When
+Node.js loads a file, `oxc-node` resolves the import with
 [oxc-resolver](https://github.com/oxc-project/oxc-resolver), transforms the
-source with Oxc, and returns JavaScript with an inline source map for Node to
+source with Oxc, and returns JavaScript with an inline source map for Node.js to
 execute.
 
-Node remains the runtime. `oxc-node` is not a JavaScript runtime, bundler, or
+Node.js remains the runtime. `oxc-node` is not a JavaScript runtime, bundler, or
 type checker, and it does not write build output to disk.
+
+## Faster than Node.js' type stripping
+
+Node.js can run TypeScript files by itself. `oxc-node` starts the same files
+faster:
+
+| TypeScript program          |   `node` | `oxc-node` | Time saved |
+| --------------------------- | -------: | ---------: | ---------: |
+| 1 file, ES module           |  42.4 ms |    33.1 ms |        22% |
+| 1 file, CommonJS            |  41.3 ms |    32.5 ms |        21% |
+| 200 files, ES modules       | 126.6 ms |    78.8 ms |        38% |
+| 200 files, CommonJS         | 117.1 ms |    88.4 ms |        25% |
+| 1 file that imports Express |  91.2 ms |    82.0 ms |        10% |
+
+The time is for the whole process, on Node.js 26.15.1 and a Linux x64 runner of
+GitHub Actions: `node --import @oxc-node/core/register file.ts` against
+`node file.ts`. In CI, the source build saved about 20% to 40% on Node.js
+22.24.0 and 24.24.0, and 10% to 15% for the program that imports Express. The
+numbers change a little from run to run.
+
+Node.js strips types with a WebAssembly build of SWC, which every process has to
+load first. `oxc-node` is native code.
+
+The [benchmark][bench-url] runs on Node.js 22, 24, 26 and 27 (alpha) for every
+change to `oxc-node`. It fails if `oxc-node` is not faster for each of these
+programs. To run it yourself, build the native binding first:
+
+```bash
+pnpm install
+pnpm --filter=@oxc-node/core build
+pnpm --filter=bench bench:typescript
+```
+
+`oxc-node` also runs what Node.js' type stripping rejects, such as enums,
+parameter properties, legacy decorators, TSX and `tsconfig.json` path aliases.
+
+Node.js starts a program faster in these cases:
+
+- **The program is short, and you run it with `oxnode`.** The CLI starts a
+  second Node.js process. Use the [Node.js hook](#nodejs-hook), as in the table.
+- **The program loads several hundred JavaScript files from `node_modules`.**
+  They have no types to strip, and Node.js still calls the hooks for each file.
+- **`NODE_COMPILE_CACHE` is set, and the cache is warm.** Node.js 24 and 26 also
+  keep the stripped code in it.
 
 ## What it supports
 
@@ -28,7 +74,7 @@ type checker, and it does not write build output to disk.
 - Importing TypeScript from a tool, without hooks (`@oxc-node/core/importer`)
 - Vite's `import.meta.glob`, when you turn it on (see
   [Glob imports](#glob-imports))
-- Node features and flags such as watch mode, the test runner, and the
+- Node.js features and flags such as watch mode, the test runner, and the
   inspector
 
 Type annotations are removed at runtime, not checked. Run a type checker
@@ -48,8 +94,8 @@ Run a TypeScript entry point:
 npx oxnode ./src/index.ts
 ```
 
-`oxnode` starts Node with the `@oxc-node/core` hooks and source maps enabled.
-Arguments are passed through to Node, so normal Node workflows continue to
+`oxnode` starts Node.js with the `@oxc-node/core` hooks and source maps enabled.
+Arguments are passed through to Node.js, so normal Node.js workflows continue to
 work:
 
 ```bash
@@ -58,26 +104,26 @@ npx oxnode --test
 npx oxnode --inspect ./src/index.ts
 ```
 
-`oxnode` starts a second Node process for your script, which adds a few dozen
+`oxnode` starts a second Node.js process for your script, which adds a few dozen
 milliseconds to each run. For short scripts in CI or a build, use the
-[Node hook](#node-hook), which needs no second process:
+[Node.js hook](#nodejs-hook), which needs no second process:
 
 ```bash
 node --import @oxc-node/core/register ./scripts/build.ts
 ```
 
-Running `oxnode` without arguments starts the Node REPL. Use
-`oxnode --node-help` to print Node's help; `oxnode --help` prints help for the
+Running `oxnode` without arguments starts the Node.js REPL. Use
+`oxnode --node-help` to print Node.js' help; `oxnode --help` prints help for the
 wrapper.
 
 ## Watch mode
 
 There are two watch modes:
 
-| Command                          | Watcher          | Use it for                                                   |
-| -------------------------------- | ---------------- | ------------------------------------------------------------ |
-| `oxnode watch ./src/server.ts`   | oxnode's own     | globs, Return to rerun, a kill timeout, polling              |
-| `oxnode --watch ./src/server.ts` | Node's `--watch` | Node's own flags, such as `--watch-path` or `--watch --test` |
+| Command                          | Watcher            | Use it for                                                     |
+| -------------------------------- | ------------------ | -------------------------------------------------------------- |
+| `oxnode watch ./src/server.ts`   | oxnode's own       | globs, Return to rerun, a kill timeout, polling                |
+| `oxnode --watch ./src/server.ts` | Node.js' `--watch` | Node.js' own flags, such as `--watch-path` or `--watch --test` |
 
 ```bash
 npx oxnode watch ./src/server.ts
@@ -90,7 +136,7 @@ oxnode watch [watch options] [node options] [--] <entry> [script args...]
              └─────── before the entry ────────┘         └─ to the app ─┘
 ```
 
-Write Node options as `--flag=value`. Everything after the entry goes to the
+Write Node.js options as `--flag=value`. Everything after the entry goes to the
 script, so `--port 3000` above reaches the app.
 
 The output looks like this:
@@ -108,23 +154,23 @@ on the next change.
 
 ### What restarts
 
-| A change to                                          | `oxnode watch`                              | `oxnode --watch`                  |
-| ---------------------------------------------------- | ------------------------------------------- | --------------------------------- |
-| a file the app imports or requires                   | yes                                         | yes                               |
-| `tsconfig.json` and every file it `extends`          | yes                                         | yes                               |
-| a file that did not exist yet (`x.ts` for `./x.js`)  | yes                                         | yes, except Linux with Node 22/24 |
-| a module loaded in a worker thread                   | yes, see [Limits](#limits)                  | yes, see [Limits](#limits)        |
-| an `--env-file` file                                 | yes                                         | yes                               |
-| a Node.js config file (`--experimental-config-file`) | yes                                         | no                                |
-| the `--tsconfig` file                                | yes                                         | (no such flag)                    |
-| a file matching `--include`                          | yes, even if created later                  | use `--watch-path`                |
-| a file an `import.meta.glob` call matches            | yes, when created or gone                   | only an edit of a loaded file     |
-| a file in `node_modules`                             | only if `--include` or a glob call names it | Node's rules                      |
-| a file matching `--exclude`                          | no                                          | (no such flag)                    |
+| A change to                                          | `oxnode watch`                              | `oxnode --watch`                     |
+| ---------------------------------------------------- | ------------------------------------------- | ------------------------------------ |
+| a file the app imports or requires                   | yes                                         | yes                                  |
+| `tsconfig.json` and every file it `extends`          | yes                                         | yes                                  |
+| a file that did not exist yet (`x.ts` for `./x.js`)  | yes                                         | yes, except Linux with Node.js 22/24 |
+| a module loaded in a worker thread                   | yes, see [Limits](#limits)                  | yes, see [Limits](#limits)           |
+| an `--env-file` file                                 | yes                                         | yes                                  |
+| a Node.js config file (`--experimental-config-file`) | yes                                         | no                                   |
+| the `--tsconfig` file                                | yes                                         | (no such flag)                       |
+| a file matching `--include`                          | yes, even if created later                  | use `--watch-path`                   |
+| a file an `import.meta.glob` call matches            | yes, when created or gone                   | only an edit of a loaded file        |
+| a file in `node_modules`                             | only if `--include` or a glob call names it | Node.js' rules                       |
+| a file matching `--exclude`                          | no                                          | (no such flag)                       |
 
 Globs are relative to the current folder. An imported file counts only while
 the app imports it: before each rerun, oxnode forgets what the last run
-imported, as Node does.
+imported, as Node.js does.
 
 ### Options
 
@@ -156,7 +202,7 @@ For scripts moved from `tsx`, these also work:
 | `--watch-kill-signal <s>` | `--kill-signal <s>`             |
 | `--no-cache`              | nothing (oxc-node has no cache) |
 
-oxc-node keeps no transformed files, but Node's own compile cache
+oxc-node keeps no transformed files, but Node.js' own compile cache
 (`NODE_COMPILE_CACHE=<dir>`) also stores the code that oxc-node transformed.
 
 `oxnode watch` needs an entry file. It refuses `--watch`, `--watch-path`
@@ -190,20 +236,20 @@ Ctrl+C counts only when it comes more than half a second after the first one.
 
 `SIGINT`, `SIGTERM` and `SIGHUP` sent to `oxnode` reach the app once. Ctrl+C
 is not sent twice, and the second `SIGINT` that `npm run` sends is dropped.
-Under `oxnode --watch`, `SIGHUP` is passed on as `SIGTERM`, because Node's
+Under `oxnode --watch`, `SIGHUP` is passed on as `SIGTERM`, because Node.js'
 watcher ignores `SIGHUP`.
 
 ### Limits
 
-- **Worker threads with their own `execArgv` or `env`.** Before Node 24.16, and
-  on Node 25 and 26.0, only the oxc-node hooks in a worker report what it loads,
-  and `new Worker(file, { execArgv: [] })` starts one without them. On any
-  version, a worker reports nothing if its `env` leaves out
+- **Worker threads with their own `execArgv` or `env`.** Before Node.js 24.16,
+  and on Node.js 25 and 26.0, only the oxc-node hooks in a worker report what it
+  loads, and `new Worker(file, { execArgv: [] })` starts one without them. On
+  any version, a worker reports nothing if its `env` leaves out
   `WATCH_REPORT_DEPENDENCIES`; spread `process.env` into it. If you cannot
   change the worker, add its files with `oxnode watch --include`.
-- **`oxnode --watch` on Linux with Node 22 or 24.** Node's watcher cannot watch
-  a file that does not exist yet, so creating a missing import does not
-  restart. Use `oxnode watch`, or Node 26.
+- **`oxnode --watch` on Linux with Node.js 22 or 24.** Node.js' watcher cannot
+  watch a file that does not exist yet, so creating a missing import does not
+  restart. Use `oxnode watch`, or Node.js 26.
 - **Docker, WSL (`/mnt/c`) and network drives** often send no file events. Use
   `--poll`.
 - **Linux `ENOSPC`.** Raise `fs.inotify.max_user_watches`, or use `--poll`.
@@ -216,7 +262,7 @@ watcher ignores `SIGHUP`.
   so each run starts another one. Name such a file with `oxnode watch
   --exclude`. A config bundle of Vite (`vite.config.ts.timestamp-*.mjs`) does
   not count as an import.
-- **Globs** need Node 22.5 or later.
+- **Globs** need Node.js 22.5 or later.
 - **Return and stdin.** On a terminal, oxnode and the app both read stdin, so a
   line typed for the app can go to oxnode. If the app reads the terminal (a
   prompt or a TUI), use `--no-rerun-on-enter`. Piped stdin always goes to the
@@ -384,7 +430,7 @@ What the two sides agree on, for a loader that does not use these entries:
 
 `OXNODE_WATCH_DEBUG`, its output, and the log text are not part of this.
 
-## Node hook
+## Node.js hook
 
 If you do not need the wrapper CLI, install the core package:
 
@@ -392,7 +438,7 @@ If you do not need the wrapper CLI, install the core package:
 npm install --save-dev @oxc-node/core
 ```
 
-Register it with any Node command:
+Register it with any Node.js command:
 
 ```bash
 node --import @oxc-node/core/register ./path/to/entry.ts
@@ -832,9 +878,9 @@ later.
 - `importer.resolve(id, options)` returns a `file:` URL, or a `node:` id for a
   built-in module. It takes `parentURL`, `conditions` and `try` too.
 
-The importer runs modules itself instead of through Node's loader, so nothing is
-installed in the process: no loader hooks, no `require.extensions`, nothing in
-`require.cache`, and `process.sourceMapsEnabled` stays as it is. Your own
+The importer runs modules itself instead of through Node.js' loader, so nothing
+is installed in the process: no loader hooks, no `require.extensions`, nothing
+in `require.cache`, and `process.sourceMapsEnabled` stays as it is. Your own
 `import()` and `require()` calls keep working as before. Inside the importer:
 
 - Files are transformed as the loader transforms them, with the same
@@ -847,11 +893,11 @@ installed in the process: no loader hooks, no `require.extensions`, nothing in
 - A CommonJS file can `require()` an ES module file, as on newer Node.js. A
   module with top-level await throws `ERR_REQUIRE_ASYNC_MODULE` instead.
 - Built-in modules, `@oxc-node/core` helpers and JavaScript files in
-  `node_modules` are loaded by Node itself. TypeScript files in `node_modules`
-  run in the importer.
+  `node_modules` are loaded by Node.js itself. TypeScript files in
+  `node_modules` run in the importer.
 - With `moduleCache: true`, every importer in the process shares one module map,
   so each file runs once. With `false`, every `import()` call runs your files
-  again, which picks up edits; files Node loads stay in Node's own cache.
+  again, which picks up edits; files Node.js loads stay in Node.js' own cache.
 - `interopDefault` copies jiti: the properties of the default export can be read
   from the module too.
 - As in jiti, `__dirname`, `__filename` and `require` work in ES module files too,
@@ -871,9 +917,9 @@ Differences from jiti:
   such as `alias`, `fsCache` and `transformOptions` are not there; the transform
   is configured through `tsconfig.json`, as for the loader.
 - The returned module is a plain object, not a real module namespace object.
-- `import()` inside `eval` or `new Function` falls back to Node's own loader,
-  which does not transform TypeScript. Node may print an experimental warning the
-  first time.
+- `import()` inside `eval` or `new Function` falls back to Node.js' own loader,
+  which does not transform TypeScript. Node.js may print an experimental warning
+  the first time.
 
 A tool that reloads a config after it changes, such as a migration tool or a
 linter in watch mode:
@@ -895,6 +941,8 @@ added, changed or removed, load the file in a new process or a new `Worker`.
 
 [ci-badge]: https://github.com/oxc-project/oxc-node/actions/workflows/CI.yml/badge.svg?branch=main
 [ci-url]: https://github.com/oxc-project/oxc-node/actions/workflows/CI.yml
+[bench-badge]: https://github.com/oxc-project/oxc-node/actions/workflows/benchmark-node.yml/badge.svg?branch=main
+[bench-url]: https://github.com/oxc-project/oxc-node/actions/workflows/benchmark-node.yml
 [npm-url]: https://npmx.dev/package/@oxc-node/core
 [npm-badge]: https://img.shields.io/npm/dw/@oxc-node/core?label=npm
 
