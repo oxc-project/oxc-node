@@ -39,9 +39,9 @@ numbers change a little from run to run.
 Node.js strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
 
-The [benchmark][bench-url] runs on Node.js 22, 24 and 26 for every change to
-`oxc-node`. It fails if `oxc-node` is not faster for each of these programs. To
-run it yourself, build the native binding first:
+The [benchmark][bench-url] runs on Node.js 22, 24, 26 and 27 (alpha) for every
+change to `oxc-node`. It fails if `oxc-node` is not faster for each of these
+programs. To run it yourself, build the native binding first:
 
 ```bash
 pnpm install

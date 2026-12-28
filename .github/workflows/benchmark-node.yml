@@ -37,12 +37,13 @@ jobs:
           - "22"
           - "24"
           - "26"
+          - "27"
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
       - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
         with:
           cache-key: benchmark-node
-          # The three jobs build the same binding, so one of them saves the cache.
+          # The jobs build the same binding, so one of them saves the cache.
           save-cache: ${{ github.ref_name == 'main' && matrix.node == '24' }}
       - name: setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -50,6 +51,8 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+          # Node.js 27 has only alpha releases until April 2027.
+          allow-alpha: true
           check-latest: true
           package-manager-cache: false
       - name: Install dependencies
