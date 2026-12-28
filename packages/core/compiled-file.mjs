@@ -258,14 +258,15 @@ async function resolveHookModule(resolve, ...[specifier, context, nextResolve]) 
 }
 
 /**
- * Adapts a synchronous `load` hook of the program to the files that the CommonJS loader runs. The
- * hook gets "commonjs" as their format, and can return a new object without the property that
- * `runWithCommonJsLoader` sets.
+ * Adapts a synchronous `load` hook to the files that the CommonJS loader runs. The hook gets
+ * "commonjs" as their format, and can return a new object without `MARK`, as the binding does.
+ * Without `MARK`, Node.js runs the file outside the CommonJS loader, and makes an ES module job for
+ * each file that it requires.
  *
  * @param {import('node:module').LoadHookSync} load
  * @returns {import('node:module').LoadHookSync}
  */
-function keepLoader(load) {
+export function keepLoader(load) {
   return (url, context, nextLoad) => {
     let hidden = false;
     let marked = false;

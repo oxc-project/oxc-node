@@ -11,6 +11,7 @@ import {
   adaptResolve,
   installOnHookThread,
   isComplete,
+  keepLoader,
   keepPath,
   runWithCommonJsLoader,
   withLoader,
@@ -515,7 +516,7 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
     return usesLoader ? runWithCommonJsLoader(result) : result;
   }
 
-  return { load, resolve };
+  return { load: usesLoader ? keepLoader(load) : load, resolve };
 }
 
 /**
