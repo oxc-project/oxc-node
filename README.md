@@ -22,17 +22,19 @@ type checker, and it does not write build output to disk.
 Node can run TypeScript files by itself. `oxc-node` starts the same files
 faster:
 
-| TypeScript program    |   `node` | `oxc-node` | Time saved |
-| --------------------- | -------: | ---------: | ---------: |
-| 1 file, ES module     |  44.0 ms |    33.4 ms |        24% |
-| 1 file, CommonJS      |  43.3 ms |    34.3 ms |        21% |
-| 200 files, ES modules | 129.7 ms |    81.8 ms |        37% |
-| 200 files, CommonJS   | 119.7 ms |    90.2 ms |        25% |
+| TypeScript program          |   `node` | `oxc-node` | Time saved |
+| --------------------------- | -------: | ---------: | ---------: |
+| 1 file, ES module           |  42.4 ms |    33.1 ms |        22% |
+| 1 file, CommonJS            |  41.3 ms |    32.5 ms |        21% |
+| 200 files, ES modules       | 126.6 ms |    78.8 ms |        38% |
+| 200 files, CommonJS         | 117.1 ms |    88.4 ms |        25% |
+| 1 file that imports Express |  91.2 ms |    82.0 ms |        10% |
 
 The time is for the whole process, on Node 26.15.1 and a Linux x64 runner of
 GitHub Actions: `node --import @oxc-node/core/register file.ts` against
 `node file.ts`. In CI, the source build saved about 20% to 40% on Node 22.24.0
-and 24.24.0. The numbers change a little from run to run.
+and 24.24.0, and 10% to 15% for the program that imports Express. The numbers
+change a little from run to run.
 
 Node strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
