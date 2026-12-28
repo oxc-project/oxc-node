@@ -24,14 +24,14 @@ faster:
 
 | TypeScript program    |   `node` | `oxc-node` | Time saved |
 | --------------------- | -------: | ---------: | ---------: |
-| 1 file, ES module     |  65.6 ms |    46.5 ms |        29% |
-| 1 file, CommonJS      |  64.1 ms |    47.3 ms |        26% |
-| 200 files, ES modules | 181.4 ms |   118.7 ms |        35% |
-| 200 files, CommonJS   | 169.5 ms |   132.4 ms |        22% |
+| 1 file, ES module     |  44.0 ms |    33.4 ms |        24% |
+| 1 file, CommonJS      |  43.3 ms |    34.3 ms |        21% |
+| 200 files, ES modules | 129.7 ms |    81.8 ms |        37% |
+| 200 files, CommonJS   | 119.7 ms |    90.2 ms |        25% |
 
-The time is for the whole process, on Node 26.15.1 and Linux x64:
-`node --import @oxc-node/core/register file.ts` against `node file.ts`. Node
-strips types with a WebAssembly build of SWC, which every process has to load
+The time is for the whole process, on Node 26.15.1 and a Linux x64 runner of
+GitHub Actions: `node --import @oxc-node/core/register file.ts` against
+`node file.ts`. On Node 22 and 24, `oxc-node` saves 25% to 40%. Node strips types with a WebAssembly build of SWC, which every process has to load
 first. `oxc-node` is native code.
 
 The [benchmark][bench-url] runs on Node 22, 24 and 26 for every change to
