@@ -54,8 +54,8 @@ Node starts a program faster in these cases:
 
 - **The program is short, and you run it with `oxnode`.** The CLI starts a second
   Node process. Use the [Node hook](#node-hook), as in the table.
-- **Most of the program is JavaScript from `node_modules`.** It has no types to
-  strip, and every file still goes through the hooks.
+- **The program loads several hundred JavaScript files from `node_modules`.** They
+  have no types to strip, and Node still calls the hooks for each file.
 - **`NODE_COMPILE_CACHE` is set, and the cache is warm.** Node 24 and 26 also
   keep the stripped code in it.
 

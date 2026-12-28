@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { compare } from "./compare.ts";
 
@@ -13,11 +14,21 @@ const RUNS = 20;
 
 type ModuleType = "commonjs" | "module";
 
-const PROGRAMS: { name: string; type: ModuleType; files: number }[] = [
+interface Program {
+  name: string;
+  type: ModuleType;
+  files: number;
+  /** A package that the first file imports. */
+  imports?: string;
+}
+
+const PROGRAMS: Program[] = [
   { name: "1 file, ES module", type: "module", files: 1 },
   { name: "1 file, CommonJS", type: "commonjs", files: 1 },
   { name: "200 files, ES modules", type: "module", files: 200 },
   { name: "200 files, CommonJS", type: "commonjs", files: 200 },
+  // More than 100 JavaScript files, which have no types to strip.
+  { name: "1 file that imports Express", type: "module", files: 1, imports: "express" },
 ];
 
 // Only syntax that Node.js can strip, and the options that its documentation recommends.
@@ -34,13 +45,14 @@ const TSCONFIG = {
 };
 
 /** Each file loads the next four, down from `file-0.ts`, which prints how many files were loaded. */
-function write(dir: string, type: ModuleType, files: number): void {
+function write(dir: string, { type, files, imports }: Program): void {
   mkdirSync(dir);
   writeFileSync(join(dir, "package.json"), JSON.stringify({ type }));
   writeFileSync(join(dir, "tsconfig.json"), JSON.stringify(TSCONFIG));
   for (let index = 0; index < files; index++) {
     const children = [1, 2, 3, 4].map((n) => index * 4 + n).filter((child) => child < files);
     const lines = [
+      ...(index === 0 && imports ? [`import "${imports}";`] : []),
       ...children.map((child) =>
         type === "module"
           ? `import { files as files${child} } from "./file-${child}.ts";`
@@ -63,9 +75,16 @@ try {
   console.log(`### Node.js ${process.versions.node}\n`);
   console.log("| TypeScript program | node | oxc-node | Time saved |");
   console.log("| --- | ---: | ---: | ---: |");
-  for (const { name, type, files } of PROGRAMS) {
-    const cwd = join(root, `${type}-${files}`);
-    write(cwd, type, files);
+  symlinkSync(
+    fileURLToPath(new URL("./node_modules", import.meta.url)),
+    join(root, "node_modules"),
+    // `junction` is the only link type Windows allows without elevated privileges.
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  for (const [index, program] of PROGRAMS.entries()) {
+    const { name, files } = program;
+    const cwd = join(root, `program-${index}`);
+    write(cwd, program);
     const { node, oxc } = compare(cwd, "file-0.ts", String(files), RUNS);
     const saved = `${Math.round((1 - oxc / node) * 100)}%`;
     console.log(`| ${name} | ${node.toFixed(1)} ms | ${oxc.toFixed(1)} ms | ${saved} |`);
