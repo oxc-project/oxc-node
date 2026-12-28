@@ -382,6 +382,26 @@ test.each([
   expect(run(root, ["--no-warnings", "./main.ts"])).toBe("7 true\n");
 });
 
+test("a CommonJS dependency can use `return` outside a function, OXC_TRANSFORM_ALL=1", () => {
+  const root = fixture({
+    "package.json": JSON.stringify({ type: "module" }),
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep" }),
+    "node_modules/dep/index.js": [
+      'exports.value = require("./value");',
+      "if (exports.value) {",
+      "  return;",
+      "}",
+      "exports.value = 0;",
+    ].join("\n"),
+    "node_modules/dep/value.js": "module.exports = 7;\nreturn;\n",
+    "main.ts": 'import { value } from "dep";\nconsole.log(value);\n',
+  });
+  const env = { OXC_TRANSFORM_ALL: "1" };
+  expect(run(root, ["--no-warnings", "./main.ts"], env)).toBe("7\n");
+  const entry = "./node_modules/dep/index.js";
+  expect(run(root, ["--no-warnings", entry], env)).toBe("");
+});
+
 // `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
 // choice does not leak into the script or the processes it spawns (issue #821).
 describe("setTransformDeps", () => {

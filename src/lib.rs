@@ -3119,6 +3119,10 @@ struct Parsed<'a> {
 /// only becomes valid as a module is one. Node.js's own syntax detection counts
 /// top-level await as module syntax, so such a file reported as `commonjs` must not be
 /// handed to the CommonJS machinery, which rejects it.
+///
+/// Also retries as CommonJS. Node.js runs a CommonJS file as a function body, where `return`
+/// and `new.target` are valid at the top level. oxc accepts them only in a file that it knows
+/// is CommonJS, and the extension does not say so for `.js` and `.ts`.
 fn parse_source<'a>(
     allocator: &'a Allocator,
     source: &'a str,
@@ -3137,6 +3141,20 @@ fn parse_source<'a>(
                 diagnostics: retry.diagnostics,
                 module_record: requested(retry.module_record),
                 only_module_parse: true,
+            };
+        }
+    }
+    if source_type.is_unambiguous() && !diagnostics.is_empty() {
+        let retry = Parser::new(allocator, source, source_type.with_commonjs(true))
+            .with_options(module_record_options())
+            .parse();
+        let module_record = requested(retry.module_record);
+        if retry.diagnostics.is_empty() && !has_esm_syntax(&retry.program, &module_record) {
+            return Parsed {
+                program: retry.program,
+                diagnostics: retry.diagnostics,
+                module_record,
+                only_module_parse: false,
             };
         }
     }
@@ -8212,6 +8230,28 @@ mod tests {
         assert!(!code.contains("\"design:type\", String"), "{code}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // Node.js runs a CommonJS file as a function body. An ES module cannot use `return` there.
+    #[test]
+    fn return_outside_a_function() {
+        let _lock = watch_lock();
+        let transform = |name: &str, source: &str| {
+            OxcTransformer::new(None, None)
+                .transform(name.to_owned(), Either::A(source.to_owned()))
+                .map(|output| output.code)
+                // Dropping a napi `Error` calls into Node-API, which a test binary lacks.
+                .map_err(|error| mem::ManuallyDrop::new(error).reason.clone())
+        };
+        let script = "exports.a = 1;\nif (new.target) return;\n";
+        assert_eq!(transform("a.js", script).as_deref(), Ok(script));
+        let code =
+            transform("a.ts", "import type { B } from './b';\nlet b: B;\nreturn;\n").unwrap();
+        assert_eq!(code, "\"use strict\";\nlet b;\nreturn;\n");
+        for module in ["import './b';\nreturn;\n", "export {};\nreturn;\n"] {
+            let error = transform("a.js", module).unwrap_err();
+            assert!(error.contains("'return' statement"), "{error}");
+        }
     }
 
     // JavaScript allows no line break after `async`, before `=>` or after `return`. TypeScript
