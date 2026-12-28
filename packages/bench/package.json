@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "bench": "oxnode index.ts",
-    "bench:startup": "oxnode startup.ts"
+    "bench:startup": "oxnode startup.ts",
+    "bench:typescript": "node typescript.ts"
   },
   "devDependencies": {
     "@oxc-node/cli": "workspace:*",

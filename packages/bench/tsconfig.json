@@ -4,8 +4,10 @@
     "outDir": "dist",
     "composite": true,
     "module": "NodeNext",
-    "moduleResolution": "NodeNext"
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true
   },
-  "include": ["index.ts", "startup.ts"],
+  "include": ["compare.ts", "index.ts", "startup.ts", "typescript.ts"],
   "exclude": ["dist"]
 }

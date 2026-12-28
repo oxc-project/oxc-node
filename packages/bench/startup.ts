@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { compare } from "./compare.ts";
 
 /**
  * The time to start a project of plain JavaScript files, with and without oxc-node. To compare
@@ -10,8 +11,6 @@ import { join } from "node:path";
 
 const MODULES = 40;
 const RUNS = 25;
-
-const REGISTER = import.meta.resolve("@oxc-node/core/register");
 
 /** Functions for one module, about 3 KB. */
 function functions(prefix: string): string {
@@ -56,40 +55,15 @@ function write(root: string, type: "commonjs" | "module"): string {
   return dir;
 }
 
-function start(cwd: string, args: string[]): number {
-  const begin = performance.now();
-  const { status, stdout, stderr } = spawnSync(process.execPath, [...args, "main.js"], {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, NODE_OPTIONS: undefined },
-  });
-  const time = performance.now() - begin;
-  if (status !== 0 || stdout.trim() !== String(MODULES)) {
-    throw new Error(`${cwd}: ${stdout}${stderr}`);
-  }
-  return time;
-}
-
-const median = (times: number[]) => [...times].sort((a, b) => a - b)[times.length >> 1]!;
-
 const root = mkdtempSync(join(tmpdir(), "oxc-node-startup-"));
 try {
   const table: Record<string, Record<string, string>> = {};
   for (const type of ["commonjs", "module"] as const) {
     const cwd = write(root, type);
-    const node: number[] = [];
-    const oxc: number[] = [];
-    // The first run only fills the file cache.
-    for (let run = 0; run <= RUNS; run++) {
-      const times = [start(cwd, []), start(cwd, ["--import", REGISTER])] as const;
-      if (run > 0) {
-        node.push(times[0]);
-        oxc.push(times[1]);
-      }
-    }
+    const { node, oxc } = compare(cwd, "main.js", String(MODULES), RUNS);
     table[type] = {
-      "node (ms)": median(node).toFixed(1),
-      "oxc-node (ms)": median(oxc).toFixed(1),
+      "node (ms)": node.toFixed(1),
+      "oxc-node (ms)": oxc.toFixed(1),
     };
   }
   console.table(table);

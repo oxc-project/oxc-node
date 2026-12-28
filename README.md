@@ -1,10 +1,12 @@
 # `oxc-node`
 
 [![Build Status][ci-badge]][ci-url]
+[![Benchmark against Node.js][bench-badge]][bench-url]
 [![npmjs.com][npm-badge]][npm-url]
 
 Run TypeScript directly in Node.js, powered by
-[Oxc](https://github.com/oxc-project/oxc).
+[Oxc](https://github.com/oxc-project/oxc), and start it
+[faster than Node itself does](#faster-than-nodes-type-stripping).
 
 `oxc-node` adds module resolution and transformation hooks to Node. When Node
 loads a file, `oxc-node` resolves the import with
@@ -14,6 +16,40 @@ execute.
 
 Node remains the runtime. `oxc-node` is not a JavaScript runtime, bundler, or
 type checker, and it does not write build output to disk.
+
+## Faster than Node's type stripping
+
+Node can run TypeScript files by itself. `oxc-node` starts the same files
+faster:
+
+| TypeScript program    |   `node` | `oxc-node` | Time saved |
+| --------------------- | -------: | ---------: | ---------: |
+| 1 file, ES module     |  65.6 ms |    46.5 ms |        29% |
+| 1 file, CommonJS      |  64.1 ms |    47.3 ms |        26% |
+| 200 files, ES modules | 181.4 ms |   118.7 ms |        35% |
+| 200 files, CommonJS   | 169.5 ms |   132.4 ms |        22% |
+
+The time is for the whole process, on Node 26.15.1 and Linux x64:
+`node --import @oxc-node/core/register file.ts` against `node file.ts`. Node
+strips types with a WebAssembly build of SWC, which every process has to load
+first. `oxc-node` is native code.
+
+The [benchmark][bench-url] runs on Node 22, 24 and 26 for every change to
+`oxc-node`, and once a week for new Node releases. It fails if `oxc-node` is not
+faster for each of these programs. Run it yourself with
+`pnpm --filter=bench bench:typescript`.
+
+`oxc-node` also runs what Node's type stripping rejects, such as enums,
+parameter properties, legacy decorators, TSX and `tsconfig.json` path aliases.
+
+Node starts a program faster in these cases:
+
+- **The program is short, and you run it with `oxnode`.** The CLI starts a second
+  Node process. Use the [Node hook](#node-hook), as in the table.
+- **Most of the program is JavaScript from `node_modules`.** It has no types to
+  strip, and every file still goes through the hooks.
+- **`NODE_COMPILE_CACHE` is set, and the cache is warm.** Node 24 and 26 also
+  keep the stripped code in it.
 
 ## What it supports
 
@@ -895,6 +931,8 @@ added, changed or removed, load the file in a new process or a new `Worker`.
 
 [ci-badge]: https://github.com/oxc-project/oxc-node/actions/workflows/CI.yml/badge.svg?branch=main
 [ci-url]: https://github.com/oxc-project/oxc-node/actions/workflows/CI.yml
+[bench-badge]: https://github.com/oxc-project/oxc-node/actions/workflows/benchmark-node.yml/badge.svg?branch=main
+[bench-url]: https://github.com/oxc-project/oxc-node/actions/workflows/benchmark-node.yml
 [npm-url]: https://npmx.dev/package/@oxc-node/core
 [npm-badge]: https://img.shields.io/npm/dw/@oxc-node/core?label=npm
 
