@@ -31,15 +31,21 @@ faster:
 
 The time is for the whole process, on Node 26.15.1 and a Linux x64 runner of
 GitHub Actions: `node --import @oxc-node/core/register file.ts` against
-`node file.ts`. On Node 22 and 24, `oxc-node` saves about 20% to 40%. The
-numbers change a little from run to run.
+`node file.ts`. In CI, the source build saved about 20% to 40% on Node 22.24.0
+and 24.24.0. The numbers change a little from run to run.
 
 Node strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
 
 The [benchmark][bench-url] runs on Node 22, 24 and 26 for every change to
-`oxc-node`. It fails if `oxc-node` is not faster for each of these programs. Run
-it yourself with `pnpm --filter=bench bench:typescript`.
+`oxc-node`. It fails if `oxc-node` is not faster for each of these programs. To
+run it yourself, build the native binding first:
+
+```bash
+pnpm install
+pnpm --filter=@oxc-node/core build
+pnpm --filter=bench bench:typescript
+```
 
 `oxc-node` also runs what Node's type stripping rejects, such as enums,
 parameter properties, legacy decorators, TSX and `tsconfig.json` path aliases.
