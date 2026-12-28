@@ -2260,7 +2260,8 @@ pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
 // own `Task` if it needs a promise. Capture `OxcTransformer::capture_context()` on
 // the caller thread before queuing that task, then run its synchronous transform
 // inside `CapturedLoaderContext::with`. The `Output` itself cannot cross the host's
-// napi boundary, so map `source()`/`source_map()` onto its own `#[napi(object)]` type.
+// napi boundary, so map `source()`/`source_map()` onto its own `#[napi(object)]` type. The
+// `RequireOutput` of `OxcTransformer::transform_for_require` can cross it.
 #[cfg_attr(feature = "napi", napi)]
 pub struct Output {
     code: String,
@@ -2298,7 +2299,6 @@ pub fn transform_js(env: Env, path: String, source: Either<String, &[u8]>) -> Re
 }
 
 /// The code `transformForRequire` hands to the `require()` hook.
-#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct RequireOutput {
     pub code: String,
@@ -2550,12 +2550,26 @@ impl OxcTransformer {
         self.transform(path, source)
     }
 
+    #[napi(js_name = "transformAsync")]
+    pub fn transform_async_js(
+        &self,
+        env: Env,
+        path: String,
+        source: Either3<String, Uint8Array, Buffer>,
+    ) -> Result<AsyncTask<TransformTask>> {
+        let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+        Ok(self.transform_async(path, source))
+    }
+}
+
+#[cfg_attr(feature = "napi", napi)]
+impl OxcTransformer {
     /// `transform` for the `require()` hook, with the result in a plain object.
     ///
     /// An `Output` has a finalizer. When a worker thread ends before V8 has collected
     /// its `Output` objects, Node.js can crash with an access violation
     /// (nodejs/node#68402).
-    #[napi]
+    #[cfg_attr(feature = "napi", napi)]
     pub fn transform_for_require(
         &self,
         env: Env,
@@ -2568,20 +2582,10 @@ impl OxcTransformer {
             return Ok(RequireOutput { code: code.clone(), map: None });
         }
         settle_maps_with_source(&env);
-        let output = self.transform_js(env, path, source)?;
+        let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+        let output = self.transform(path, source)?;
         let map = output.map.map(|map| loader_map(map).to_json_string());
         Ok(RequireOutput { code: output.code, map })
-    }
-
-    #[napi(js_name = "transformAsync")]
-    pub fn transform_async_js(
-        &self,
-        env: Env,
-        path: String,
-        source: Either3<String, Uint8Array, Buffer>,
-    ) -> Result<AsyncTask<TransformTask>> {
-        let _environment = LoaderEnvironmentGuard::from_env(&env)?;
-        Ok(self.transform_async(path, source))
     }
 }
 
