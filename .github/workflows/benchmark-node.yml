@@ -6,9 +6,6 @@ permissions: {}
 # no longer true.
 on:
   workflow_dispatch: null
-  schedule:
-    # A new release of Node.js can change the result without a commit here.
-    - cron: "0 3 * * 1"
   pull_request:
     paths: &paths
       - .cargo/**
