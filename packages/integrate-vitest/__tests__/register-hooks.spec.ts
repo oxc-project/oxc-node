@@ -13,6 +13,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
+import { SYNC_HOOKS } from "./helpers/watch.js";
+
 /**
  * `module.registerHooks()` runs the hooks in-thread and shows them requests that
  * `module.register()` never did, so two things have to hold that the asynchronous hooks
@@ -402,36 +404,42 @@ test("a CommonJS dependency can use `return` outside a function, OXC_TRANSFORM_A
   expect(run(root, ["--no-warnings", entry], env)).toBe("");
 });
 
-test("keeps the lines of a `.cts` file that an earlier `load` hook changed", () => {
-  const root = fixture({
-    "package.json": JSON.stringify({ type: "module" }),
-    "hook.cjs": [
-      'require("node:module").registerHooks({',
-      "  load(url, context, nextLoad) {",
-      "    const result = nextLoad(url, context);",
-      '    return url.endsWith("/lib.cts")',
-      '      ? { ...result, source: `${result.source}\\nmodule.exports.added = "added";` }',
-      "      : result;",
-      "  },",
-      "});",
-    ].join("\n"),
-    "lib.cts": [
-      "interface Options {",
-      "  name: string;",
-      "}",
-      "module.exports.fail = (options: Options) => { throw new Error(options.name); };",
-    ].join("\n"),
-    "main.ts": [
-      'import lib from "./lib.cts";',
-      "console.log(lib.added);",
-      'lib.fail({ name: "failed" });',
-    ].join("\n"),
-  });
-  // Node.js runs `--require` before `--import`.
-  const { output } = spawn(root, ["--require", "./hook.cjs", "./main.ts"]);
-  expect(output).toContain("added\n");
-  expect(output).toMatch(/lib\.cts:4:53\)/);
-});
+// With the asynchronous hooks of oxc-node, Node.js fails when a `--require` preload registered a
+// synchronous one.
+test.skipIf(!SYNC_HOOKS)(
+  "keeps the lines of a `.cts` file that an earlier `load` hook changed",
+  () => {
+    const root = fixture({
+      "package.json": JSON.stringify({ type: "module" }),
+      "hook.cjs": [
+        'require("node:module").registerHooks({',
+        "  load(url, context, nextLoad) {",
+        "    const result = nextLoad(url, context);",
+        '    return url.endsWith("/lib.cts")',
+        '      ? { ...result, source: `${result.source}\\nmodule.exports.added = "added";` }',
+        "      : result;",
+        "  },",
+        "});",
+      ].join("\n"),
+      "lib.cts": [
+        "interface Options {",
+        "  name: string;",
+        "}",
+        "module.exports.fail = (options: Options) => { throw new Error(options.name); };",
+      ].join("\n"),
+      "main.ts": [
+        'import lib from "./lib.cts";',
+        "console.log(lib.added);",
+        'lib.fail({ name: "failed" });',
+      ].join("\n"),
+    });
+    // Node.js runs `--require` before `--import`.
+    const args = ["--require", "./hook.cjs", "./main.ts"];
+    const { output } = spawn(root, args, { OXC_ASYNC_HOOKS: undefined });
+    expect(output).toContain("added\n");
+    expect(output).toMatch(/lib\.cts:4:53\)/);
+  },
+);
 
 // `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
 // choice does not leak into the script or the processes it spawns (issue #821).
