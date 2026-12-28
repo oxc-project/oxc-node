@@ -11,6 +11,8 @@ import {
   adaptResolve,
   installOnHookThread,
   isComplete,
+  isMarked,
+  keepCompiled,
   keepLoader,
   keepPath,
   runWithCommonJsLoader,
@@ -493,7 +495,11 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
     // file, so transforming it here would run the transform twice (issue #820). A source
     // that is not the file came from another hook and is kept — for a `data:` or custom
     // scheme there is no file to defer to.
-    const result = callBinding(nextLoad, (next) => oxcLoad(url, context, next, helpers.moduleName));
+    /** @type {import("node:module").LoadFnOutput | undefined} */
+    let loaded;
+    const result = callBinding(nextLoad, (next) =>
+      oxcLoad(url, context, (...args) => (loaded = next(...args)), helpers.moduleName),
+    );
     // A CommonJS result carrying no source of its own is left to the CommonJS machinery,
     // which compiles it through the `pirates` hook above and its accurate inline source
     // map. Returning transformed source here instead costs stack trace precision: a throw
@@ -513,7 +519,9 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
       // it incorrectly until https://github.com/nodejs/node/pull/62920.
       return { format: result.format, source: null, responseURL: result.responseURL ?? url };
     }
-    return usesLoader ? runWithCommonJsLoader(result) : result;
+    const compiled =
+      usesLoader && !isMarked(loaded) ? result : keepCompiled(result, loaded?.source);
+    return usesLoader ? runWithCommonJsLoader(compiled) : compiled;
   }
 
   return { load: usesLoader ? keepLoader(load) : load, resolve };

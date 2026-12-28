@@ -402,6 +402,37 @@ test("a CommonJS dependency can use `return` outside a function, OXC_TRANSFORM_A
   expect(run(root, ["--no-warnings", entry], env)).toBe("");
 });
 
+test("keeps the lines of a `.cts` file that an earlier `load` hook changed", () => {
+  const root = fixture({
+    "package.json": JSON.stringify({ type: "module" }),
+    "hook.cjs": [
+      'require("node:module").registerHooks({',
+      "  load(url, context, nextLoad) {",
+      "    const result = nextLoad(url, context);",
+      '    return url.endsWith("/lib.cts")',
+      '      ? { ...result, source: `${result.source}\\nmodule.exports.added = "added";` }',
+      "      : result;",
+      "  },",
+      "});",
+    ].join("\n"),
+    "lib.cts": [
+      "interface Options {",
+      "  name: string;",
+      "}",
+      "module.exports.fail = (options: Options) => { throw new Error(options.name); };",
+    ].join("\n"),
+    "main.ts": [
+      'import lib from "./lib.cts";',
+      "console.log(lib.added);",
+      'lib.fail({ name: "failed" });',
+    ].join("\n"),
+  });
+  // Node.js runs `--require` before `--import`.
+  const { output } = spawn(root, ["--require", "./hook.cjs", "./main.ts"]);
+  expect(output).toContain("added\n");
+  expect(output).toMatch(/lib\.cts:4:53\)/);
+});
+
 // `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
 // choice does not leak into the script or the processes it spawns (issue #821).
 describe("setTransformDeps", () => {

@@ -19,6 +19,9 @@ const RUN_BY_LOADER = "commonjs-sync";
 // `COMPILED_BY_LOAD_HOOK` in `src/lib.rs`.
 const COMPILED = "\n// Compiled by @oxc-node/core";
 
+// The start of the line before it.
+const SOURCE_MAP = "//# sourceMappingURL=data:";
+
 // The end of a source with that format, which the CommonJS loader gives to the `require()` hook. A
 // hook of the program can have removed `COMPILED`.
 const COMPLETE = "\n// Ready to run: @oxc-node/core";
@@ -53,10 +56,7 @@ export function isCompiledToCommonJs(source) {
   }
   const end = source.lastIndexOf(COMPILED);
   // A file of the program can contain the comment, but not after a source map.
-  return (
-    end > 0 &&
-    source.startsWith("//# sourceMappingURL=data:", source.lastIndexOf("\n", end - 1) + 1)
-  );
+  return end > 0 && source.startsWith(SOURCE_MAP, source.lastIndexOf("\n", end - 1) + 1);
 }
 
 // Node.js' default load step sets this property for a CommonJS file that no hook changed. The
@@ -74,6 +74,27 @@ const MARK = { shouldBeReloadedByCJSLoader: true };
 export function runWithCommonJsLoader(result) {
   return result.format === "commonjs" && isCompiledToCommonJs(result.source)
     ? Object.assign(result, MARK)
+    : result;
+}
+
+/**
+ * Marks a CommonJS source that the synchronous `load` hook of this package compiled, for a file
+ * that the CommonJS loader runs. Its source is from a hook of the program: the `load` hook leaves
+ * the file itself to the `require()` hook. That hook gets this source too, and to compile it again
+ * would lose the source map.
+ *
+ * @template {{ format?: string | null, source?: unknown }} Result
+ * @param {Result} result
+ * @param {unknown} original the source before the `load` hook of this package
+ * @returns {Result}
+ */
+export function keepCompiled(result, original) {
+  const { format, source } = result;
+  return format === "commonjs" &&
+    typeof source === "string" &&
+    source !== original &&
+    source.startsWith(SOURCE_MAP, source.lastIndexOf("\n") + 1)
+    ? { ...result, source: source + COMPILED }
     : result;
 }
 
@@ -289,10 +310,12 @@ export function keepLoader(load) {
 }
 
 /**
+ * Whether the CommonJS loader runs the file, on the releases that need `MARK` for that.
+ *
  * @param {unknown} result
  * @returns {boolean}
  */
-function isMarked(result) {
+export function isMarked(result) {
   return /** @type {typeof MARK | undefined} */ (result)?.shouldBeReloadedByCJSLoader === true;
 }
 
