@@ -31,7 +31,8 @@ faster:
 
 The time is for the whole process, on Node 26.15.1 and a Linux x64 runner of
 GitHub Actions: `node --import @oxc-node/core/register file.ts` against
-`node file.ts`. On Node 22 and 24, `oxc-node` saves 25% to 40%.
+`node file.ts`. On Node 22 and 24, `oxc-node` saves about 20% to 40%. The
+numbers change a little from run to run.
 
 Node strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
