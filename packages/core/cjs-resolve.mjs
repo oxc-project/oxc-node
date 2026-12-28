@@ -906,27 +906,15 @@ function resolveNative(request, filename, conditions, binding) {
   ) {
     return undefined;
   }
-  const { createResolve, takeWatchDependencies, watch } = binding;
+  const { takeWatchDependencies, watch } = binding;
   try {
-    const { url } = /** @type {{ url: string }} */ (
-      createResolve(
-        { getCurrentDirectory: () => process.cwd() },
-        request,
-        {
-          conditions: [...conditions],
-          importAttributes: {},
-          parentURL: pathToFileURL(filename).href,
-        },
-        // Called with the file it found, or with the request itself.
-        (url) => ({ url }),
-      )
-    );
+    const found = findImport(request, filename, [...conditions], binding);
     // In an ES module, `//a/b` is a URL with the host `a`, and only an alias maps it to a file.
     // Here it is the path `/a/b`.
-    if (process.platform !== "win32" && url === request && request.startsWith("//")) {
+    if (found === undefined && process.platform !== "win32" && request.startsWith("//")) {
       return resolveNative(request.replace(/^\/+/, "/"), filename, conditions, binding);
     }
-    return typeof url === "string" && url.startsWith("file:") ? fileURLToPath(url) : undefined;
+    return found;
   } catch {
     return undefined;
   } finally {
@@ -935,6 +923,34 @@ function resolveNative(request, filename, conditions, binding) {
       flush(watch, takeWatchDependencies);
     }
   }
+}
+
+/**
+ * The file that the binding finds for an import of `request` in `filename`.
+ *
+ * @param {string} request
+ * @param {string} filename
+ * @param {string[]} conditions
+ * @param {import("./cjs-resolve.mjs").CjsResolveBinding} binding
+ * @returns {string | undefined}
+ */
+function findImport(request, filename, conditions, { createResolve, resolveForRequire }) {
+  if (resolveForRequire) {
+    const parent = resolvePath(filename);
+    const found = resolveForRequire(process.cwd(), parent, request, conditions);
+    // The path can hold the `/` or the `..` of the request, and modules are kept by path.
+    return found === null ? undefined : resolvePath(found);
+  }
+  const { url } = /** @type {{ url: string }} */ (
+    createResolve(
+      { getCurrentDirectory: () => process.cwd() },
+      request,
+      { conditions, importAttributes: {}, parentURL: pathToFileURL(filename).href },
+      // Called with the file it found, or with the request itself.
+      (url) => ({ url }),
+    )
+  );
+  return typeof url === "string" && url.startsWith("file:") ? fileURLToPath(url) : undefined;
 }
 
 /**

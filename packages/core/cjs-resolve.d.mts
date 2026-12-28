@@ -12,6 +12,13 @@ export interface CjsResolveBinding {
     },
     nextResolve: (url: string) => { url: string },
   ) => unknown;
+  /** Finds the same files as `createResolve` in less time, and is called in its place. */
+  resolveForRequire?: (
+    cwd: string,
+    parent: string,
+    specifier: string,
+    conditions: string[],
+  ) => string | null;
   /** Resolves a runtime helper the compiled code requires, and returns `undefined` for others. */
   resolveHelper?: (...args: Parameters<ResolveFilename>) => string | undefined;
   takeWatchDependencies: TakeWatchDependencies;

@@ -220,6 +220,16 @@ export interface ResolveFnOutput {
 }
 
 /**
+ * The path of the file that `createResolve` finds for an import of `specifier` in the file
+ * `parent`, or `null` when it would leave the import to Node.js. `cwd` is only used by the first
+ * resolution of a thread.
+ *
+ * For `require()`, which needs no URL and no format, so there is less to pass between JavaScript
+ * and Rust.
+ */
+export declare function resolveForRequire(cwd: string, parent: string, specifier: string, conditions: Array<string>): string | null
+
+/**
  * Turn the expansion of `import.meta.glob` calls on or off for this thread, whatever
  * `OXC_IMPORT_GLOB` says. A file transformed after the call sees the new value. A
  * loader passes [`get_import_glob`] to its `module.register()` hook thread, whose

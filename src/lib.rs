@@ -5415,6 +5415,344 @@ pub fn create_last_resolve<'env>(
     resolve_file(env, options, specifier, context, next_resolve, true)
 }
 
+/// The path of the file that `createResolve` finds for an import of `specifier` in the file
+/// `parent`, or `null` when it would leave the import to Node.js. `cwd` is only used by the first
+/// resolution of a thread.
+///
+/// For `require()`, which needs no URL and no format, so there is less to pass between JavaScript
+/// and Rust.
+#[cfg_attr(feature = "napi", napi)]
+pub fn resolve_for_require(
+    env: Env,
+    cwd: String,
+    parent: String,
+    specifier: String,
+    conditions: Vec<String>,
+) -> Result<Option<String>> {
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    if specifier.starts_with("node:")
+        || specifier.starts_with("nodejs:")
+        || specifier.starts_with("data:")
+        || BUILTIN_MODULES.contains(specifier.as_str())
+    {
+        return Ok(None);
+    }
+    let context = loader_context();
+    let (resolver, tsconfig_source) =
+        context.resolver_and_tsconfig.get_or_init(|| init_resolver(PathBuf::from(cwd)));
+    let found = find_file(
+        resolver,
+        tsconfig_source,
+        FileRequest {
+            specifier: &specifier,
+            file_specifier: &specifier,
+            is_file_url: is_file_url(&specifier),
+            parent: Some(Path::new(&parent)),
+            parent_is_directory: false,
+            conditions: &conditions,
+            preserve: preserve_symlinks(&env),
+            cwd: None,
+        },
+    )?;
+    Ok(found.resolution.ok().map(|resolution| resolution.path().to_string_lossy().into_owned()))
+}
+
+/// Whether an import names a file by its URL.
+///
+/// A `file:` URL is an absolute path in every form Node.js hands over,
+/// UNC `file://server/…` included. Schemes are case-insensitive, so
+/// `FILE://…` qualifies too; only the Windows UNC handling needs that
+/// spelling, so other platforms keep the plain prefix check.
+fn is_file_url(specifier: &str) -> bool {
+    if cfg!(windows) {
+        specifier.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    } else {
+        specifier.starts_with("file://")
+    }
+}
+
+/// A request to find a file for, see [`find_file`].
+struct FileRequest<'a> {
+    specifier: &'a str,
+    /// `specifier` as the URL parser of Node.js reads it.
+    file_specifier: &'a str,
+    /// Whether `file_specifier` is a `file:` URL.
+    is_file_url: bool,
+    /// The importing file, or a directory to resolve from.
+    parent: Option<&'a Path>,
+    parent_is_directory: bool,
+    conditions: &'a [String],
+    preserve: PreserveSymlinks,
+    /// Used without a `parent`.
+    cwd: Option<&'a Path>,
+}
+
+/// What [`find_file`] found.
+struct FoundFile<'a> {
+    resolution: std::result::Result<Resolution, ResolveError>,
+    /// The `?query` and `#fragment` of the request, which belong to the URL of the file.
+    suffix: &'a str,
+    resolver: Arc<Resolver>,
+}
+
+/// The file that the resolver finds for a request of an ES module.
+fn find_file<'a>(
+    base_resolver: &Resolver,
+    tsconfig_source: &TsconfigSource,
+    request: FileRequest<'a>,
+) -> Result<FoundFile<'a>> {
+    let FileRequest {
+        specifier,
+        file_specifier,
+        is_file_url,
+        parent,
+        parent_is_directory,
+        conditions,
+        preserve,
+        cwd,
+    } = request;
+    // The importing file itself, when the parent is a file. Discovery
+    // needs the file rather than its directory, because `TsconfigDiscovery::AutoStrict`
+    // matches a config's `files` / `include` / `exclude` against the file path.
+    // A directory parent has no file to discover from, as the entry point has not.
+    let parent_file = parent.filter(|_| !parent_is_directory);
+
+    // On POSIX, `//host/x.ts` is the URL `file://host/x.ts`, which Node.js rejects for any host
+    // but `localhost`. The resolver would read the path `/host/x.ts`, so only an alias that
+    // starts with `//` goes to it. `///x.ts` has no host, and on Windows it is a UNC path.
+    let names_host = || {
+        let separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+        let bytes = specifier.as_bytes();
+        if cfg!(windows)
+            || !specifier.starts_with('/')
+            || !separator(bytes.get(1))
+            || separator(bytes.get(2))
+        {
+            return false;
+        }
+        let tsconfig = match (tsconfig_source, parent_file) {
+            (TsconfigSource::Manual(tsconfig), _) => tsconfig.clone(),
+            (TsconfigSource::Auto, Some(parent_file)) => {
+                tsconfig_source.for_importer(base_resolver, parent_file, specifier)
+            }
+            _ => None,
+        };
+        !tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.paths.as_ref())
+            .is_some_and(|paths| paths.keys().any(|alias| alias.starts_with("//")))
+    };
+
+    let mut order = extension_order(parent, parent_file);
+    // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
+    // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
+    // has no parent URL: a preload's parent is the working directory.
+    let symlinks = !if parent.is_none() {
+        preserve.preserve_symlinks_main
+    } else {
+        preserve.preserve_symlinks
+    };
+    let directory = match parent {
+        Some(directory) if parent_is_directory => directory,
+        Some(parent_file) => parent_file
+            .parent()
+            .ok_or_else(|| Error::new(Status::GenericFailure, "Parent URL is not a file URL"))?,
+        None => cwd.expect("parentless resolution has a cwd"),
+    };
+    tracing::debug!(directory = ?directory);
+
+    // What the resolver is asked for — the directory to resolve from and the
+    // specifier — or `None` when it cannot be asked exactly and Node's own
+    // resolution has to answer, and the `?query` / `#fragment` the resolved URL
+    // carries. A file URL — and, in ESM, a relative or absolute-path specifier —
+    // is a URL reference: its pathname is percent-encoded (`./dep%23x.ts` names
+    // `dep#x.ts`) and a raw `?` or `#` starts its query or fragment (issues
+    // #837, #856). The resolver reads specifiers as paths, so the pathname is
+    // decoded here and its characters escaped, and the query and fragment are
+    // kept back from it and put on the URL it resolves to, as Node.js does. An
+    // encoded separator or a malformed escape is never decoded: Node rejects it.
+    // `require()` never gets here: `loader.mjs` leaves it to Node.js' own
+    // CommonJS resolution, which reads its specifier as a path.
+    let is_path_reference = specifier.starts_with("./")
+        || specifier.starts_with("../")
+        // `//host/…` is an alias, or a UNC path on Windows: see `names_host`.
+        || specifier.starts_with('/') && !matches!(specifier.as_bytes().get(1), Some(b'/' | b'\\'));
+    let mut suffix = "";
+    let request = if is_file_url {
+        let pathname = url_path(file_specifier);
+        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
+            None
+        } else {
+            suffix = &file_specifier[pathname.len()..];
+            // For any other URL, such as one with a host on POSIX, Node.js raises its own error.
+            file_url_to_path(file_specifier)
+                .filter(|path| path.is_absolute())
+                .and_then(|path| resolver_request(Path::new("/"), &path.to_string_lossy()))
+        }
+    } else if is_path_reference
+        // `memchr3` takes at most three bytes, and two passes still beat one
+        // pass of a `char` set, which decodes every character.
+        && (memchr::memchr3(b'%', b'\\', b'?', specifier.as_bytes()).is_some()
+            || memchr::memchr(b'#', specifier.as_bytes()).is_some())
+    {
+        let pathname = url_path(specifier);
+        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
+            None
+        } else {
+            suffix = &specifier[pathname.len()..];
+            if names_exact_file(pathname) {
+                order = ExtensionOrder::Exact;
+            }
+            // A raw `\` is a `/` to the URL parser (`./dir\a.ts` names
+            // `dir/a.ts`), while the resolver would read it as a POSIX
+            // file-name character. Escapes that do not decode to UTF-8
+            // (`%FF`) are malformed to Node too.
+            let pathname_slashes = pathname.replace('\\', "/");
+            decode_url_path(&pathname_slashes)
+                .and_then(|decoded| resolver_request(directory, &decoded))
+        }
+    } else if names_host() {
+        None
+    } else {
+        Some((Cow::Borrowed(directory), Cow::Borrowed(specifier)))
+    };
+    let shared = resolver_for_conditions(base_resolver, conditions, order, symlinks, false);
+    let resolver = shared.as_ref();
+
+    let resolve = |resolver: &Resolver| match (&request, is_file_url, tsconfig_source, parent_file)
+    {
+        // The fallback below hands the specifier to Node's own resolution,
+        // which reads the URL exactly or raises Node's own error.
+        (None, ..) => Err(ResolveError::NotFound(specifier.to_owned())),
+        (Some((directory, resolver_specifier)), true, ..) => {
+            resolver.resolve(directory, resolver_specifier)
+        }
+        // `Resolver::resolve` only ever consults a *manually* configured tsconfig,
+        // so under `TsconfigDiscovery::AutoStrict` it would silently ignore `paths` and
+        // `baseUrl`. The obvious alternative, `resolve_file`, rediscovers the
+        // config itself, which would bypass `for_path` — losing both its
+        // JavaScript probe and its "a broken ancestor config means no config"
+        // error handling. `resolve_with_context` is the API that takes an
+        // already-resolved config, so the importer's config is worked out once,
+        // in one place, and handed straight to the resolver. The entry-point
+        // case (no parent URL, only a working directory) has no file to discover
+        // from and still goes through `resolve`.
+        (Some((directory, resolver_specifier)), false, TsconfigSource::Auto, Some(parent_file)) => {
+            let tsconfig = tsconfig_source.for_importer(resolver, parent_file, specifier);
+            resolver.resolve_with_context(
+                directory,
+                resolver_specifier,
+                tsconfig.as_deref(),
+                &mut ResolverContext::default(),
+            )
+        }
+        (Some((directory, resolver_specifier)), ..) => {
+            resolver.resolve(directory, resolver_specifier)
+        }
+    };
+    let mut resolution = resolve(resolver);
+    // oxc's own answer, before any fallback below.
+    let failed = resolution.is_err();
+    let is_dependency_source =
+        |resolved: &Resolution| in_node_modules(resolved.path()) && is_source(resolved.path());
+    let package_resolver = || {
+        resolver_for_conditions(base_resolver, conditions, ExtensionOrder::Package, symlinks, false)
+    };
+    // TypeScript first is for the project's own files. A package that ships its
+    // `.ts` (or `.jsx`) sources beside the compiled `.js` is still run from what
+    // it compiled, as it is when the package imports itself. When the source
+    // or named order lands on an extension it tries ahead of the package order,
+    // the request is resolved again with the package order. Any other result means
+    // the files tried before it are absent, so the package order picks it too,
+    // except for a `.jsx` specifier that lands on `.js`: the package order has
+    // no `.jsx` alias, and the `.js` is kept, as tsc and tsx resolve it.
+    if order != ExtensionOrder::Package
+        && let Ok(resolved) = &resolution
+        && is_dependency_source(resolved)
+    {
+        resolution = resolve(&package_resolver());
+    }
+
+    // The config whose `paths` and `baseUrl` apply to the request.
+    let importer_tsconfig = || match (tsconfig_source, parent_file, is_file_url) {
+        (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
+        (TsconfigSource::Auto, Some(parent_file), false) => {
+            tsconfig_source.for_importer(resolver, parent_file, specifier)
+        }
+        _ => None,
+    };
+
+    // `paths` can map a request to the type declarations written for it
+    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the request is resolved as if they,
+    // and every other file that cannot be loaded, were missing: to the alias's next targets,
+    // then `baseUrl`, then the package. When none of them has code, as for an alias to shared
+    // types, the declaration file is kept and loads as an empty module.
+    if let Ok(mapped) = &resolution
+        && is_declaration_file(mapped.path())
+        && is_bare_specifier(specifier)
+        && !is_declaration_file(Path::new(specifier))
+        && let Some((directory, resolver_specifier)) = &request
+        && let Some(tsconfig) = importer_tsconfig()
+    {
+        let resolve = |order: ExtensionOrder| {
+            let resolver =
+                resolver_for_conditions(base_resolver, conditions, order, symlinks, true);
+            let tried = &mut ResolverContext::default();
+            let found = resolver.resolve_with_context(
+                directory,
+                resolver_specifier,
+                Some(&tsconfig),
+                tried,
+            );
+            // Any of these files would run instead of what is found.
+            for path in watch_candidates(&tried.missing_dependencies) {
+                if can_load(path) {
+                    report_watch_path(path);
+                }
+            }
+            found
+        };
+        let mut found = resolve(order);
+        if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
+            found = resolve(ExtensionOrder::Package);
+        }
+        match found {
+            Ok(found) if can_load(found.path()) => resolution = Ok(found),
+            // A malformed `package.json`, which other aliases do not get past either.
+            Err(error @ ResolveError::Json(_)) => resolution = Err(error),
+            _ => {}
+        }
+    }
+
+    // A file that does not exist yet can still be created, so a watch parent
+    // learns every path the resolver tried (`x.ts` for `./x.js`, `dir/index.ts`,
+    // a `paths` alias's targets). It runs ahead of the early returns below, so a
+    // request with import attributes (`./data.json` with `type: "json"`) is
+    // covered too. The paths are asked of the resolver again rather than
+    // collected on every resolve, which keeps the hot path as it is: only a
+    // failure while watching pays for the second run.
+    if watching()
+        && failed
+        && !parent.is_some_and(in_node_modules)
+        && let Some((directory, resolver_specifier)) = &request
+    {
+        // The config the failed resolve used.
+        let tsconfig = importer_tsconfig();
+        let mut resolve_context = ResolverContext::default();
+        let _ = resolver.resolve_with_context(
+            directory,
+            resolver_specifier,
+            tsconfig.as_deref(),
+            &mut resolve_context,
+        );
+        for path in watch_candidates(&resolve_context.missing_dependencies) {
+            report_watch_path(path);
+        }
+    }
+
+    Ok(FoundFile { resolution, suffix, resolver: shared })
+}
+
 #[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
 #[allow(clippy::type_complexity)]
 fn resolve_file<'env>(
@@ -5487,15 +5825,7 @@ fn resolve_file<'env>(
         })
     });
 
-    // A `file:` URL is an absolute path in every form Node.js hands over,
-    // UNC `file://server/…` included. Schemes are case-insensitive, so
-    // `FILE://…` qualifies too; only the Windows UNC handling needs that
-    // spelling, so other platforms keep the plain prefix check.
-    #[cfg(windows)]
-    let is_absolute_path =
-        file_specifier.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
-    #[cfg(not(windows))]
-    let is_absolute_path = file_specifier.starts_with("file://");
+    let is_file_url = is_file_url(file_specifier);
 
     // The path of the parent URL, a file or a directory. Node.js resolves for any other parent,
     // such as the `data:` of a `module.register()` call without a parent URL.
@@ -5506,7 +5836,6 @@ fn resolve_file<'env>(
         }
         parent => parent.flatten(),
     };
-    let parent = parent.as_deref();
     // A parent URL that ends in `/` is the directory to resolve from, not a file:
     // Node.js resolves `--import` preloads from `pathToFileURL(cwd + "/")`, which
     // is `file:///` when the working directory is `/` (issue #862).
@@ -5514,264 +5843,27 @@ fn resolve_file<'env>(
         let path = url_path(parent);
         path.ends_with('/') || path.ends_with('\\')
     });
-    // The importing file itself, when the parent URL is a file's. Discovery
-    // needs the file rather than its directory, because `TsconfigDiscovery::AutoStrict`
-    // matches a config's `files` / `include` / `exclude` against the file path.
-    // A directory parent has no file to discover from, as the entry point has not.
-    let parent_file = parent.filter(|_| !parent_is_directory);
-
-    // On POSIX, `//host/x.ts` is the URL `file://host/x.ts`, which Node.js rejects for any host
-    // but `localhost`. The resolver would read the path `/host/x.ts`, so only an alias that
-    // starts with `//` goes to it. `///x.ts` has no host, and on Windows it is a UNC path.
-    let names_host = || {
-        let separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
-        let bytes = specifier.as_bytes();
-        if cfg!(windows)
-            || !specifier.starts_with('/')
-            || !separator(bytes.get(1))
-            || separator(bytes.get(2))
-        {
-            return false;
-        }
-        let tsconfig = match (tsconfig_source, parent_file) {
-            (TsconfigSource::Manual(tsconfig), _) => tsconfig.clone(),
-            (TsconfigSource::Auto, Some(parent_file)) => {
-                tsconfig_source.for_importer(base_resolver, parent_file, &specifier)
-            }
-            _ => None,
-        };
-        !tsconfig
-            .as_ref()
-            .and_then(|tsconfig| tsconfig.compiler_options.paths.as_ref())
-            .is_some_and(|paths| paths.keys().any(|alias| alias.starts_with("//")))
-    };
-
-    let mut order = extension_order(parent, parent_file);
-    // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
-    // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
-    // has no parent URL: a preload's parent is the working directory.
     let preserve = preserve_symlinks(env);
-    let symlinks = !if parent.is_none() {
-        preserve.preserve_symlinks_main
-    } else {
-        preserve.preserve_symlinks
-    };
-    let directory = match parent {
-        Some(directory) if parent_is_directory => directory,
-        Some(parent_file) => parent_file
-            .parent()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "Parent URL is not a file URL"))?,
-        None => cwd.as_deref().expect("parentless resolution has a cwd"),
-    };
-    tracing::debug!(directory = ?directory);
-
-    // What the resolver is asked for — the directory to resolve from and the
-    // specifier — or `None` when it cannot be asked exactly and Node's own
-    // resolution has to answer, and the `?query` / `#fragment` the resolved URL
-    // carries. A file URL — and, in ESM, a relative or absolute-path specifier —
-    // is a URL reference: its pathname is percent-encoded (`./dep%23x.ts` names
-    // `dep#x.ts`) and a raw `?` or `#` starts its query or fragment (issues
-    // #837, #856). The resolver reads specifiers as paths, so the pathname is
-    // decoded here and its characters escaped, and the query and fragment are
-    // kept back from it and put on the URL it resolves to, as Node.js does. An
-    // encoded separator or a malformed escape is never decoded: Node rejects it.
-    // `require()` never gets here: `loader.mjs` leaves it to Node.js' own
-    // CommonJS resolution, which reads its specifier as a path.
-    let is_path_reference = specifier.starts_with("./")
-        || specifier.starts_with("../")
-        // `//host/…` is an alias, or a UNC path on Windows: see `names_host`.
-        || specifier.starts_with('/') && !matches!(specifier.as_bytes().get(1), Some(b'/' | b'\\'));
-    let mut suffix = "";
-    let request = if is_absolute_path {
-        let pathname = url_path(file_specifier);
-        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
-            None
-        } else {
-            suffix = &file_specifier[pathname.len()..];
-            // For any other URL, such as one with a host on POSIX, Node.js raises its own error.
-            file_url_to_path(file_specifier)
-                .filter(|path| path.is_absolute())
-                .and_then(|path| resolver_request(Path::new("/"), &path.to_string_lossy()))
-        }
-    } else if is_path_reference
-        // `memchr3` takes at most three bytes, and two passes still beat one
-        // pass of a `char` set, which decodes every character.
-        && (memchr::memchr3(b'%', b'\\', b'?', specifier.as_bytes()).is_some()
-            || memchr::memchr(b'#', specifier.as_bytes()).is_some())
-    {
-        let pathname = url_path(&specifier);
-        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
-            None
-        } else {
-            suffix = &specifier[pathname.len()..];
-            if names_exact_file(pathname) {
-                order = ExtensionOrder::Exact;
-            }
-            // A raw `\` is a `/` to the URL parser (`./dir\a.ts` names
-            // `dir/a.ts`), while the resolver would read it as a POSIX
-            // file-name character. Escapes that do not decode to UTF-8
-            // (`%FF`) are malformed to Node too.
-            let pathname_slashes = pathname.replace('\\', "/");
-            decode_url_path(&pathname_slashes)
-                .and_then(|decoded| resolver_request(directory, &decoded))
-        }
-    } else if names_host() {
-        None
-    } else {
-        Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
-    };
-    let resolver =
-        resolver_for_conditions(base_resolver, &context.conditions, order, symlinks, false);
-    let resolver = resolver.as_ref();
-    // The resolved file's URL, with the query and fragment kept back above.
+    let FoundFile { resolution, suffix, resolver } = find_file(
+        base_resolver,
+        tsconfig_source,
+        FileRequest {
+            specifier: &specifier,
+            file_specifier,
+            is_file_url,
+            parent: parent.as_deref(),
+            parent_is_directory,
+            conditions: &context.conditions,
+            preserve,
+            cwd: cwd.as_deref(),
+        },
+    )?;
+    // The resolved file's URL, with the query and fragment of the request.
     let url_of = |resolution: &Resolution| {
         let mut url = oxc_resolved_path_to_url(resolution);
         url.push_str(suffix);
         url
     };
-
-    let resolve =
-        |resolver: &Resolver| match (&request, is_absolute_path, tsconfig_source, parent_file) {
-            // The fallback below hands the specifier to Node's own resolution,
-            // which reads the URL exactly or raises Node's own error.
-            (None, ..) => Err(ResolveError::NotFound(specifier.clone())),
-            (Some((directory, resolver_specifier)), true, ..) => {
-                resolver.resolve(directory, resolver_specifier)
-            }
-            // `Resolver::resolve` only ever consults a *manually* configured tsconfig,
-            // so under `TsconfigDiscovery::AutoStrict` it would silently ignore `paths` and
-            // `baseUrl`. The obvious alternative, `resolve_file`, rediscovers the
-            // config itself, which would bypass `for_path` — losing both its
-            // JavaScript probe and its "a broken ancestor config means no config"
-            // error handling. `resolve_with_context` is the API that takes an
-            // already-resolved config, so the importer's config is worked out once,
-            // in one place, and handed straight to the resolver. The entry-point
-            // case (no parent URL, only a working directory) has no file to discover
-            // from and still goes through `resolve`.
-            (
-                Some((directory, resolver_specifier)),
-                false,
-                TsconfigSource::Auto,
-                Some(parent_file),
-            ) => {
-                let tsconfig = tsconfig_source.for_importer(resolver, parent_file, &specifier);
-                resolver.resolve_with_context(
-                    directory,
-                    resolver_specifier,
-                    tsconfig.as_deref(),
-                    &mut ResolverContext::default(),
-                )
-            }
-            (Some((directory, resolver_specifier)), ..) => {
-                resolver.resolve(directory, resolver_specifier)
-            }
-        };
-    let mut resolution = resolve(resolver);
-    // oxc's own answer, before any fallback below.
-    let failed = resolution.is_err();
-    let is_dependency_source =
-        |resolved: &Resolution| in_node_modules(resolved.path()) && is_source(resolved.path());
-    let package_resolver = || {
-        resolver_for_conditions(
-            base_resolver,
-            &context.conditions,
-            ExtensionOrder::Package,
-            symlinks,
-            false,
-        )
-    };
-    // TypeScript first is for the project's own files. A package that ships its
-    // `.ts` (or `.jsx`) sources beside the compiled `.js` is still run from what
-    // it compiled, as it is when the package imports itself. When the source
-    // or named order lands on an extension it tries ahead of the package order,
-    // the request is resolved again with the package order. Any other result means
-    // the files tried before it are absent, so the package order picks it too,
-    // except for a `.jsx` specifier that lands on `.js`: the package order has
-    // no `.jsx` alias, and the `.js` is kept, as tsc and tsx resolve it.
-    if order != ExtensionOrder::Package
-        && let Ok(resolved) = &resolution
-        && is_dependency_source(resolved)
-    {
-        resolution = resolve(&package_resolver());
-    }
-
-    // The config whose `paths` and `baseUrl` apply to the request.
-    let importer_tsconfig = || match (tsconfig_source, parent_file, is_absolute_path) {
-        (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
-        (TsconfigSource::Auto, Some(parent_file), false) => {
-            tsconfig_source.for_importer(resolver, parent_file, &specifier)
-        }
-        _ => None,
-    };
-
-    // `paths` can map a request to the type declarations written for it
-    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the request is resolved as if they,
-    // and every other file that cannot be loaded, were missing: to the alias's next targets,
-    // then `baseUrl`, then the package. When none of them has code, as for an alias to shared
-    // types, the declaration file is kept and loads as an empty module.
-    if let Ok(mapped) = &resolution
-        && is_declaration_file(mapped.path())
-        && is_bare_specifier(&specifier)
-        && !is_declaration_file(Path::new(&specifier))
-        && let Some((directory, resolver_specifier)) = &request
-        && let Some(tsconfig) = importer_tsconfig()
-    {
-        let resolve = |order: ExtensionOrder| {
-            let conditions = &context.conditions;
-            let resolver =
-                resolver_for_conditions(base_resolver, conditions, order, symlinks, true);
-            let tried = &mut ResolverContext::default();
-            let found = resolver.resolve_with_context(
-                directory,
-                resolver_specifier,
-                Some(&tsconfig),
-                tried,
-            );
-            // Any of these files would run instead of what is found.
-            for path in watch_candidates(&tried.missing_dependencies) {
-                if can_load(path) {
-                    report_watch_path(path);
-                }
-            }
-            found
-        };
-        let mut found = resolve(order);
-        if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
-            found = resolve(ExtensionOrder::Package);
-        }
-        match found {
-            Ok(found) if can_load(found.path()) => resolution = Ok(found),
-            // A malformed `package.json`, which other aliases do not get past either.
-            Err(error @ ResolveError::Json(_)) => resolution = Err(error),
-            _ => {}
-        }
-    }
-
-    // A file that does not exist yet can still be created, so a watch parent
-    // learns every path the resolver tried (`x.ts` for `./x.js`, `dir/index.ts`,
-    // a `paths` alias's targets). It runs ahead of the early returns below, so a
-    // request with import attributes (`./data.json` with `type: "json"`) is
-    // covered too. The paths are asked of the resolver again rather than
-    // collected on every resolve, which keeps the hot path as it is: only a
-    // failure while watching pays for the second run.
-    if watching()
-        && failed
-        && !parent.is_some_and(in_node_modules)
-        && let Some((directory, resolver_specifier)) = &request
-    {
-        // The config the failed resolve used.
-        let tsconfig = importer_tsconfig();
-        let mut resolve_context = ResolverContext::default();
-        let _ = resolver.resolve_with_context(
-            directory,
-            resolver_specifier,
-            tsconfig.as_deref(),
-            &mut resolve_context,
-        );
-        for path in watch_candidates(&resolve_context.missing_dependencies) {
-            report_watch_path(path);
-        }
-    }
 
     // JSON modules, resolved with oxc-node's own resolver so that tsconfig `paths`, package
     // `exports` and conditions apply to them like they do to everything else. Deciding this
@@ -5835,7 +5927,7 @@ fn resolve_file<'env>(
                             // importer's.
                             if (ext == "ts" || ext == "tsx")
                                 && let Some(default_module) = default_module_from_tsconfig(
-                                    tsconfig_source.for_path(resolver, p).as_deref(),
+                                    tsconfig_source.for_path(&resolver, p).as_deref(),
                                 )
                             {
                                 return Some(default_module);
@@ -5864,8 +5956,18 @@ fn resolve_file<'env>(
             }
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
-            if settled && let Some(format) = package_file_format(&state, &package_resolver(), p) {
-                return Ok(Either::A(settled_output(url, format)));
+            if settled {
+                // Not the entry point, which `--preserve-symlinks-main` is for.
+                let resolver = resolver_for_conditions(
+                    base_resolver,
+                    &context.conditions,
+                    ExtensionOrder::Package,
+                    !preserve.preserve_symlinks,
+                    false,
+                );
+                if let Some(format) = package_file_format(&state, &resolver, p) {
+                    return Ok(Either::A(settled_output(url, format)));
+                }
             }
             return add_short_circuit(url, None, context, next_resolve);
         }
