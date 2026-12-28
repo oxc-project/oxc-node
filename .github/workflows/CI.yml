@@ -38,15 +38,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 24
-          package-manager-cache: false
-      - name: Install dependencies
-        run: pnpm install
       - name: Lint
         run: pnpm lint
       - name: Clippy
@@ -76,15 +71,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 24
-          package-manager-cache: false
-      - name: Install dependencies
-        run: pnpm install
       - name: Build
         run: pnpm --filter="@oxc-node/cli" build
       - name: Test global install
@@ -168,13 +158,10 @@ jobs:
     runs-on: ${{ matrix.settings.host }}
     steps: &build-steps
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 24
-          package-manager-cache: false
       - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
         with:
           # napi-cross uses clang for Linux x64; do not restore the previous GCC/CMake cache.
@@ -199,8 +186,6 @@ jobs:
         run: ${{ matrix.settings.setup }}
         if: ${{ matrix.settings.setup }}
         shell: bash
-      - name: Install dependencies
-        run: pnpm install
       - name: Pin cargo binary
         shell: bash
         run: |
@@ -209,13 +194,6 @@ jobs:
           echo "CARGO=$CARGO_PATH" >> "$GITHUB_ENV"
           echo "RUSTC=$RUSTC_PATH" >> "$GITHUB_ENV"
           dirname "$CARGO_PATH" >> "$GITHUB_PATH"
-      - name: Setup node x86
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.settings.target == 'i686-pc-windows-msvc'
-        with:
-          node-version: 22
-          package-manager-cache: false
-          architecture: x86
       - name: Build
         run: ${{ matrix.settings.build }}
         shell: bash
@@ -292,10 +270,8 @@ jobs:
         settings:
           - host: windows-latest
             target: x86_64-pc-windows-msvc
-            architecture: x64
           - host: windows-11-arm
             target: aarch64-pc-windows-msvc
-            architecture: arm64
         node: &test-nodes
           # The hooks run with `module.register()` on 22, and with `module.registerHooks()`
           # on 24 and 26.
@@ -308,22 +284,28 @@ jobs:
     runs-on: ${{ matrix.settings.host }}
     steps: &test-binding-steps
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node }}
-          check-latest: true
-          architecture: ${{ matrix.settings.architecture }}
-          package-manager-cache: false
       - uses: ./.github/actions/download-artifact
         with:
           name: cli
           path: ./packages/cli/dist
-      # use --force to download the all platform/arch dependencies
-      - name: Install dependencies
-        run: pnpm install --force
+      # The x64 binding for macOS is tested on arm64, and Vite+ installs Node.js only for the
+      # architecture of the machine.
+      - name: Setup node for another architecture
+        if: ${{ matrix.settings.node_architecture }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+          architecture: ${{ matrix.settings.node_architecture }}
+          package-manager-cache: false
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        with:
+          node-version: ${{ !matrix.settings.node_architecture && matrix.node || '' }}
+          node-manager: ${{ !matrix.settings.node_architecture }}
+          # Installs the dependencies of every platform and architecture.
+          run-install: |
+            args: ["--force"]
       - name: Download artifacts
         uses: ./.github/actions/download-artifact
         with:
@@ -353,10 +335,9 @@ jobs:
         settings:
           - host: macos-latest
             target: x86_64-apple-darwin
-            architecture: x64
+            node_architecture: x64
           - host: macos-latest
             target: aarch64-apple-darwin
-            architecture: arm64
         node: *test-nodes
         transform_all:
           - "true"
@@ -396,13 +377,17 @@ jobs:
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: ./.github/actions/download-artifact
+        with:
+          name: cli
+          path: ./packages/cli/dist
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: ${{ matrix.node }}
-          package-manager-cache: false
+          # Installs the dependencies of every platform and architecture.
+          run-install: |
+            args: ["--force"]
       - name: Output docker params
         id: docker
         run: |
@@ -427,13 +412,6 @@ jobs:
             }
           " >> $GITHUB_OUTPUT
           echo "PNPM_STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
-      - uses: ./.github/actions/download-artifact
-        with:
-          name: cli
-          path: ./packages/cli/dist
-      # use --force to download the all platform/arch dependencies
-      - name: Install dependencies
-        run: pnpm install --force
       - name: Download artifacts
         uses: ./.github/actions/download-artifact
         with:
@@ -476,19 +454,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
       - uses: ./.github/actions/download-artifact
         with:
           name: cli
           path: ./packages/cli/dist
-      - name: Install dependencies
-        run: pnpm install --force
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        with:
+          node-version: 24
+          # Installs the dependencies of every platform and architecture.
+          run-install: |
+            args: ["--force"]
       - name: Download artifacts
         uses: ./.github/actions/download-artifact
         with:
@@ -562,16 +538,10 @@ jobs:
         with:
           cache-key: native-${{ matrix.target || matrix.host }}
           save-cache: ${{ github.ref_name == 'main' }}
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: ${{ matrix.node }}
-          check-latest: true
-          package-manager-cache: false
-      - name: Install dependencies
-        run: pnpm install
       - name: Build CLI
         run: pnpm --filter="@oxc-node/cli" build
       - name: Wait for rust
@@ -641,18 +611,11 @@ jobs:
       # A pull request has no bindings for macOS and Windows to prepare, so it ends here.
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
         if: *not-pull-request
-      - name: setup pnpm
+      - name: Setup vp
         if: *not-pull-request
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        if: *not-pull-request
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 24
-          package-manager-cache: false
-      - name: Install dependencies
-        if: *not-pull-request
-        run: pnpm install
       - name: Download all artifacts
         if: *not-pull-request
         uses: ./.github/actions/download-artifact

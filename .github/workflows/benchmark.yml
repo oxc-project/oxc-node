@@ -40,16 +40,11 @@ jobs:
         with:
           cache-key: seabed
           save-cache: ${{ github.ref_name == 'main' }}
-      - name: setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Setup node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      # The benchmarks load the source of RxJS, a dependency of `packages/bench`.
+      - name: Setup vp
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 24
-          package-manager-cache: false
-      # The benchmarks load the source of RxJS, a dependency of `packages/bench`.
-      - name: Install dependencies
-        run: pnpm install
       - name: Build
         id: build
         shell: bash
