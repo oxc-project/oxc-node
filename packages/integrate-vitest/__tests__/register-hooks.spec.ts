@@ -356,8 +356,6 @@ describe("a TypeScript dependency, OXC_TRANSFORM_ALL=typescript", () => {
   });
 });
 
-// `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
-// choice does not leak into the script or the processes it spawns (issue #821).
 // Before 24.18 and 26.2, Node.js runs the source of a `load` hook outside its CommonJS loader. It
 // makes an ES module job for each file that the package requires, which takes much longer.
 test.each([
@@ -384,6 +382,8 @@ test.each([
   expect(run(root, ["./main.ts"])).toBe("7 true\n");
 });
 
+// `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
+// choice does not leak into the script or the processes it spawns (issue #821).
 describe("setTransformDeps", () => {
   test("picks the mode without touching process.env", () => {
     const root = fixture({
