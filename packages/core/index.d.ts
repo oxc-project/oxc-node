@@ -42,6 +42,7 @@ export declare class Output {
 export declare class OxcTransformer {
   constructor(cwd?: string | undefined | null, helperModuleName?: string | undefined | null)
   transform(path: string, source: string | Uint8Array): Output
+  transformAsync(path: string, source: string | Uint8Array | Buffer): Promise<Output>
   /**
    * `transform` for the `require()` hook, with the result in a plain object.
    *
@@ -50,7 +51,6 @@ export declare class OxcTransformer {
    * (nodejs/node#68402).
    */
   transformForRequire(path: string, source: string | Uint8Array): RequireOutput
-  transformAsync(path: string, source: string | Uint8Array | Buffer): Promise<Output>
 }
 
 /**
