@@ -1,6 +1,6 @@
 import * as NodeModule from "node:module";
 
-// An import, so that `bundle.mjs` puts it into this file.
+// An import, so that `vp pack` puts it into this file.
 import { addHook } from "pirates";
 
 import {
