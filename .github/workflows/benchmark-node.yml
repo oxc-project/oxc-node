@@ -54,6 +54,9 @@ jobs:
           node-version: ^${{ matrix.node }}.0.0-0
       - name: Build
         run: pnpm --filter=@oxc-node/core --filter=@oxc-node/cli build
+      # As the published package has it.
+      - name: Bundle the loader
+        run: pnpm --filter=@oxc-node/core bundle
       - name: Compare
         # `bash` sets `pipefail`, so a failure of the benchmark is not lost in the pipe.
         shell: bash

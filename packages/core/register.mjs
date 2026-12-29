@@ -1,5 +1,8 @@
 import * as NodeModule from "node:module";
 
+// An import, so that `bundle.mjs` puts it into this file.
+import { addHook } from "pirates";
+
 import {
   createTaggedHelpers,
   installRequire,
@@ -12,7 +15,6 @@ import { installSignalAck } from "./signal-ack.mjs";
 // an ES module of each one that is imported, and reads the names that the file exports for that.
 const require = NodeModule.createRequire(import.meta.url);
 const workerThreads = require("node:worker_threads");
-const { addHook } = require("pirates");
 /** @type {typeof import("./index.js")} */
 const binding = require("./index.js");
 

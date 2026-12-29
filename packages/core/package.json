@@ -1133,17 +1133,17 @@
   },
   "scripts": {
     "build": "napi build --platform --release --manifest-path ../../Cargo.toml -o .",
+    "bundle": "node ./bundle.mjs",
     "export-oxc-runtime": "node ./reexport-oxc-runtime.mjs",
-    "prepublishOnly": "node ./reexport-oxc-runtime.mjs",
+    "prepublishOnly": "node ./reexport-oxc-runtime.mjs && node ./bundle.mjs",
     "preversion": "pnpm build && git add .",
     "version": "napi version"
   },
-  "dependencies": {
-    "pirates": "^4.0.7"
-  },
   "devDependencies": {
     "@napi-rs/cli": "catalog:",
-    "@oxc-project/runtime": "^0.165.0"
+    "@oxc-project/runtime": "^0.165.0",
+    "pirates": "^4.0.7",
+    "rolldown": "^1.2.12"
   },
   "napi": {
     "binaryName": "oxc-node",

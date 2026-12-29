@@ -264,10 +264,6 @@ importers:
   packages/condition-dev: {}
 
   packages/core:
-    dependencies:
-      pirates:
-        specifier: ^4.0.7
-        version: 4.0.7
     devDependencies:
       '@napi-rs/cli':
         specifier: 'catalog:'
@@ -275,6 +271,12 @@ importers:
       '@oxc-project/runtime':
         specifier: ^0.165.0
         version: 0.165.1
+      pirates:
+        specifier: ^4.0.7
+        version: 4.0.7
+      rolldown:
+        specifier: ^1.2.12
+        version: 1.6.0
 
   packages/integrate-commonjs: {}
 
