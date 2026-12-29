@@ -20,32 +20,32 @@ type checker, and it does not write build output to disk.
 ## Faster than Node.js' type stripping
 
 Node.js can run TypeScript files by itself. `oxc-node` starts the same files
-faster:
+faster, with the [hook](#nodejs-hook) and with [`oxnode`](#cli):
 
-| TypeScript program          |   `node` | `oxc-node` | Time saved |
-| --------------------------- | -------: | ---------: | ---------: |
-| 1 file, ES module           |  42.4 ms |    33.1 ms |        22% |
-| 1 file, CommonJS            |  41.3 ms |    32.5 ms |        21% |
-| 200 files, ES modules       | 126.6 ms |    78.8 ms |        38% |
-| 200 files, CommonJS         | 117.1 ms |    88.4 ms |        25% |
-| 1 file that imports Express |  91.2 ms |    82.0 ms |        10% |
+| TypeScript program          |   `node` |                Hook |            `oxnode` |
+| --------------------------- | -------: | ------------------: | ------------------: |
+| 1 file, ES module           |  54.9 ms |  40.6 ms (26% less) |  44.9 ms (18% less) |
+| 1 file, CommonJS            |  53.2 ms |  41.5 ms (22% less) |  44.9 ms (15% less) |
+| 200 files, ES modules       | 158.6 ms |  99.6 ms (37% less) | 105.1 ms (34% less) |
+| 200 files, CommonJS         | 145.4 ms | 105.5 ms (27% less) | 107.8 ms (26% less) |
+| 1 file that imports Express | 116.2 ms | 104.6 ms (10% less) |  107.0 ms (8% less) |
 
 The time is for the whole process, on Node.js 26.15.1 and a Linux x64 runner of
-GitHub Actions: `node --import @oxc-node/core/register file.ts` against
-`node file.ts`. In CI, the source build saved about 20% to 40% on Node.js
-22.24.0 and 24.24.0, and 10% to 15% for the program that imports Express. The
-numbers change a little from run to run.
+GitHub Actions: `node file.ts`, `node --import @oxc-node/core/register file.ts`
+and `oxnode file.ts`. On Node.js 22.24.0 and 24.24.0, `oxnode` saved 20% to 41%,
+and 9% to 14% for the program that imports Express. The numbers change a little
+from run to run.
 
 Node.js strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
 
 The [benchmark][bench-url] runs on Node.js 22, 24, 26 and 27 (alpha) for every
-change to `oxc-node`. It fails if `oxc-node` is not faster for each of these
-programs. To run it yourself, build the native binding first:
+change to `oxc-node`. It fails if the hook or `oxnode` is not faster for each of
+these programs. To run it yourself, build the native binding and the CLI first:
 
 ```bash
 pnpm install
-pnpm --filter=@oxc-node/core build
+pnpm --filter=@oxc-node/core --filter=@oxc-node/cli build
 pnpm --filter=bench bench:typescript
 ```
 
