@@ -131,6 +131,28 @@ process.on("exit", () => console.log(calls.join()));
     expect(run(main)).toBe("mock\nloadModule with a source\n");
   });
 
+  test("is what `fs` returns after an earlier preload replaced it", () => {
+    const cwd = project({
+      "package.json": JSON.stringify({ private: true, type: "module" }),
+      "main.ts": 'console.log((await import("./dep.ts")).value);\n',
+      "dep.ts": 'export const value: string = "dep";\n',
+      "mock.cjs":
+        'const fs = require("node:fs");\n' +
+        "const { readFileSync } = fs;\n" +
+        "fs.readFileSync = (path, options) =>\n" +
+        '  String(path).endsWith("/dep.ts") ? \'export const value: string = "mock";\' : readFileSync(path, options);\n',
+    });
+    // Node.js runs each `--require` before the first `--import`.
+    const args = ["--import", new URL("register.mjs", CORE).href, "--require", "./mock.cjs"];
+    const result = spawnSync(process.execPath, ["--no-warnings", ...args, "./main.ts"], {
+      cwd,
+      env: cleanEnv(),
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    expect(result.stdout, result.stderr).toBe("mock\n");
+  });
+
   test("is the one that a replaced `fs.openSync` opens", () => {
     const main =
       'import fs from "node:fs";\n' +

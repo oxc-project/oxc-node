@@ -483,7 +483,8 @@ function isPlainModule(url, context) {
 }
 
 // Node.js reads a module with `fs.readFileSync()`, which calls the next two. `mock-fs` replaces
-// functions below `fs`, and the last one here for as long as its files are in use.
+// functions below `fs`, and the last one here for as long as its files are in use. With `runsLast`,
+// these are Node.js' own functions: no other preload has run yet.
 const { readFileSync, openSync, readSync, createWriteStream } = fs;
 
 /**
