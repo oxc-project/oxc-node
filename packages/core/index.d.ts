@@ -172,6 +172,12 @@ export interface LoadFnOutput {
   responseURL?: string
 }
 
+/**
+ * The code that `load` returns for an ES module, from the `source` that its `next_load` would
+ * return. With the source in hand, no call goes back to JavaScript.
+ */
+export declare function loadModule(url: string, source: string | Uint8Array, helperModuleName?: string | undefined | null): string
+
 /** The code `transformModuleRunner` hands to `@oxc-node/core/importer`. */
 export interface ModuleRunnerOutput {
   code: string

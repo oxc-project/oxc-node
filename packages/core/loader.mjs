@@ -33,7 +33,8 @@ export { isCompiledToCommonJs, runWithCommonJsLoader } from "./compiled-file.mjs
 // `getBuiltinModule`, and a copy of this file bundled to CommonJS has no `import.meta.url`.
 const builtin =
   process.getBuiltinModule?.bind(process) ?? NodeModule.createRequire(import.meta.url);
-const { pathToFileURL } = builtin("node:url");
+const fs = builtin("node:fs");
+const { pathToFileURL, URL } = builtin("node:url");
 const util = builtin("node:util");
 const workerThreads = builtin("node:worker_threads");
 
@@ -464,13 +465,31 @@ function callBinding(next, call) {
 }
 
 /**
+ * Whether Node.js' default load would do no more than read the file of this ES module. It also
+ * checks import attributes. A file of a package mostly stays as it is, which `load` decides.
+ *
+ * @param {string} url
+ * @param {{ format?: string | null, importAttributes: object, source?: unknown }} context
+ * @returns {boolean}
+ */
+function isPlainModule(url, context) {
+  return (
+    context.format === "module" &&
+    context.source == null &&
+    url.startsWith("file:") &&
+    !url.includes("/node_modules/") &&
+    Object.keys(context.importAttributes ?? {}).length === 0
+  );
+}
+
+/**
  * The hooks for `module.registerHooks()`.
  *
  * @param {import("./loader.mjs").LoaderOptions} options
  * @returns {{ load: import("node:module").LoadHookSync, resolve: import("node:module").ResolveHookSync }}
  */
 function createSyncHooks({ binding, helpers, runsLast = false }) {
-  const { load: oxcLoad } = binding;
+  const { load: oxcLoad, loadModule } = binding;
   const oxcResolve = runsLast ? binding.createLastResolve : binding.createResolve;
 
   function resolve(specifier, context, nextResolve) {
@@ -488,6 +507,16 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
   function load(url, context, nextLoad) {
     if (isCommonJsRequire(context)) {
       return nextLoad(url, context);
+    }
+    if (runsLast && loadModule && isPlainModule(url, context)) {
+      try {
+        // Not read in Rust: this is what Node.js calls, and a program can have replaced it.
+        const file = fs.readFileSync(new URL(url));
+        const source = loadModule(url, file, helpers.moduleName);
+        return { format: "module", source, responseURL: url, shortCircuit: true };
+      } catch {
+        // The calls below fail in the same way, with the error to report.
+      }
     }
     // `module.registerHooks()`'s synchronous default load reads every file it is asked
     // about — CommonJS included, where `module.register()`'s asynchronous one returns a

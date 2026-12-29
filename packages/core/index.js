@@ -912,6 +912,7 @@ module.exports.initializeLoader = nativeBinding.initializeLoader
 module.exports.initTracing = nativeBinding.initTracing
 module.exports.isFirstPreload = nativeBinding.isFirstPreload
 module.exports.load = nativeBinding.load
+module.exports.loadModule = nativeBinding.loadModule
 module.exports.resolveForRequire = nativeBinding.resolveForRequire
 module.exports.setImportGlob = nativeBinding.setImportGlob
 module.exports.setTransformDeps = nativeBinding.setTransformDeps
