@@ -21,7 +21,7 @@ function hasSyncHooks(version: string): boolean {
  * oxnode, or treat the main module in a way of their own.
  */
 const NEEDS_OWN_PROCESS =
-  /(?:^|[\s"])(?:-r|--(?:require|import|(?:experimental-)?loader|watch(?:-.*)?|inspect-(?:brk|wait)|preserve-symlinks-main|experimental-test-module-mocks))(?=[\s"=]|$)/;
+  /(?:^|[\s"])(?:-r|--(?:require|import|(?:experimental-)?loader|watch(?:-.*)?|entry-url|inspect-(?:brk|wait)|preserve-symlinks-main|experimental-test-module-mocks))(?=[\s"=]|$)/;
 
 /**
  * The names of a test file. `node:test` reports where a test is through the source map only when
@@ -93,18 +93,20 @@ export async function runInProcess(file: string): Promise<void> {
 
   // Node.js runs a file as an ES module, or not, by its format when `--import` is on the command
   // line. Without it, `runMain()` leaves a file to the CommonJS loader when the `package.json` has
-  // no `"type"`, and that loader refuses top-level `await`. So it gets this module, which is an ES
-  // module, and the hook puts the file in its place.
+  // no `"type"`, and that loader refuses top-level `await`. So it gets the path of `register`, which
+  // is an ES module by its name (`.mjs`), and the hook puts the file in its place.
+  const entry = realpathSync(fileURLToPath(register));
+  const entryURL = pathToFileURL(entry).href;
   const hook = NodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier !== import.meta.url) {
+      if (specifier !== entryURL) {
         return nextResolve(specifier, context);
       }
       hook.deregister();
       return nextResolve(mainURL, context);
     },
   });
-  NodeModule.runMain(fileURLToPath(import.meta.url));
+  NodeModule.runMain(entry);
 }
 
 interface ModuleInternals {

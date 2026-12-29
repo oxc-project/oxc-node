@@ -109,7 +109,7 @@ starts a second Node.js process, which adds a few dozen milliseconds to each run
 
 - there is an option of Node.js before the file, or no file, or `oxnode watch`
 - `NODE_OPTIONS` has a preload (`--require`, `--import`, `--loader`), a watch or
-  break option of Node.js, or `--preserve-symlinks-main`
+  break option of Node.js, `--entry-url` or `--preserve-symlinks-main`
 - the release of Node.js runs the hooks on the thread of `module.register()`, or
   `OXC_ASYNC_HOOKS` is set (see [Module hooks](#module-hooks))
 - the file has the name of a test, such as `app.test.ts`, `app.spec.ts` or

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 import { runsInProcess } from "../../cli/src/in-process.js";
@@ -225,6 +225,31 @@ if (isMainThread) {
     },
   );
 
+  test("--entry-url in NODE_OPTIONS keeps the query of the file", () => {
+    writeFileSync(join(root, "module", "url.ts"), `console.log(import.meta.url as string);\n`);
+    const { href } = pathToFileURL(join(root, "module", "url.ts"));
+    for (const file of ["./url.ts", href]) {
+      const run = oxnode("module", [`${file}?mode=dev`], { NODE_OPTIONS: "--entry-url" });
+      expect(run.stdout, run.stderr).toBe(`${href}?mode=dev\n`);
+    }
+  });
+
+  // Node.js then does not know that `dist/index.js` is an ES module.
+  test("the file runs when --permission hides the package.json of the CLI", () => {
+    const repository = realpathSync(fileURLToPath(new URL("../../..", import.meta.url)));
+    const readable = [
+      join(repository, "node_modules"),
+      join(repository, "packages", "core"),
+      join(repository, "packages", "cli", "dist"),
+      join(repository, "packages", "cli", "node_modules"),
+      join(root, "module"),
+    ].map((path) => `"--allow-fs-read=${path.replaceAll("\\", "\\\\")}"`);
+    const allowed = ["--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker"];
+    const NODE_OPTIONS = ["--permission", ...allowed, ...readable].join(" ");
+    const { stdout, stderr } = oxnode("module", ["main.ts"], { NODE_OPTIONS });
+    expect(stdout, stderr).toContain('"kind":"app"');
+  });
+
   test("a preload in NODE_OPTIONS still runs before the file", () => {
     writeFileSync(join(root, "preload.cjs"), `console.log("preload", process.argv.length);\n`);
     const NODE_OPTIONS = `--require ${JSON.stringify(join(root, "preload.cjs"))}`;
@@ -295,6 +320,8 @@ describe("runsInProcess", () => {
     ["--inspect-brk", false],
     ["--watch-path=src", false],
     ["--preserve-symlinks-main", false],
+    ["--entry-url", false],
+    ["--no-entry-url", true],
   ])("NODE_OPTIONS=%s: %s", (NODE_OPTIONS, expected) => {
     expect(runs(["app.ts"], { env: { NODE_OPTIONS } })).toBe(expected);
   });
