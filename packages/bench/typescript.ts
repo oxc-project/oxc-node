@@ -7,8 +7,8 @@ import { compare } from "./compare.ts";
 
 /**
  * The time to start TypeScript programs with the type stripping of Node.js, with the hook of
- * oxc-node, and with `oxnode`. It fails when one of the last two is not faster than Node.js, because
- * the README says that they are.
+ * oxc-node, and with `oxnode`, without and with its compile cache. It fails when one of the last
+ * three is not faster than Node.js, because the README says that they are.
  */
 
 const RUNS = 20;
@@ -74,8 +74,10 @@ const root = mkdtempSync(join(tmpdir(), "oxc-node-typescript-"));
 const slower: string[] = [];
 try {
   console.log(`### Node.js ${process.versions.node}\n`);
-  console.log("| TypeScript program | node | node --import @oxc-node/core/register | oxnode |");
-  console.log("| --- | ---: | ---: | ---: |");
+  console.log(
+    "| TypeScript program | node | node --import @oxc-node/core/register | oxnode | oxnode, later starts |",
+  );
+  console.log("| --- | ---: | ---: | ---: | ---: |");
   symlinkSync(
     fileURLToPath(new URL("./node_modules", import.meta.url)),
     join(root, "node_modules"),
@@ -86,12 +88,15 @@ try {
     const { name, files } = program;
     const cwd = join(root, `program-${index}`);
     write(cwd, program);
-    const { node, hook, oxnode } = compare(cwd, "file-0.ts", String(files), RUNS);
+    const { node, hook, oxnode, cached } = compare(cwd, "file-0.ts", String(files), RUNS);
     const cell = (time: number) =>
       `${time.toFixed(1)} ms (${Math.round((1 - time / node) * 100)}% less)`;
-    console.log(`| ${name} | ${node.toFixed(1)} ms | ${cell(hook)} | ${cell(oxnode)} |`);
+    console.log(
+      `| ${name} | ${node.toFixed(1)} ms | ${cell(hook)} | ${cell(oxnode)} | ${cell(cached)} |`,
+    );
     if (hook >= node) slower.push(`${name}, with the hook`);
     if (oxnode >= node) slower.push(`${name}, with oxnode`);
+    if (cached >= node) slower.push(`${name}, with oxnode and its cache`);
   }
   console.log();
 } finally {
