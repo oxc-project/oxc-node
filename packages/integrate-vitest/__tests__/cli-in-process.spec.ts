@@ -18,6 +18,8 @@ const SECOND_PROCESS = "--no-deprecation";
 const env = {
   ...process.env,
   NODE_OPTIONS: undefined,
+  // With it, `oxnode` starts a second process.
+  OXC_ASYNC_HOOKS: undefined,
   // CI sets `OXC_LOG` globally, and its log goes to stderr.
   OXC_LOG: undefined,
 };

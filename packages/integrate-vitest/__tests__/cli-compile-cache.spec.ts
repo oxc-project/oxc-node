@@ -1,5 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -12,9 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { SYNC_HOOKS } from "./helpers/watch.js";
+import { startOxnode, stopAll, SYNC_HOOKS } from "./helpers/watch.js";
 
 /** `oxnode app.ts` keeps the compiled code of an app in its `node_modules/.cache/oxc-node`. */
 const CLI = fileURLToPath(new URL("../../cli/dist/index.js", import.meta.url));
@@ -30,6 +29,8 @@ const env = {
   NODE_NO_WARNINGS: "1",
   NODE_OPTIONS: undefined,
   NODE_V8_COVERAGE: undefined,
+  // With it, `oxnode` starts a second process.
+  OXC_ASYNC_HOOKS: undefined,
   // CI sets `OXC_LOG` globally, and its log goes to stderr.
   OXC_LOG: undefined,
 };
@@ -67,6 +68,8 @@ beforeEach(() => {
     writeFileSync(join(project, name), source);
   }
 });
+// Also after a failed test, whose server would run on.
+afterEach(stopAll);
 afterAll(() => {
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
@@ -109,16 +112,12 @@ describe.skipIf(!SYNC_HOOKS)("the compile cache of oxnode", () => {
   });
 
   test.skipIf(process.platform === "win32")("a server that a signal ends has one too", async () => {
-    const child = spawn(process.execPath, [CLI, join("project", "src", "server.ts")], {
-      cwd: root,
-      env,
-      stdio: ["ignore", "pipe", "inherit"],
-    });
-    await once(child.stdout, "data");
+    const server = startOxnode([join("project", "src", "server.ts")], root, { debug: false, env });
+    await server.waitFor(/^READY$/m);
     expect(entries()).toEqual([]);
     await expect.poll(() => entries().length, { timeout: 20_000 }).toBeGreaterThan(0);
-    child.kill("SIGTERM");
-    expect(await once(child, "exit")).toEqual([null, "SIGTERM"]);
+    server.child.kill("SIGTERM");
+    expect(await server.exited).toEqual({ code: null, signal: "SIGTERM" });
   });
 
   test("the first run of a month removes the months before", () => {
