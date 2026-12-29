@@ -1,14 +1,38 @@
-// The oxnode REPL: Node.js' own REPL, with the TypeScript types removed from each input first.
-// `oxnode` with no args and a terminal on stdin runs this file (`src/index.ts`).
+// Preload for the oxnode REPL (`--import ./repl.js`).
+// Wraps the `eval` of the first `repl.start()` call (Node.js' own REPL) so TypeScript types are
+// removed from each input, then puts the original `repl.start` back so a REPL started by user
+// code stays as it is in Node.js.
 import { transform } from "@oxc-node/core";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import process from "node:process";
 import repl from "node:repl";
 
 // Every file that `transform` prints starts with this line, also when the input has none.
 // The REPL runs sloppy mode, so the line goes unless the user wrote the directive.
 const USE_STRICT = /^"use strict";\n/;
+
+// With `"module": "esnext"` (or `import { type T }`), Oxc appends `export {};` when every
+// import or export in the input was type-only and erased. Node.js' REPL evaluates scripts, so
+// a synthetic `export {};` throws `Unexpected token 'export'`.
+const EMPTY_EXPORT = /(^|\n)export \{\};\n?$/;
+
+// Keywords after which `/` starts a regex literal rather than division.
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "await",
+  "case",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "export",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
 
 // Whether the input starts with a "use strict" directive of its own: the directive prologue is
 // the string statements at the start, and the first of them that reads `use strict` counts.
@@ -76,6 +100,123 @@ function endOfStatement(code: string, i: number): number {
   return -1;
 }
 
+// Advance past a regex literal starting at `i` (the opening `/`), returning the index of its
+// closing `/` (or the line break / end of input if unterminated).
+function skipRegex(code: string, i: number): number {
+  let inClass = false;
+  for (i++; i < code.length; i++) {
+    const c = code[i];
+    if (c === "\\") {
+      i++;
+      if (i < code.length && (code[i] === "\n" || code[i] === "\r")) {
+        break;
+      }
+      continue;
+    }
+    if (c === "\n" || c === "\r") {
+      break;
+    }
+    if (c === "[") {
+      inClass = true;
+    } else if (c === "]") {
+      inClass = false;
+    } else if (c === "/" && !inClass) {
+      break;
+    }
+  }
+  return i;
+}
+
+// Whether the user wrote an empty `export {}` outside strings, templates, comments and regexes.
+function hasEmptyExport(code: string): boolean {
+  const braces: boolean[] = [];
+  let template = false;
+  let regexAllowed = true;
+  for (let i = 0; i < code.length; i++) {
+    const char = code[i];
+    if (template) {
+      if (char === "\\") {
+        i++;
+      } else if (char === "`") {
+        template = false;
+        regexAllowed = false;
+      } else if (char === "$" && code[i + 1] === "{") {
+        braces.push(true);
+        template = false;
+        regexAllowed = true;
+        i++;
+      }
+      continue;
+    }
+    if (/\s/.test(char)) {
+      continue;
+    }
+    if (char === "`") {
+      template = true;
+    } else if (char === '"' || char === "'") {
+      for (i++; i < code.length; i++) {
+        if (code[i] === "\\") {
+          i++;
+          continue;
+        }
+        if (code[i] === char || code[i] === "\n") {
+          break;
+        }
+      }
+      regexAllowed = false;
+    } else if (char === "/" && code[i + 1] === "/") {
+      const end = code.indexOf("\n", i);
+      if (end < 0) {
+        break;
+      }
+      i = end;
+    } else if (char === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      if (end < 0) {
+        break;
+      }
+      i = end + 1;
+    } else if (char === "/") {
+      if (regexAllowed) {
+        i = skipRegex(code, i);
+        regexAllowed = false;
+      } else {
+        regexAllowed = true;
+      }
+    } else if (char === "{") {
+      braces.push(false);
+      regexAllowed = true;
+    } else if (char === "}") {
+      if (braces.pop()) {
+        template = true;
+      } else {
+        regexAllowed = true;
+      }
+    } else if (char === ")" || char === "]") {
+      regexAllowed = false;
+    } else if (/[$\w]/.test(char)) {
+      const start = i;
+      while (i + 1 < code.length && /[$\w]/.test(code[i + 1])) {
+        i++;
+      }
+      const word = code.slice(start, i + 1);
+      if (word === "export") {
+        const open = skipTrivia(code, i + 1);
+        if (code[open] === "{") {
+          const close = skipTrivia(code, open + 1);
+          if (code[close] === "}") {
+            return true;
+          }
+        }
+      }
+      regexAllowed = REGEX_PREFIX_KEYWORDS.has(word);
+    } else {
+      regexAllowed = true;
+    }
+  }
+  return false;
+}
+
 type Input = { code: string } | { incomplete: true };
 
 /**
@@ -92,8 +233,14 @@ export function stripTypes(code: string): Input {
   let failure: unknown;
   for (const source of sources) {
     try {
-      const out = transform("repl.ts", source).source();
-      return { code: hasUseStrict(source) ? out : out.replace(USE_STRICT, "") };
+      let out = transform("repl.ts", source).source();
+      if (!hasUseStrict(source)) {
+        out = out.replace(USE_STRICT, "");
+      }
+      if (!hasEmptyExport(source)) {
+        out = out.replace(EMPTY_EXPORT, "$1");
+      }
+      return { code: out };
     } catch (error) {
       failure = error;
     }
@@ -122,6 +269,7 @@ function endsInTemplateOrComment(code: string): boolean {
   // One entry for each `{` that is open: true when it is the `${` of a template literal.
   const braces: boolean[] = [];
   let template = false;
+  let regexAllowed = true;
   for (let i = 0; i < code.length; i++) {
     const char = code[i];
     if (template) {
@@ -129,11 +277,15 @@ function endsInTemplateOrComment(code: string): boolean {
         i++;
       } else if (char === "`") {
         template = false;
+        regexAllowed = false;
       } else if (char === "$" && code[i + 1] === "{") {
         braces.push(true);
         template = false;
+        regexAllowed = true;
         i++;
       }
+    } else if (/\s/.test(char)) {
+      continue;
     } else if (char === "`") {
       template = true;
     } else if (char === '"' || char === "'") {
@@ -164,6 +316,7 @@ function endsInTemplateOrComment(code: string): boolean {
       if (i >= code.length && continued) {
         return true;
       }
+      regexAllowed = false;
     } else if (char === "/" && code[i + 1] === "/") {
       const end = code.indexOf("\n", i);
       if (end < 0) {
@@ -176,37 +329,41 @@ function endsInTemplateOrComment(code: string): boolean {
         return true;
       }
       i = end + 1;
+    } else if (char === "/") {
+      if (regexAllowed) {
+        i = skipRegex(code, i);
+        regexAllowed = false;
+      } else {
+        regexAllowed = true;
+      }
     } else if (char === "{") {
       braces.push(false);
-    } else if (char === "}" && braces.pop()) {
-      template = true;
+      regexAllowed = true;
+    } else if (char === "}") {
+      if (braces.pop()) {
+        template = true;
+      } else {
+        regexAllowed = true;
+      }
+    } else if (char === ")" || char === "]") {
+      regexAllowed = false;
+    } else if (/[$\w]/.test(char)) {
+      const start = i;
+      while (i + 1 < code.length && /[$\w]/.test(code[i + 1])) {
+        i++;
+      }
+      regexAllowed = REGEX_PREFIX_KEYWORDS.has(code.slice(start, i + 1));
+    } else {
+      regexAllowed = true;
     }
   }
   return template || braces.includes(true);
 }
 
-/** The history size of `node`: NODE_REPL_HISTORY_SIZE, or 1000. The REPL module keeps 30. */
-function historySize(): number {
-  const size = Number(process.env.NODE_REPL_HISTORY_SIZE);
-  return size > 0 ? size : 1000;
-}
-
-/** The mode that NODE_REPL_MODE asks for, as `node` reads it: `strict`, or sloppy mode. */
-function replMode(): typeof repl.REPL_MODE_STRICT | typeof repl.REPL_MODE_SLOPPY {
-  const mode = process.env.NODE_REPL_MODE?.trim().toLowerCase();
-  return mode === "strict" ? repl.REPL_MODE_STRICT : repl.REPL_MODE_SLOPPY;
-}
-
-export function startRepl(): repl.REPLServer {
-  // The options that `node` itself starts its REPL with: Ctrl+C ends a loop, not the REPL.
-  // `historySize` goes on to the readline interface; the REPL types do not list it.
-  const options: repl.ReplOptions & { historySize: number } = {
-    useGlobal: true,
-    breakEvalOnSigint: true,
-    historySize: historySize(),
-    replMode: replMode(),
-  };
-  const server = repl.start(options);
+const originalStart = repl.start;
+repl.start = function start(...args) {
+  repl.start = originalStart;
+  const server = originalStart.apply(this, args);
   const nodeEval = server.eval;
   // `eval` is read-only in the types. The REPL reads it for each input.
   (server as { eval: repl.REPLEval }).eval = (code, context, filename, callback) => {
@@ -218,23 +375,4 @@ export function startRepl(): repl.REPLServer {
     nodeEval.call(server, input.code, context, filename, callback);
   };
   return server;
-}
-
-const replServer = startRepl();
-if (replServer.terminal) {
-  // The history file of `node`. An empty NODE_REPL_HISTORY turns the history off.
-  const file = process.env.NODE_REPL_HISTORY ?? join(homedir(), ".node_repl_history");
-  if (file !== "") {
-    replServer.setupHistory(file, () => {});
-  }
-  // As `node` does, `.exit` and Ctrl+D end the process, even with a timer or a server still open,
-  // once the history is written. `historyManager.isFlushing` is Node.js 24+, `_flushing` before.
-  replServer.on("exit", () => {
-    const state = replServer as { historyManager?: { isFlushing?: boolean }; _flushing?: boolean };
-    if (state.historyManager?.isFlushing ?? state._flushing) {
-      replServer.once("flushHistory", () => process.exit());
-      return;
-    }
-    process.exit();
-  });
-}
+};

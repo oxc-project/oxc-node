@@ -8,23 +8,26 @@ import { afterAll, describe, expect, test } from "vitest";
 import { HAS_PTY, runInPty } from "./helpers/pty.js";
 
 /**
- * `oxnode` with no args and a terminal runs `dist/repl.js`, Node.js' own REPL with the types
- * removed from each input (issue #931). These tests run that file with piped input, which
- * is a REPL as well: Node.js treats piped stdin as a script only when no REPL is asked for.
+ * `oxnode` with no args and a terminal preloads `dist/repl.js` with `--import` into Node.js' own
+ * REPL so TypeScript types are removed from each input (issue #931). These tests run Node.js with
+ * `--import dist/repl.js --interactive` so piped stdin runs the same REPL.
  */
-// A file URL: on Windows `--import` reads an absolute path such as `D:\\...` as a URL scheme.
+// File URLs: on Windows `--import` reads an absolute path such as `D:\\...` as a URL scheme.
 const register = pathToFileURL(
   fileURLToPath(new URL("../../core/register.mjs", import.meta.url)),
 ).href;
-const repl = fileURLToPath(new URL("../../cli/dist/repl.js", import.meta.url));
+const repl = pathToFileURL(fileURLToPath(new URL("../../cli/dist/repl.js", import.meta.url))).href;
+const replArgs = ["--import", repl, "--interactive"];
 
 function run(
   input: string,
-  args: string[] = [repl],
+  args: string[] = replArgs,
   env: Record<string, string> = {},
+  cwd?: string,
 ): { stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, ["--import", register, ...args], {
     input,
+    cwd,
     encoding: "utf8",
     // A hang is a failure of the test, not of the run.
     timeout: 30_000,
@@ -176,14 +179,97 @@ test("a typed string can continue after a line-ending backslash", () => {
   expect(stdout).not.toContain("SyntaxError");
 });
 
+test("a regex literal with a quote before an open template can span lines", () => {
+  for (const prefix of [
+    "const r: RegExp = /'/;",
+    'const r: RegExp = /"/;',
+    "const r: RegExp = /[/']/;",
+    "const d: number = 10 / 2;",
+  ]) {
+    const { stdout, stderr } = run(
+      [`${prefix} const s: string = \`hello`, "world`", "s", ""].join("\n"),
+    );
+    expect(stderr, prefix).toBe("");
+    expect(stdout, prefix).toContain("'hello\\nworld'");
+    expect(stdout, prefix).not.toContain("SyntaxError");
+  }
+});
+
+test('import type works with "module": "esnext" tsconfig', () => {
+  const dir = mkdtempSync(join(tmpdir(), "oxc-node-repl-esnext-"));
+  try {
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { module: "esnext" } }),
+    );
+    const { stdout, stderr } = run(
+      [
+        "import type { Foo } from './foo'",
+        "import { type Baz } from './baz'",
+        "export type Qux = number",
+        "import type { Bar } from './bar'; const x: number = 41",
+        "x + 1",
+        "",
+      ].join("\n"),
+      replArgs,
+      {},
+      dir,
+    );
+    expect(stderr).toBe("");
+    expect(stdout).toContain("42");
+    expect(stdout).not.toContain("SyntaxError");
+
+    // An explicit `export {}` written by the user still reports a SyntaxError, as in Node.js.
+    const explicit = run("export {}\n", replArgs, {}, dir);
+    expect(explicit.stdout + explicit.stderr).toContain("SyntaxError");
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("process.on('uncaughtException', ...) works as in Node's own REPL", () => {
+  const { stdout, stderr } = run("process.on('uncaughtException', () => {})\n1 + 1\n");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("2");
+  expect(stdout).not.toContain("ERR_INVALID_REPL_INPUT");
+});
+
+test("NODE_NO_READLINE=1 is honored", () => {
+  const { stdout, stderr } = run("const n: number = 41\nn + 1\n", replArgs, {
+    NODE_NO_READLINE: "1",
+  });
+  expect(stderr).toBe("");
+  expect(stdout).toContain("42");
+  expect(stdout).not.toContain("SyntaxError");
+});
+
+test("repl.start is restored after the first call", () => {
+  const { stdout, stderr } = run(
+    [
+      "const { PassThrough } = require('node:stream')",
+      "const input = new PassThrough()",
+      "const output = new PassThrough()",
+      "let out = ''",
+      "output.on('data', (c) => { out += c })",
+      "const inner = require('node:repl').start({ input, output, terminal: false })",
+      "input.end('const typed: number = 1\\n')",
+      "inner.close()",
+      "out",
+      "",
+    ].join("\n"),
+  );
+  expect(stderr).toBe("");
+  expect(stdout).toContain("SyntaxError");
+});
+
 test("NODE_REPL_MODE=strict starts a strict REPL, as in `node`", () => {
   const plain = run("replModeLeak = 1\n", ["--interactive"], { NODE_REPL_MODE: "strict" });
   expect(plain.stdout + plain.stderr).toContain("ReferenceError: replModeLeak is not defined");
-  const { stdout, stderr } = run("replModeLeak = 1\n", [repl], { NODE_REPL_MODE: "strict" });
+  const { stdout, stderr } = run("replModeLeak = 1\n", replArgs, { NODE_REPL_MODE: "strict" });
   expect(stdout + stderr).toContain("ReferenceError: replModeLeak is not defined");
   // Without it, or with `sloppy`, the REPL stays sloppy mode.
   for (const mode of [undefined, "sloppy"]) {
-    const sloppy = run("replModeLeak2 = 1\n", [repl], mode ? { NODE_REPL_MODE: mode } : {});
+    const sloppy = run("replModeLeak2 = 1\n", replArgs, mode ? { NODE_REPL_MODE: mode } : {});
     expect(sloppy.stdout).toContain("1");
     expect(sloppy.stdout).not.toContain("ReferenceError");
   }
