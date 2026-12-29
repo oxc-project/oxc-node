@@ -2,8 +2,8 @@ name: Benchmark against Node.js
 
 permissions: {}
 
-# The README says that oxc-node starts TypeScript faster than Node.js does. This fails when that is
-# no longer true.
+# The README says that oxc-node starts TypeScript faster than Node.js does, with the hook and with
+# `oxnode`. This fails when that is no longer true.
 on:
   workflow_dispatch: null
   pull_request:
@@ -14,6 +14,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - packages/bench/**
+      - packages/cli/**
       - packages/core/**
       - rust-toolchain.toml
       - src/**
@@ -52,7 +53,7 @@ jobs:
           # April 2027.
           node-version: ^${{ matrix.node }}.0.0-0
       - name: Build
-        run: pnpm --filter=@oxc-node/core build
+        run: pnpm --filter=@oxc-node/core --filter=@oxc-node/cli build
       - name: Compare
         # `bash` sets `pipefail`, so a failure of the benchmark is not lost in the pipe.
         shell: bash
