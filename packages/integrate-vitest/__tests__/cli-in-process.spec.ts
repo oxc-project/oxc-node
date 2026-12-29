@@ -114,8 +114,8 @@ for (const [type, fields] of Object.entries(types)) {
   }
 }
 
-function oxnode(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
-  const { pid, status, signal, stdout, stderr } = spawnSync(process.execPath, [CLI, ...args], {
+function oxnode(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}, cli = CLI) {
+  const { pid, status, signal, stdout, stderr } = spawnSync(process.execPath, [cli, ...args], {
     cwd: join(root, cwd),
     env: { ...env, ...extraEnv },
     encoding: "utf8",
@@ -228,8 +228,10 @@ if (isMainThread) {
   test("--entry-url in NODE_OPTIONS keeps the query of the file", () => {
     writeFileSync(join(root, "module", "url.ts"), `console.log(import.meta.url as string);\n`);
     const { href } = pathToFileURL(join(root, "module", "url.ts"));
+    // The option is for the path of oxnode too, and an absolute path of Windows is no URL.
+    const cli = pathToFileURL(CLI).href;
     for (const file of ["./url.ts", href]) {
-      const run = oxnode("module", [`${file}?mode=dev`], { NODE_OPTIONS: "--entry-url" });
+      const run = oxnode("module", [`${file}?mode=dev`], { NODE_OPTIONS: "--entry-url" }, cli);
       expect(run.stdout, run.stderr).toBe(`${href}?mode=dev\n`);
     }
   });
