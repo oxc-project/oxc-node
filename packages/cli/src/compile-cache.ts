@@ -16,6 +16,7 @@ const WRITE_AFTER_MS = [1_000, 10_000];
 export function useCompileCache(file: string, env: NodeJS.ProcessEnv = process.env): void {
   if (
     env.NODE_COMPILE_CACHE ||
+    env.NODE_DISABLE_COMPILE_CACHE ||
     env.NODE_V8_COVERAGE ||
     !["", "0", "false"].includes(env.CI ?? "")
   ) {
@@ -23,18 +24,25 @@ export function useCompileCache(file: string, env: NodeJS.ProcessEnv = process.e
   }
   const { existsSync } = process.getBuiltinModule("node:fs");
   const { join } = process.getBuiltinModule("node:path");
-  const modules = nodeModulesFor(file);
-  if (modules === undefined) {
-    return;
-  }
   // Node.js never removes an entry. So each month has a folder of its own, and the first start in
   // a month removes the others.
-  const months = join(modules, ".cache", "oxc-node");
   const month = new Date().toISOString().slice(0, 7);
-  const isFirst = !existsSync(join(months, month));
+  let months: string;
+  let isFirst: boolean;
+  try {
+    const modules = nodeModulesFor(file);
+    if (modules === undefined) {
+      return;
+    }
+    months = join(modules, ".cache", "oxc-node");
+    isFirst = !existsSync(join(months, month));
+  } catch {
+    // With `--permission`, a folder outside of `--allow-fs-read` throws. The app may not need it.
+    return;
+  }
   const { constants, enableCompileCache, flushCompileCache } =
     process.getBuiltinModule("node:module");
-  // This does not throw when it cannot write there, and it obeys `NODE_DISABLE_COMPILE_CACHE`.
+  // This does not throw when it cannot write there.
   const { status } = enableCompileCache(join(months, month));
   if (status !== constants.compileCacheStatus.ENABLED) {
     return;

@@ -18,6 +18,7 @@ import { SYNC_HOOKS } from "./helpers/watch.js";
 
 /** `oxnode app.ts` keeps the compiled code of an app in its `node_modules/.cache/oxc-node`. */
 const CLI = fileURLToPath(new URL("../../cli/dist/index.js", import.meta.url));
+const REPOSITORY = realpathSync(fileURLToPath(new URL("../../..", import.meta.url)));
 const MONTH = new Date().toISOString().slice(0, 7);
 
 const env = {
@@ -43,6 +44,9 @@ const entries = () =>
       entry.isFile(),
     ),
   );
+
+/** `NODE_OPTIONS` takes a backslash in quotes as an escape. */
+const escaped = (path: string) => path.replaceAll("\\", "\\\\");
 
 const value = (text: string) => `export const value: string = ${JSON.stringify(text)};\n`;
 
@@ -146,6 +150,34 @@ describe.skipIf(!SYNC_HOOKS)("the compile cache of oxnode", () => {
   test("a .cache that is no folder does not stop the app", () => {
     writeFileSync(join(project, "node_modules", ".cache"), "");
     expect(oxnode([APP])).toMatchObject({ status: 0, stdout: "first\n", stderr: "" });
+  });
+
+  describe("with --permission", () => {
+    const NODE_OPTIONS = (...folders: string[]) =>
+      ["--permission", "--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker"]
+        .concat([REPOSITORY, ...folders].map((dir) => `"--allow-fs-read=${escaped(dir)}"`))
+        .join(" ");
+
+    test.each([undefined, "1"])(
+      "the app runs when the folder above it is not readable (NODE_DISABLE_COMPILE_CACHE=%s)",
+      (NODE_DISABLE_COMPILE_CACHE) => {
+        const alone = join(root, "alone");
+        mkdirSync(alone);
+        writeFileSync(join(alone, "package.json"), JSON.stringify({ type: "module" }));
+        writeFileSync(join(alone, "app.ts"), `console.log("alone" as string);\n`);
+        const options = { NODE_OPTIONS: NODE_OPTIONS(alone), NODE_DISABLE_COMPILE_CACHE };
+        const { stdout, stderr } = oxnode([join("alone", "app.ts")], options);
+        expect(stdout, stderr).toBe("alone\n");
+      },
+    );
+
+    test("the app runs when the cache is not readable, or not writable", () => {
+      const src = oxnode([APP], { NODE_OPTIONS: NODE_OPTIONS(join(project, "src")) });
+      expect(src.stdout, src.stderr).toBe("first\n");
+      const all = oxnode([APP], { NODE_OPTIONS: NODE_OPTIONS(project) });
+      expect(all.stdout, all.stderr).toBe("first\n");
+      expect(entries()).toEqual([]);
+    });
   });
 
   test("the processes that the app starts do not get it", () => {
