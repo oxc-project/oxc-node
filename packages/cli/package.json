@@ -23,7 +23,8 @@
   },
   "files": [
     "dist",
-    "watch.d.ts"
+    "watch.d.ts",
+    "worker-env.cjs"
   ],
   "type": "module",
   "exports": {

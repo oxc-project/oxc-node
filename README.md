@@ -20,32 +20,33 @@ type checker, and it does not write build output to disk.
 ## Faster than Node.js' type stripping
 
 Node.js can run TypeScript files by itself. `oxc-node` starts the same files
-faster:
+faster, with the [hook](#nodejs-hook) and with [`oxnode`](#cli):
 
-| TypeScript program          |   `node` | `oxc-node` | Time saved |
-| --------------------------- | -------: | ---------: | ---------: |
-| 1 file, ES module           |  42.4 ms |    33.1 ms |        22% |
-| 1 file, CommonJS            |  41.3 ms |    32.5 ms |        21% |
-| 200 files, ES modules       | 126.6 ms |    78.8 ms |        38% |
-| 200 files, CommonJS         | 117.1 ms |    88.4 ms |        25% |
-| 1 file that imports Express |  91.2 ms |    82.0 ms |        10% |
+| TypeScript program          |   `node` |               Hook |           `oxnode` | `oxnode`, later starts |
+| --------------------------- | -------: | -----------------: | -----------------: | ---------------------: |
+| 1 file, ES module           |  43.1 ms | 32.8 ms (24% less) | 36.4 ms (16% less) |     36.0 ms (16% less) |
+| 1 file, CommonJS            |  41.8 ms | 34.4 ms (18% less) | 35.9 ms (14% less) |     35.6 ms (15% less) |
+| 200 files, ES modules       | 125.9 ms | 79.5 ms (37% less) | 82.3 ms (35% less) |     67.1 ms (47% less) |
+| 200 files, CommonJS         | 119.6 ms | 87.5 ms (27% less) | 89.4 ms (25% less) |     74.2 ms (38% less) |
+| 1 file that imports Express |  93.3 ms | 84.1 ms (10% less) | 84.1 ms (10% less) |     78.3 ms (16% less) |
 
 The time is for the whole process, on Node.js 26.15.1 and a Linux x64 runner of
-GitHub Actions: `node --import @oxc-node/core/register file.ts` against
-`node file.ts`. In CI, the source build saved about 20% to 40% on Node.js
-22.24.0 and 24.24.0, and 10% to 15% for the program that imports Express. The
-numbers change a little from run to run.
+GitHub Actions: `node file.ts`, `node --import @oxc-node/core/register file.ts`
+and `oxnode file.ts`. The column `oxnode` is without a compile cache, as in CI,
+and "later starts" is with [the one that `oxnode` keeps](#cli). On Node.js
+22.24.0 and 24.24.0, later starts saved 22% to 51%, and 17% to 23% for the
+program that imports Express. The numbers change a little from run to run.
 
 Node.js strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
 
 The [benchmark][bench-url] runs on Node.js 22, 24, 26 and 27 (alpha) for every
-change to `oxc-node`. It fails if `oxc-node` is not faster for each of these
-programs. To run it yourself, build the native binding first:
+change to `oxc-node`. It fails if the hook or `oxnode` is not faster for each of
+these programs. To run it yourself, build the native binding and the CLI first:
 
 ```bash
 pnpm install
-pnpm --filter=@oxc-node/core build
+pnpm --filter=@oxc-node/core --filter=@oxc-node/cli build
 pnpm --filter=bench bench:typescript
 ```
 
@@ -54,8 +55,8 @@ parameter properties, legacy decorators, TSX and `tsconfig.json` path aliases.
 
 Node.js starts a program faster in these cases:
 
-- **The program is short, and you run it with `oxnode`.** The CLI starts a
-  second Node.js process. Use the [Node.js hook](#nodejs-hook), as in the table.
+- **The program is short, and `oxnode` starts a second Node.js process for it.**
+  See [CLI](#cli) for when it does.
 - **The program loads several hundred JavaScript files from `node_modules`.**
   They have no types to strip, and Node.js still calls the hooks for each file.
 - **`NODE_COMPILE_CACHE` is set, and the cache is warm.** Node.js 24 and 26 also
@@ -94,9 +95,9 @@ Run a TypeScript entry point:
 npx oxnode ./src/index.ts
 ```
 
-`oxnode` starts Node.js with the `@oxc-node/core` hooks and source maps enabled.
-Arguments are passed through to Node.js, so normal Node.js workflows continue to
-work:
+`oxnode` runs the file with the `@oxc-node/core` hooks and source maps enabled.
+Arguments before the file are passed through to Node.js, so normal Node.js
+workflows continue to work:
 
 ```bash
 npx oxnode --watch ./src/server.ts
@@ -104,13 +105,37 @@ npx oxnode --test
 npx oxnode --inspect ./src/index.ts
 ```
 
-`oxnode` starts a second Node.js process for your script, which adds a few dozen
-milliseconds to each run. For short scripts in CI or a build, use the
-[Node.js hook](#nodejs-hook), which needs no second process:
+`oxnode ./src/index.ts` runs the file in its own process. In these cases it
+starts a second Node.js process, which adds a few dozen milliseconds to each run:
 
-```bash
-node --import @oxc-node/core/register ./scripts/build.ts
-```
+- there is an option of Node.js before the file, or no file, or `oxnode watch`
+- `NODE_OPTIONS` has a preload (`--require`, `--import`, `--loader`), a watch or
+  break option of Node.js, `--entry-url` or `--preserve-symlinks-main`, or
+  `--permission` together with `--allow-child-process`
+- the release of Node.js runs the hooks on the thread of `module.register()`, or
+  `OXC_ASYNC_HOOKS` is set (see [Module hooks](#module-hooks))
+- the file has the name of a test, such as `app.test.ts`, `app.spec.ts` or
+  `test/app.ts`, so that `node:test` reports the right line of each test. For
+  tests in another file, run `oxnode --enable-source-maps ./src/checks.ts`
+- `oxnode` is process 1 of a container, where Node.js would ignore `SIGTERM`
+
+The [Node.js hook](#nodejs-hook) never needs a second process.
+
+Without a second process, `oxnode` also turns on the
+[compile cache of Node.js](https://nodejs.org/api/module.html#module-compile-cache).
+It keeps the compiled code of your files and packages in
+`node_modules/.cache/oxc-node`, so the second start and later ones are faster.
+The first start is a little slower, because it fills the cache. `oxnode` empties
+it each month. There is no cache:
+
+- with `NODE_DISABLE_COMPILE_CACHE=1`. Set it where each start is the first one,
+  as in a container that starts from an image without the cache
+- in CI (`CI` is set), and while `NODE_V8_COVERAGE` is set
+- for a file with no `node_modules` in its folder or above
+- in the processes and worker threads that your program starts
+
+With `NODE_COMPILE_CACHE=<folder>`, Node.js uses that folder, and `oxnode` does
+not empty it.
 
 Running `oxnode` without arguments in a terminal starts the Node.js REPL, which
 reads TypeScript: it removes the types from each input before it runs it, so
@@ -231,14 +256,16 @@ Ctrl+C counts only when it comes more than half a second after the first one.
 | ---------------------------------------- | ---------------------------------------------- | ----------------------------------------- |
 | the app exits with a code                | the same code                                  | keeps watching                            |
 | the app is killed by a signal            | ends by the same signal (the shell sees 128+n) | keeps watching                            |
-| the app dies by a core-dump signal       | exits with 128+n, without its own core dump    | keeps watching                            |
+| the app dies by a core-dump signal       | the shell sees 128+n                           | keeps watching                            |
 | you stop oxnode (Ctrl+C, `SIGTERM`)      | the app's result, as above                     | the app's exit code if it had one, else 0 |
 | you stop it while the app is not running |                                                | 0                                         |
 | the app cannot start                     | 1                                              | 1                                         |
 | bad watch option, or no entry            |                                                | 1                                         |
 
 `SIGINT`, `SIGTERM` and `SIGHUP` sent to `oxnode` reach the app once. Ctrl+C
-is not sent twice, and the second `SIGINT` that `npm run` sends is dropped.
+is not sent twice, and the second `SIGINT` that `npm run` sends is dropped. Without
+a second process, that is each `SIGINT` that comes within 200 ms of the first,
+when a package manager started `oxnode`.
 Under `oxnode --watch`, `SIGHUP` is passed on as `SIGTERM`, because Node.js'
 watcher ignores `SIGHUP`.
 
