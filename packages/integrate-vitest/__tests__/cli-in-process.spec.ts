@@ -123,8 +123,12 @@ function oxnode(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   return { pid, status, signal, stdout, stderr };
 }
 
-/** An uncaught error up to its stack: which functions of Node.js are in the stack can differ. */
-const untilStack = (text: string) => text.split(/^ {4}at .*node:internal/m)[0];
+/**
+ * What an app prints on stderr, without the process id in a warning (WASI has one), and without
+ * the part of a stack in Node.js or a package, which can differ.
+ */
+const comparable = (stderr: string) =>
+  stderr.replace(/^\(node:\d+\)/gm, "(node)").split(/^ {4}at .*(?:node:internal|node_modules)/m)[0];
 
 describe.skipIf(!SYNC_HOOKS)("oxnode runs a file without a second process", () => {
   test("the app has the process id of oxnode", () => {
@@ -142,9 +146,9 @@ describe.skipIf(!SYNC_HOOKS)("oxnode runs a file without a second process", () =
       }
       const { pid: _one, ...one } = oxnode(type, [file, "a", "--b", "--help"]);
       const { pid: _two, ...two } = oxnode(type, [SECOND_PROCESS, file, "a", "--b", "--help"]);
-      expect({ ...one, stderr: untilStack(one.stderr) }).toEqual({
+      expect({ ...one, stderr: comparable(one.stderr) }).toEqual({
         ...two,
-        stderr: untilStack(two.stderr),
+        stderr: comparable(two.stderr),
       });
     });
   });
@@ -152,8 +156,9 @@ describe.skipIf(!SYNC_HOOKS)("oxnode runs a file without a second process", () =
   test("an uncaught error has the position in the source", () => {
     const { status, stderr } = oxnode("module", ["throws.ts"]);
     expect(status).toBe(1);
-    expect(stderr).toContain("throws.ts:5\nthrow new Error(Kind.Error);");
-    expect(stderr).toMatch(/Error: it failed\n {4}at .*throws\.ts:5:7/);
+    // Node.js ends these lines with `\r\n` on Windows.
+    expect(stderr).toMatch(/throws\.ts:5\r?\nthrow new Error\(Kind\.Error\);/);
+    expect(stderr).toMatch(/Error: it failed\r?\n {4}at .*throws\.ts:5:7/);
   });
 
   test("node:test has the position of a test in the source", () => {
