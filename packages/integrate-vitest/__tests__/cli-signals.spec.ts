@@ -25,9 +25,13 @@ const CLI = fileURLToPath(new URL("../../cli/dist/index.js", import.meta.url));
 const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.meta.url)));
 const posix = process.platform !== "win32";
 
+/** A Node.js option before the file makes oxnode start a second process for the app. */
+const SECOND_PROCESS = ["--no-deprecation"];
+
 const env = {
   ...process.env,
   NODE_OPTIONS: undefined,
+  npm_lifecycle_event: undefined,
   OXC_LOG: undefined,
   OXNODE_SIGNAL_ACK: undefined,
   WATCH_REPORT_DEPENDENCIES: undefined,
@@ -75,6 +79,19 @@ ${READY}`,
 const count = () => process.listenerCount("SIGINT") + " " + process.listeners("SIGINT").length;
 process.once("SIGINT", () => console.log("GOT SIGINT", count()));
 console.log("COUNT", count());
+${READY}`,
+  // Its listener is gone when it runs, so nothing but oxnode keeps a second SIGINT from ending it.
+  "cleanup-once.ts": `process.once("SIGINT", () => {
+  console.log("GOT SIGINT");
+  setTimeout(() => { console.log("cleaned"); process.exit(7); }, 400);
+});
+${READY}`,
+  // The second Ctrl+C ends it at once.
+  "twice.ts": `let n = 0;
+process.on("SIGINT", () => {
+  console.log("GOT SIGINT");
+  if (++n === 2) process.exit(130);
+});
 ${READY}`,
   // Busy when Ctrl+C comes, so its SIGINT listener (and the ack) runs late.
   "busy.mjs": `let n = 0;
@@ -206,16 +223,19 @@ runChild("oxnode-no-such-program", [], { nodeWatch: false });`;
   expect(r.stderr).toMatch(/ENOENT/);
 });
 
-describe.skipIf(!posix)("signals", () => {
+describe.skipIf(!posix).each([
+  ["the process of oxnode", []],
+  ["a second process", SECOND_PROCESS],
+])("signals to an app in %s", (_process, flags) => {
   test("an app that SIGKILLs itself: oxnode ends by SIGKILL", async () => {
-    const run = oxnode(["self-kill.ts"]);
+    const run = oxnode([...flags, "self-kill.ts"]);
     expect(await run.exited).toEqual({ code: null, signal: "SIGKILL" });
   });
 
   test.each(["SIGTERM", "SIGHUP", "SIGINT"] as const)(
     "%s to oxnode alone reaches the app once",
     async (sig) => {
-      const run = oxnode(["handler.ts"]);
+      const run = oxnode([...flags, "handler.ts"]);
       const [, pid] = await run.waitFor(/READY (\d+)/);
       process.kill(run.child.pid!, sig);
       expect(await run.exited).toEqual({ code: 0, signal: null });
@@ -227,7 +247,7 @@ describe.skipIf(!posix)("signals", () => {
   );
 
   test("Ctrl+C: the app gets one SIGINT, and oxnode waits for its cleanup", async () => {
-    const run = oxnode(["cleanup-7.ts"]);
+    const run = oxnode([...flags, "cleanup-7.ts"]);
     await run.waitFor(/READY/);
     process.kill(-run.child.pid!, "SIGINT");
     expect(await run.exited).toEqual({ code: 7, signal: null });
@@ -235,25 +255,43 @@ describe.skipIf(!posix)("signals", () => {
     expect(run.out()).toMatch(/GOT SIGINT[\s\S]*cleaned/);
   });
 
-  test("npm: Ctrl+C plus a forwarded SIGINT still gives one", async () => {
-    const run = oxnode(["cleanup-7.ts"]);
+  test.each(["cleanup-7.ts", "cleanup-once.ts"])(
+    "npm: Ctrl+C plus a forwarded SIGINT still gives one to %s",
+    async (app) => {
+      const run = oxnode([...flags, app], { npm_lifecycle_event: "start" });
+      await run.waitFor(/READY/);
+      process.kill(-run.child.pid!, "SIGINT");
+      await run.waitFor(/GOT SIGINT/);
+      process.kill(run.child.pid!, "SIGINT");
+      expect(await run.exited).toEqual({ code: 7, signal: null });
+      expect(count(run.out(), /GOT SIGINT/)).toBe(1);
+      expect(run.out()).toContain("cleaned");
+    },
+  );
+
+  test("npm: a second Ctrl+C a little later reaches the app", async () => {
+    const run = oxnode([...flags, "twice.ts"], { npm_lifecycle_event: "start" });
     await run.waitFor(/READY/);
     process.kill(-run.child.pid!, "SIGINT");
-    process.kill(run.child.pid!, "SIGINT");
-    expect(await run.exited).toEqual({ code: 7, signal: null });
-    expect(count(run.out(), /GOT SIGINT/)).toBe(1);
+    await run.waitFor(/GOT SIGINT/);
+    await new Promise((r) => setTimeout(r, 400));
+    process.kill(-run.child.pid!, "SIGINT");
+    expect(await run.exited).toEqual({ code: 130, signal: null });
   });
 
-  test("a signal-exit style app still dies by SIGINT, and sees one listener", async () => {
-    const run = oxnode(["signal-exit.ts"]);
-    await run.waitFor(/READY/);
-    expect(run.out()).toContain("COUNT 1");
-    process.kill(-run.child.pid!, "SIGINT");
-    expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
-  });
+  test.each([undefined, "start"])(
+    "a signal-exit style app still dies by SIGINT, and sees one listener (npm: %s)",
+    async (npm_lifecycle_event) => {
+      const run = oxnode([...flags, "signal-exit.ts"], { npm_lifecycle_event });
+      await run.waitFor(/READY/);
+      expect(run.out()).toContain("COUNT 1");
+      process.kill(-run.child.pid!, "SIGINT");
+      expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
+    },
+  );
 
   test("Ctrl+C ends an app whose one-time listeners have run, also nested ones", async () => {
-    const run = oxnode(["nested.cjs"]);
+    const run = oxnode([...flags, "nested.cjs"]);
     await run.waitFor(/READY/);
     expect(run.out()).toContain("COUNT 2 2");
     process.kill(-run.child.pid!, "SIGINT");
@@ -263,11 +301,20 @@ describe.skipIf(!posix)("signals", () => {
     expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
   });
 
+  test("an app with no listener: oxnode ends by SIGINT", async () => {
+    const run = oxnode([...flags, "no-listener.ts"]);
+    await run.waitFor(/READY/);
+    process.kill(-run.child.pid!, "SIGINT");
+    expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
+  });
+});
+
+describe.skipIf(!posix)("signals with a second process", () => {
   test("only the user can write to the ack socket", async () => {
     // Its own TMPDIR, short enough for a socket path.
     const tmp = mkdtempSync(join(tmpdir(), "oxq-"));
     try {
-      const run = oxnode(["no-listener.ts"], { TMPDIR: tmp });
+      const run = oxnode([...SECOND_PROCESS, "no-listener.ts"], { TMPDIR: tmp });
       await run.waitFor(/READY/);
       const [socket] = readdirSync(tmp).filter((name) => name.endsWith(".sock"));
       expect(statSync(join(tmp, socket)).mode & 0o777).toBe(0o600);
@@ -282,7 +329,7 @@ describe.skipIf(!posix)("signals", () => {
     // Its own TMPDIR, short enough for a socket path.
     const tmp = mkdtempSync(join(tmpdir(), "oxq-"));
     try {
-      const run = oxnode(["no-listener.ts"], { TMPDIR: tmp });
+      const run = oxnode([...SECOND_PROCESS, "no-listener.ts"], { TMPDIR: tmp });
       await run.waitFor(/READY/);
       expect(readdirSync(tmp).filter((name) => name.endsWith(".sock"))).toHaveLength(1);
       process.kill(-run.child.pid!, "SIGQUIT");
@@ -293,13 +340,6 @@ describe.skipIf(!posix)("signals", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
-
-  test("an app with no listener: oxnode ends by SIGINT", async () => {
-    const run = oxnode(["no-listener.ts"]);
-    await run.waitFor(/READY/);
-    process.kill(-run.child.pid!, "SIGINT");
-    expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
   });
 
   test.each([
@@ -330,11 +370,14 @@ describe.skipIf(!HAS_PTY)("in a terminal", () => {
       env: { ...env, NO_COLOR: "1", ...extra },
     });
 
-  test("Ctrl+C while the app is busy: its SIGINT listener runs once, as with node", async () => {
+  test.each([
+    ["the process of oxnode", []],
+    ["a second process", SECOND_PROCESS],
+  ])("Ctrl+C while an app in %s is busy runs its SIGINT listener once", async (_process, flags) => {
     const steps = [{ wait: "BUSY", send: "\x03" }];
     const node = await inPty(["busy.mjs"], steps);
     expect(node.out).toContain("total 1");
-    const run = await inPty([CLI, "busy.mjs"], steps);
+    const run = await inPty([CLI, ...flags, "busy.mjs"], steps);
     expect(count(run.out, /GOT SIGINT/), run.out).toBe(1);
     expect(run.out).toContain("total 1");
     expect(run).toMatchObject({ code: 0, signal: null, timedOut: false });
@@ -348,9 +391,13 @@ describe.skipIf(!HAS_PTY)("in a terminal", () => {
       const bin = join(root, "slow-ps");
       mkdirSync(bin, { recursive: true });
       writeFileSync(join(bin, "ps"), '#!/bin/sh\nsleep 1\nexec /bin/ps "$@"\n', { mode: 0o755 });
-      const run = await inPty([CLI, "busy.mjs"], [{ wait: "BUSY", send: "\x03" }], {
-        PATH: `${bin}${delimiter}${process.env.PATH}`,
-      });
+      const run = await inPty(
+        [CLI, ...SECOND_PROCESS, "busy.mjs"],
+        [{ wait: "BUSY", send: "\x03" }],
+        {
+          PATH: `${bin}${delimiter}${process.env.PATH}`,
+        },
+      );
       expect(count(run.out, /GOT SIGINT/), run.out).toBe(1);
       expect(run).toMatchObject({ code: 0, signal: null, timedOut: false });
     },

@@ -54,8 +54,8 @@ parameter properties, legacy decorators, TSX and `tsconfig.json` path aliases.
 
 Node.js starts a program faster in these cases:
 
-- **The program is short, and you run it with `oxnode`.** The CLI starts a
-  second Node.js process. Use the [Node.js hook](#nodejs-hook), as in the table.
+- **The program is short, and `oxnode` starts a second Node.js process for it.**
+  See [CLI](#cli) for when it does.
 - **The program loads several hundred JavaScript files from `node_modules`.**
   They have no types to strip, and Node.js still calls the hooks for each file.
 - **`NODE_COMPILE_CACHE` is set, and the cache is warm.** Node.js 24 and 26 also
@@ -94,9 +94,9 @@ Run a TypeScript entry point:
 npx oxnode ./src/index.ts
 ```
 
-`oxnode` starts Node.js with the `@oxc-node/core` hooks and source maps enabled.
-Arguments are passed through to Node.js, so normal Node.js workflows continue to
-work:
+`oxnode` runs the file with the `@oxc-node/core` hooks and source maps enabled.
+Arguments before the file are passed through to Node.js, so normal Node.js
+workflows continue to work:
 
 ```bash
 npx oxnode --watch ./src/server.ts
@@ -104,13 +104,20 @@ npx oxnode --test
 npx oxnode --inspect ./src/index.ts
 ```
 
-`oxnode` starts a second Node.js process for your script, which adds a few dozen
-milliseconds to each run. For short scripts in CI or a build, use the
-[Node.js hook](#nodejs-hook), which needs no second process:
+`oxnode ./src/index.ts` runs the file in its own process. In these cases it
+starts a second Node.js process, which adds a few dozen milliseconds to each run:
 
-```bash
-node --import @oxc-node/core/register ./scripts/build.ts
-```
+- there is an option of Node.js before the file, or no file, or `oxnode watch`
+- `NODE_OPTIONS` has a preload (`--require`, `--import`, `--loader`), a watch or
+  break option of Node.js, or `--preserve-symlinks-main`
+- the release of Node.js runs the hooks on the thread of `module.register()`, or
+  `OXC_ASYNC_HOOKS` is set (see [Module hooks](#module-hooks))
+- the file has the name of a test, such as `app.test.ts`, `app.spec.ts` or
+  `test/app.ts`, so that `node:test` reports the right line of each test. For
+  tests in another file, run `oxnode --enable-source-maps ./src/checks.ts`
+- `oxnode` is process 1 of a container, where Node.js would ignore `SIGTERM`
+
+The [Node.js hook](#nodejs-hook) never needs a second process.
 
 Running `oxnode` without arguments starts the Node.js REPL. Use
 `oxnode --node-help` to print Node.js' help; `oxnode --help` prints help for the
@@ -228,14 +235,16 @@ Ctrl+C counts only when it comes more than half a second after the first one.
 | ---------------------------------------- | ---------------------------------------------- | ----------------------------------------- |
 | the app exits with a code                | the same code                                  | keeps watching                            |
 | the app is killed by a signal            | ends by the same signal (the shell sees 128+n) | keeps watching                            |
-| the app dies by a core-dump signal       | exits with 128+n, without its own core dump    | keeps watching                            |
+| the app dies by a core-dump signal       | the shell sees 128+n                           | keeps watching                            |
 | you stop oxnode (Ctrl+C, `SIGTERM`)      | the app's result, as above                     | the app's exit code if it had one, else 0 |
 | you stop it while the app is not running |                                                | 0                                         |
 | the app cannot start                     | 1                                              | 1                                         |
 | bad watch option, or no entry            |                                                | 1                                         |
 
 `SIGINT`, `SIGTERM` and `SIGHUP` sent to `oxnode` reach the app once. Ctrl+C
-is not sent twice, and the second `SIGINT` that `npm run` sends is dropped.
+is not sent twice, and the second `SIGINT` that `npm run` sends is dropped. Without
+a second process, that is each `SIGINT` that comes within 200 ms of the first,
+when a package manager started `oxnode`.
 Under `oxnode --watch`, `SIGHUP` is passed on as `SIGTERM`, because Node.js'
 watcher ignores `SIGHUP`.
 
