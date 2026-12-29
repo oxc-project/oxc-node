@@ -188,6 +188,11 @@ test("fails", () => { throw new Error("it failed"); });
       for (const [name, file] of Object.entries(exports)) {
         writeFileSync(join(dir, file), `export default "${name}";\n`);
       }
+      const evalCode = `const { execFileSync } = require("node:child_process");
+const env = process.env.NODE_OPTIONS;
+const show = "import('with-conditions').then((module) => console.log(module.default))";
+const child = String(execFileSync(process.execPath, ["-e", show])).trim();
+import("with-conditions").then((module) => console.log(module.default, env, "child:", child));`;
       writeFileSync(
         join(root, "module", "conditions.ts"),
         `import { isMainThread, SHARE_ENV, Worker, workerData } from "node:worker_threads";
@@ -197,18 +202,20 @@ const change = (value: string) => {
   if (value) process.env.NODE_OPTIONS = value;
   else delete process.env.NODE_OPTIONS;
 };
-const start = (options: object) =>
-  new Promise((resolve) => new Worker(new URL(import.meta.url), options).once("exit", resolve));
+const start = (options: object, code: string | URL = new URL(import.meta.url)) =>
+  new Promise((resolve) => new Worker(code, options).once("exit", resolve));
 if (isMainThread) {
   change(process.argv[2]);
   await start({});
   await start({ workerData: { depth: 1 } });
+  // Its code runs before an --import. The process that it starts has the changed variable.
+  await start({ eval: true }, ${JSON.stringify(evalCode)});
   await start({ env: SHARE_ENV, workerData: { depth: 1 } });
   // This one has the options in its own variables.
   if (process.argv[2]) await start({ env: process.env, workerData: "env" });
   console.log(condition, process.env.NODE_OPTIONS);
 } else {
-  const leaked = process.execArgv.some((option) => option.startsWith("data:"));
+  const leaked = process.execArgv.includes("--require");
   console.log(condition, process.env.NODE_OPTIONS, workerData, leaked);
   if (workerData && workerData.depth < Depth.Last) {
     change("--no-warnings");
@@ -221,7 +228,8 @@ if (isMainThread) {
       const one = oxnode("module", ["conditions.ts", changed], { NODE_OPTIONS });
       const two = oxnode("module", [SECOND_PROCESS, "conditions.ts", changed], { NODE_OPTIONS });
       expect(one.stdout, one.stderr).toBe(two.stdout);
-      expect(one.stdout.match(/^development .*$/gm)).toHaveLength(6);
+      expect(one.stdout.match(/^development .*$/gm)).toHaveLength(7);
+      expect(one.stdout).toContain(`child: ${changed ? "other" : "default"}\n`);
     },
   );
 
@@ -246,10 +254,21 @@ if (isMainThread) {
       join(repository, "packages", "cli", "node_modules"),
       join(root, "module"),
     ].map((path) => `"--allow-fs-read=${path.replaceAll("\\", "\\\\")}"`);
-    const allowed = ["--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker"];
+    // Without `--allow-child-process`, so that there is no second process.
+    const allowed = ["--allow-addons", "--allow-wasi", "--allow-worker"];
     const NODE_OPTIONS = ["--permission", ...allowed, ...readable].join(" ");
     const { stdout, stderr } = oxnode("module", ["main.ts"], { NODE_OPTIONS });
     expect(stdout, stderr).toContain('"kind":"app"');
+  });
+
+  // Node.js lets a process read the file that it starts with.
+  test("--permission needs no --allow-fs-read for the file", () => {
+    const repository = realpathSync(fileURLToPath(new URL("../../..", import.meta.url)));
+    const readable = `"--allow-fs-read=${repository.replaceAll("\\", "\\\\")}"`;
+    const allowed = ["--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker"];
+    const NODE_OPTIONS = ["--permission", ...allowed, readable].join(" ");
+    const run = oxnode("module", ["exit-code.ts"], { NODE_OPTIONS });
+    expect(run.status, run.stderr).toBe(7);
   });
 
   test("a preload in NODE_OPTIONS still runs before the file", () => {

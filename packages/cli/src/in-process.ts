@@ -38,9 +38,16 @@ export function runsInProcess(
   {
     env = process.env,
     execArgv = process.execArgv,
+    permission = process.permission,
     pid = process.pid,
     version = process.versions.node,
-  }: { env?: NodeJS.ProcessEnv; execArgv?: string[]; pid?: number; version?: string } = {},
+  }: {
+    env?: NodeJS.ProcessEnv;
+    execArgv?: string[];
+    permission?: Pick<NodeJS.ProcessPermission, "has">;
+    pid?: number;
+    version?: string;
+  } = {},
 ): boolean {
   const [file] = args;
   return (
@@ -54,6 +61,9 @@ export function runsInProcess(
     // A process with this id ignores a signal that it does not listen for, so `docker stop` would
     // have to wait for its timeout. oxnode as this process ends its child instead.
     pid !== 1 &&
+    // With `--permission`, Node.js always lets a process read the file that it starts with. That has
+    // to be the file of the app. Without `--allow-child-process`, there can be no second process.
+    !permission?.has("child") &&
     execArgv.length === 0 &&
     !NEEDS_OWN_PROCESS.test((env.NODE_OPTIONS ?? "").replaceAll("_", "-")) &&
     ["", "0", "false"].includes(env.OXC_ASYNC_HOOKS ?? "") &&
@@ -142,12 +152,14 @@ function setVariables(variables: Variables) {
  *
  * A worker without `execArgv` and `env` has the options that this process started with. With
  * `execArgv`, Node.js reads them from the environment as it is now. So if the app has changed it,
- * the variables of the start are back while Node.js reads them, and the worker corrects its copy
- * before the code of the app runs.
+ * the variables of the start are back while Node.js reads them, and `worker-env.cjs` corrects the
+ * copy of the worker before the code of the app runs.
  */
 function passHooksToWorkers(execArgv: string[]) {
   const workerThreads = process.getBuiltinModule("node:worker_threads");
-  const { SHARE_ENV, Worker } = workerThreads;
+  const { fileURLToPath } = process.getBuiltinModule("node:url");
+  const { setEnvironmentData, SHARE_ENV, Worker } = workerThreads;
+  const workerEnv = fileURLToPath(new URL("../worker-env.cjs", import.meta.url));
   const atStart = optionVariables();
   workerThreads.Worker = class extends Worker {
     static {
@@ -161,41 +173,29 @@ function passHooksToWorkers(execArgv: string[]) {
         (env == null || env === SHARE_ENV) &&
         now.some(([, value], index) => value !== atStart[index][1]);
       // With `SHARE_ENV`, there is no copy.
-      const first = hasChanged && env !== SHARE_ENV ? ["--import", restoreInWorker(now)] : [];
+      const hasCopy = hasChanged && env !== SHARE_ENV;
+      const preload = hasCopy ? ["--require", workerEnv] : [];
       if (hasChanged) {
         setVariables(atStart);
+      }
+      if (hasCopy) {
+        setEnvironmentData(workerEnv, now);
       }
       try {
         super(
           filename,
-          options?.execArgv == null ? { ...options, execArgv: [...first, ...execArgv] } : options,
+          options?.execArgv == null ? { ...options, execArgv: [...preload, ...execArgv] } : options,
         );
       } finally {
         if (hasChanged) {
           setVariables(now);
         }
+        if (hasCopy) {
+          setEnvironmentData(workerEnv, undefined);
+        }
       }
     }
   };
-}
-
-/**
- * A module that sets `variables` in the worker that imports it, and takes itself off its
- * `process.execArgv`. A worker of that worker inherits the `--import`. By then its parent can have
- * changed the variables again, so only the first one sets them.
- */
-function restoreInWorker(variables: Variables): string {
-  const set = Object.fromEntries(variables.map(([name, value]) => [name, value ?? null]));
-  const source = `import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
-process.execArgv = process.execArgv.slice(2);
-if (!getEnvironmentData(import.meta.url)) {
-  setEnvironmentData(import.meta.url, true);
-  for (const [name, value] of Object.entries(${JSON.stringify(set)})) {
-    if (value === null) delete process.env[name];
-    else process.env[name] = value;
-  }
-}`;
-  return `data:text/javascript,${encodeURIComponent(source)}`;
 }
 
 /** `util.getCallSites()` maps positions by default only with `--enable-source-maps`. */
