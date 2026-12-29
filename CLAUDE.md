@@ -6,6 +6,8 @@ Build, test, lint and format commands, as defined in `justfile`, `package.json` 
 - Run the integration tests: `vp run test`
 - Build and then test in one step: `just ready`
 - Run the Rust tests: `cargo test --all-features`
+- Run the Rust benchmarks: `cargo bench` (CI counts their instructions instead, in `.github/workflows/benchmark.yml`)
+- Compare the start of TypeScript programs with Node.js' own type stripping: `pnpm --filter=bench bench:typescript` (needs a release build of the binding; CI runs it in `.github/workflows/benchmark-node.yml`)
 - Lint JavaScript and TypeScript: `vp run lint`
 - Lint Rust with warnings denied: `cargo clippy --all-targets --all-features -- -D warnings`
 - Format JavaScript, TypeScript and Rust: `vp run fmt`

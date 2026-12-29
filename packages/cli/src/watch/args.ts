@@ -50,6 +50,7 @@ export const NODE_VALUE_FLAGS = new Set([
   "--max-old-space-size-percentage",
   "--network-family-autoselection-attempt-timeout",
   "--openssl-config",
+  "--process-timeout",
   "--report-filename",
   "--report-signal",
   "--secure-heap",
@@ -257,6 +258,7 @@ export function parseWatchArgs(
         if (!glob) return { error: `${name} needs a glob` };
         // `!x` excludes x, but `!(x)` is a glob.
         const negated = glob.startsWith("!") && !glob.startsWith("!(");
+        if (nodeName === "--include" && glob === "!") return { error: `${name} needs a glob` };
         if (nodeName === "--include" && !negated) out.include.push(glob);
         else out.exclude.push(nodeName === "--include" ? glob.slice(1) : glob);
         continue;

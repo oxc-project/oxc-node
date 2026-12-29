@@ -8,6 +8,7 @@ import {
   unwatchFile,
   watch,
   watchFile,
+  type BigIntStats,
   type FSWatcher,
 } from "node:fs";
 import path from "node:path";
@@ -15,14 +16,6 @@ import path from "node:path";
 import { isDirOnDisk as isDir, type Matcher } from "./glob.js";
 
 type Sig = { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null;
-
-function isRealDir(p: string): boolean {
-  try {
-    return lstatSync(p).isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 function isLink(p: string): boolean {
   try {
@@ -32,39 +25,76 @@ function isLink(p: string): boolean {
   }
 }
 
+function sigFrom(s: BigIntStats): Sig {
+  return { ino: s.ino, size: s.size, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs };
+}
+
 function sigOf(p: string): Sig {
   try {
     const s = statSync(p, { bigint: true });
     // A folder where a file was wanted (a literal --include): its walk sees what is in it.
     if (s.isDirectory()) return null;
-    return { ino: s.ino, size: s.size, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs };
+    // A write to a device or a pipe, by any process, moves its times or its size and is no edit:
+    // only another file in its place is a change. Not 0 for a time, as that is a whole second.
+    if (!s.isFile()) return { ino: s.ino, size: 0n, mtimeNs: -1n, ctimeNs: -1n };
+    return sigFrom(s);
   } catch {
     return null;
   }
 }
 
-/** The links between a link and the file it ends at: `a -> b -> c -> file` gives `b`, `c`. */
-function linkHops(p: string): string[] {
+/** The stat of a file, through a link: `null` when it is no file, or gone. */
+function fileSigOf(p: string): Sig {
+  try {
+    const s = statSync(p, { bigint: true });
+    return s.isFile() ? sigFrom(s) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The stat of a file a walk or an event came across, taken when an owner first asks for it. */
+type FileSig = () => Sig;
+
+function onceSig(take: FileSig): FileSig {
+  let sig: Sig | undefined;
+  return () => (sig === undefined ? (sig = take()) : sig);
+}
+
+/** The path a link holds, made absolute. */
+function pointsTo(link: string): string {
+  const target = readlinkSync(link);
+  const dir = path.dirname(link);
+  const near = path.resolve(dir, target);
+  // In a linked folder, `..` is the parent of the folder it points to.
+  const far = path.resolve(realOf(dir) ?? dir, target);
+  const real = realOf(path.dirname(near));
+  return real !== undefined && real === realOf(path.dirname(far)) ? near : far;
+}
+
+/**
+ * Where a link leads: `a -> b -> c -> file` gives the links `b` and `c`, and the end, `file`,
+ * which may be missing. No end for a loop, or for a path that is no link.
+ */
+function linkChain(p: string): { hops: string[]; end?: string } {
   const hops: string[] = [];
   let cur = p;
-  // A loop never ends at a file; realpath has failed for it already.
   for (let n = 0; n < 32; n++) {
     try {
-      cur = path.resolve(path.dirname(cur), readlinkSync(cur));
+      cur = pointsTo(cur);
     } catch {
       break;
     }
-    if (!isLink(cur)) break;
+    if (!isLink(cur)) return { hops, end: cur };
     hops.push(cur);
   }
-  return hops;
+  return { hops };
 }
 
 /** The stat of a link itself: it changes when the link is removed or pointed elsewhere. */
 function linkSigOf(p: string): Sig {
   try {
-    const s = lstatSync(p, { bigint: true });
-    return { ino: s.ino, size: s.size, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs };
+    return sigFrom(lstatSync(p, { bigint: true }));
   } catch {
     return null;
   }
@@ -76,24 +106,34 @@ function linkSigOf(p: string): Sig {
  */
 export function changed(prev: Sig, next: Sig, event = true): boolean {
   if (!prev || !next) return prev !== next;
-  if (
-    prev.ino !== next.ino ||
-    prev.size !== next.size ||
-    prev.mtimeNs !== next.mtimeNs ||
-    prev.ctimeNs !== next.ctimeNs
-  ) {
+  if (prev.ino !== next.ino || prev.size !== next.size || prev.mtimeNs !== next.mtimeNs) {
     return true;
   }
+  // A hard link made to the file moves only the ctime, and so does an edit that keeps the size and
+  // the mtime. An event names the file for the edit, not for the link.
+  if (prev.ctimeNs !== next.ctimeNs) return event;
   // Nothing moved: FSEvents replays old events. With whole-second timestamps, though,
   // a same-size edit within the second looks the same, so after an event it still counts.
   return event && next.mtimeNs % 1_000_000_000n === 0n;
+}
+
+/**
+ * Whether anything of a stat moved, the ctime alone too: a link may be another one now. A new link
+ * can have the inode number and the mtime of the old one.
+ */
+function statMoved(prev: Sig, next: Sig): boolean {
+  return changed(prev, next, false) || prev?.ctimeNs !== next?.ctimeNs;
 }
 
 export interface DirWatcherOptions {
   poll: number | false;
   platform: NodeJS.Platform;
   matcher: Pick<Matcher, "classify" | "pruneDir">;
-  onChange(path: string): void;
+  /**
+   * `still` comes with a change to a file only a glob wants: whether the app's list is still wrong
+   * about the file, or about a link to it. Without it, the change holds for good.
+   */
+  onChange(path: string, still?: () => boolean): void;
   debug(line: string): void;
   warn(msg: string): void;
   /** `fs.watch`, replaced in tests. */
@@ -103,9 +143,60 @@ export interface DirWatcherOptions {
    * wanted again. On macOS a close costs what an open does: 60 s there, 0 elsewhere.
    */
   linger?: number;
+  /**
+   * macOS without `poll`: how long after one look at every file the next one starts, in ms, for
+   * the changes no event reports. 0 for none. 2 s there, 0 elsewhere.
+   */
+  lookEvery?: number;
+}
+
+/**
+ * A glob the app reported, watched until the next `dropRun`. Only presence counts: a file that
+ * appears in its roots is a change, and so is one that disappears; an edit is not. A link to a
+ * file is there while its target is.
+ */
+export interface GlobWatch {
+  /** Folders to walk. `depth` counts levels below `base`: 1 is the files in it. */
+  roots: { base: string; depth: number }[];
+  /** The files that existed when the app listed them. Without them, what the first walk finds. */
+  files?: string[];
+  /** Whether a file counts for the glob. */
+  counts(file: string): boolean;
+  /** Whether the walk skips a folder. */
+  prune(absDir: string): boolean;
+}
+
+/** A glob of the current run, with the list of the module that reported it. */
+interface RunGlob {
+  glob: GlobWatch;
+  /** The keys of the files the app listed; without `glob.files`, of those the first walk finds. */
+  list: Set<string>;
+}
+
+/**
+ * Whether a file a walk finds is a change: no, yes, or `"once"`, once for each state over two
+ * runs ({@link DirWatcher}'s `#fireOnce`).
+ */
+type Fire = boolean | "once";
+
+/**
+ * What walks a root: the `--include` roots share one owner, and each glob the current run
+ * reported is one. Each owner has its own rules for the folders it enters and the files it keeps.
+ */
+interface Owner {
+  /**
+   * A glob of the current run: `dropRun` drops its roots and walks. Its walk enters linked
+   * folders, as the transform that listed the files does; the `--include` one does not.
+   */
+  run: boolean;
+  /** Whether the walk skips a folder below one of the roots. */
+  prune(absDir: string): boolean;
+  /** A file or a link the walk came across. `sig` takes its stat, through the link. */
+  found(file: string, fire: Fire, sig: FileSig, link: boolean): void;
 }
 
 interface Root {
+  owner: Owner;
   base: string;
   depth: number;
   missing: boolean;
@@ -113,9 +204,15 @@ interface Root {
 
 interface Entry {
   path: string;
+  /** The name a change is reported under: a link, for a link's target. */
   shown: string;
   sig: Sig;
-  own?: "static" | "run";
+  /**
+   * Wanted itself: for the whole session, by the current run's imports, or only by a glob the
+   * run reported. For a glob only its presence counts, and that of its target if it is a link.
+   */
+  own?: "static" | "run" | "glob";
+  /** The key of the file a link points to. */
   target?: string;
   /** The keys of the links between a link and its target, watched too, as the target is. */
   hops?: string[];
@@ -125,13 +222,14 @@ interface Entry {
   gone?: boolean;
   /** Gone, it stays for the next run until it is back: a run that does not find it cannot say. */
   keepGone?: boolean;
+  /** The keys of the links a target is watched for. */
   links?: Set<string>;
 }
 
 interface WalkedDir {
   dir: string;
-  depth: number;
-  level: number;
+  /** The owners that walked this folder, each at its own level. */
+  walks: { owner: Owner; level: number; depth: number }[];
 }
 
 interface Handle {
@@ -166,29 +264,45 @@ function realOf(dir: string): string | undefined {
 /**
  * One non-recursive `fs.watch` per folder that holds a wanted file. A file whose folder does
  * not exist yet is watched at the nearest existing ancestor, one level deeper as folders appear.
- * `--include` roots are walked, and new folders in them are walked as they appear.
+ * `--include` roots and the roots of the globs the app reports are walked, and new folders in
+ * them are walked as they appear.
  *
  * On macOS a folder's watch stays while the folder is replaced, and for `linger` once it is
  * missing or no longer needed: libuv's FSEvents stream watches the path, not the folder. Each open or close rebuilds
  * that one stream for every watched folder, which leaks memory for each of them (libuv#5283,
  * nodejs/node#67293) and loses events meanwhile (libuv#3866). Only a new real path, a link on
  * the way pointed elsewhere, opens it again.
+ *
+ * macOS may also drop events when it is busy, and libuv ignores its notice to scan again. So a
+ * look at every file repeats there, `lookEvery` after the last one.
  */
 export class DirWatcher {
   #o: DirWatcherOptions;
   #win: boolean;
   #mac: boolean;
   #linger: number;
-  /**
-   * `shown` is the name a change is reported under: a link, for a link's target.
-   * `own`: wanted itself, for the whole session or only by the current run's imports.
-   * `target` is the key of the file a link points to; `links`, the keys of the links a target is
-   * watched for.
-   */
+  #lookEvery: number;
   #files = new Map<string, Entry>();
   #byDir = new Map<string, Set<string>>();
+  // The `--include` roots, then those of the globs the current run reported.
   #roots: Root[] = [];
   #walked = new Map<string, WalkedDir>();
+  // The owner of the `--include` roots.
+  #static: Owner = {
+    run: false,
+    prune: (dir) => this.#o.matcher.pruneDir(dir),
+    found: (file, fire, sig) => this.#found(file, fire, sig),
+  };
+  // The files a glob report found changed at once, for this run and the one before: a run that
+  // finds the same again must not restart forever.
+  #fired = new Set<string>();
+  #firedBefore = new Set<string>();
+  // The globs the current run reported. Two may count a file and disagree about it, as each module
+  // listed its own at another time: then one of them is wrong whether the file is there or not.
+  #globs: RunGlob[] = [];
+  // Which of them come to the files in a folder, asked once for each folder: thousands of files
+  // may change in a few of them.
+  #reached = new Map<string, RunGlob[]>();
   #handles = new Map<string, Handle>();
   // The first missing folder below each placeholder watch: an event for it means "look again".
   #awaited = new Set<string>();
@@ -197,8 +311,10 @@ export class DirWatcher {
   #dropped: string[] = [];
   // Their stats then, so a change made before the new run reports them again is not lost.
   #droppedSigs = new Map<string, Sig>();
-  // Set while dropRun runs: what it removes, also a target released through a dropped link.
-  #dropping: { sigs: Map<string, Sig>; dirs: Set<string> } | undefined;
+  // Set while dropRun runs: the folders of what it removes, also of a target released through a
+  // dropped link.
+  #dropping: Set<string> | undefined;
+  // The folders no watch could be opened for in this run.
   #failed = new Set<string>();
   #warned = new Set<string>();
   #syncTimer: NodeJS.Timeout | undefined;
@@ -212,6 +328,7 @@ export class DirWatcher {
     this.#win = o.platform === "win32";
     this.#mac = o.platform === "darwin";
     this.#linger = o.linger ?? (this.#mac ? 60_000 : 0);
+    this.#lookEvery = o.lookEvery ?? (this.#mac ? 2_000 : 0);
     if (o.poll !== false) {
       // Polling sees new files only by walking again.
       this.#pollTimer = setInterval(() => this.#rewalk(), o.poll * 10);
@@ -231,27 +348,48 @@ export class DirWatcher {
   add(file: string, run = false, keepGone = false): void {
     const have = this.#files.get(this.#key(file));
     if (have) {
-      // Wanted itself now, not only as a link's target: kept whatever the links do.
+      // Wanted itself now, not only as a link's target or by a glob: kept whatever the links
+      // do, and an edit is a change.
+      const presence = this.#presenceOnly(have);
       if (have.own !== "static") have.own = run ? "run" : "static";
       have.shown = file;
       if (keepGone) have.keepGone = true;
       // A hop of another link's chain: its own target was that link's to watch.
       if (have.target === undefined && isLink(file)) this.#follow(have);
+      if (presence) this.#sinceDrop(have);
       return;
     }
     if (this.#closed) return;
     const entry = this.#put(file, file, run ? "run" : "static");
     if (keepGone) entry.keepGone = true;
-    if (isLink(file)) this.#follow(entry);
+    if (!isLink(file)) return;
+    this.#follow(entry);
+    // Its target may have been there, wanted only by a glob until now.
+    this.#sinceDrop(entry);
   }
 
-  /** Drop what only the last run's imports wanted: the next run reports its own. */
+  /**
+   * Drop what only the last run's imports wanted: the next run reports its own. It starts after
+   * this and reads what is on disk now, so a change made before is none, also if its event is late.
+   */
   dropRun(): void {
     const dirs = new Set<string>();
+    this.#dropping = dirs;
+    // The stat of what goes below. An edit to a file only a glob wanted is no change, between
+    // runs either.
     const sigs = new Map<string, Sig>();
-    this.#dropping = { sigs, dirs };
+    // Not the stats of the run before: a link followed again here may lead to one of its files.
+    this.#droppedSigs.clear();
     for (const [k, f] of this.#files) {
-      if (f.own !== "run") continue;
+      if (this.#presenceOnly(f)) continue;
+      // As for an event, so that a move of the ctime alone is taken in too.
+      this.#update(k, f, true);
+      sigs.set(k, f.sig);
+    }
+    this.#globs = [];
+    this.#reached.clear();
+    for (const [k, f] of this.#files) {
+      if (f.own !== "run" && f.own !== "glob") continue;
       // The next run may not report a file it did not find (a deleted tsconfig.json is looked for,
       // not read), so creating it again must still restart. A deleted import is reported again
       // by the failed resolve, while the app still imports it.
@@ -264,25 +402,34 @@ export class DirWatcher {
       }
       this.#remove(k);
     }
+    for (const k of this.#files.keys()) sigs.delete(k);
+    // The next run reports its globs again: their folders stay watched until then.
+    for (const [k, w] of this.#walked) {
+      const kept = w.walks.filter((walk) => !walk.owner.run);
+      if (kept.length === w.walks.length) continue;
+      dirs.add(w.dir);
+      if (kept.length > 0) w.walks = kept;
+      else this.#walked.delete(k);
+    }
+    this.#roots = this.#roots.filter((root) => !root.owner.run);
+    this.#firedBefore = this.#fired;
+    this.#fired = new Set();
     this.#dropping = undefined;
     this.#droppedSigs = sigs;
-    // The folders dropped the time before may be unneeded now.
-    if (this.#dropped.length > 0 && this.#o.poll === false) this.#scheduleSync();
+    // The folders dropped the time before may be unneeded now. One that could not be watched gets
+    // another try: since then, the limit may have been raised, or other watches closed.
+    const stale = this.#dropped.length > 0 || this.#failed.size > 0;
+    this.#failed.clear();
+    if (stale && this.#o.poll === false) this.#scheduleSync();
     this.#dropped = [...dirs];
   }
 
-  #put(file: string, shown: string, own: Entry["own"]): Entry {
+  // `edits`: an edit counts. `sig`: the file's stat, when the caller took it already.
+  #put(file: string, shown: string, own: Entry["own"], edits = true, sig = sigOf(file)): Entry {
     const k = this.#key(file);
-    const entry: Entry = { path: file, shown, sig: sigOf(file), own };
+    const entry: Entry = { path: file, shown, sig, own };
     this.#files.set(k, entry);
-    // Dropped at the restart and changed since: the new run may have read it before the change.
-    if (this.#droppedSigs.has(k)) {
-      const before = this.#droppedSigs.get(k)!;
-      this.#droppedSigs.delete(k);
-      if (changed(before, entry.sig, false)) {
-        queueMicrotask(() => this.#closed || this.#o.onChange(shown));
-      }
-    }
+    if (edits) this.#sinceDrop(entry);
     const dk = this.#key(path.dirname(file));
     const set = this.#byDir.get(dk);
     if (set) set.add(k);
@@ -299,13 +446,186 @@ export class DirWatcher {
     return entry;
   }
 
+  // Dropped at the restart and changed since: the new run may have read it before the change.
+  // Asked once its edits count: not while only a glob wants it. With those of a link, those of its
+  // target and of the links on the way count too.
+  #sinceDrop(link: Entry) {
+    const keys = [this.#key(link.path), ...(link.hops ?? [])];
+    if (link.target !== undefined) keys.push(link.target);
+    for (const k of keys) {
+      const before = this.#droppedSigs.get(k);
+      const entry = this.#files.get(k);
+      if (before === undefined || !entry) continue;
+      this.#droppedSigs.delete(k);
+      if (this.#moved(before, entry.sig, false)) {
+        queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown));
+      } else {
+        // Maybe its ctime moved: an event still to come tells whether that was an edit.
+        entry.sig = before;
+      }
+    }
+  }
+
+  // Whether a file changed, as `changed` tells. With `poll` no event comes that could name a file
+  // whose ctime moved alone, so that counts at once.
+  #moved(prev: Sig, next: Sig, event: boolean): boolean {
+    return changed(prev, next, event) || (this.#o.poll !== false && statMoved(prev, next));
+  }
+
   /** Walk `base` to `depth` levels for files the matcher accepts, now and as they appear. */
   addRoot(base: string, depth: number): void {
-    const root = { base, depth, missing: false };
+    const root: Root = { owner: this.#static, base, depth, missing: false };
     this.#roots.push(root);
     // Now, before the app starts: what arrives from here on is a change, found when the watch opens.
     this.#walkRoot(root);
     if (this.#o.poll === false) this.#scheduleSync();
+  }
+
+  /**
+   * Watch a glob the app reported, until `dropRun`. A file that appears in its roots and counts
+   * is a change, and so is one of its files that disappears. An edit is not, unless the file is
+   * wanted for itself too. `files` is what the app found: a listed file already gone, or a
+   * counting file the first walk finds that is not listed, is a change at once.
+   */
+  addGlob(glob: GlobWatch): void {
+    if (this.#closed) return;
+    this.#o.debug(`glob ${glob.roots.map((r) => r.base).join(" ")}`);
+    const { files = [] } = glob;
+    const run: RunGlob = { glob, list: new Set(files.map((file) => this.#key(file))) };
+    this.#globs.push(run);
+    this.#reached.clear();
+    for (const file of files) {
+      const globs = this.#reaching(path.dirname(file));
+      if (!globs.includes(run) || !glob.counts(file)) continue;
+      const k = this.#key(file);
+      const have = this.#files.get(k);
+      // Wanted already, a file keeps that behavior. Only a link's target so far, it is the
+      // glob's now too: an edit stays a change while a link that wants its edits is there
+      // (see #presenceOnly).
+      if (have) have.own ??= "glob";
+      const entry = have ?? this.#put(file, file, "glob", false);
+      const exists = (have ? sigOf(file) : entry.sig) !== null;
+      // There, but not in the list of an earlier glob. Listed now, no event will report it.
+      const late = () => entry.own === "glob" && globs.some((g) => this.#wrong(g, entry, exists));
+      if (!exists || late()) this.#fireOnce(k, entry, exists);
+    }
+    const owner: Owner = {
+      run: true,
+      prune: (dir) => glob.prune(dir),
+      found: (file, fire, sig, link) => this.#globFound(run, file, fire, sig, link),
+    };
+    for (const { base, depth } of glob.roots) {
+      const root: Root = { owner, base, depth, missing: false };
+      this.#roots.push(root);
+      this.#walkRoot(root, glob.files !== undefined);
+    }
+    if (this.#o.poll === false) this.#scheduleSync();
+  }
+
+  // The globs of this run whose walk comes to the files in `dir`.
+  #reaching(dir: string): RunGlob[] {
+    let globs = this.#reached.get(dir);
+    if (!globs) {
+      globs = this.#globs.filter(({ glob }) => this.#reaches(glob, dir));
+      this.#reached.set(dir, globs);
+    }
+    return globs;
+  }
+
+  // Whether the glob's walk comes to the files in `dir`: below one of its roots, within that
+  // root's depth, in no folder the walk skips.
+  #reaches(glob: GlobWatch, dir: string): boolean {
+    return glob.roots.some(({ base, depth }) => {
+      const rel = path.relative(base, dir);
+      if (path.isAbsolute(rel)) return false;
+      const parts = rel === "" ? [] : rel.split(/[\\/]/);
+      if (parts[0] === ".." || parts.length >= depth) return false;
+      let at = base;
+      for (const part of parts) {
+        at = path.join(at, part);
+        if (glob.prune(at)) return false;
+      }
+      return true;
+    });
+  }
+
+  // A file a glob's walk found.
+  #globFound(run: RunGlob, file: string, fire: Fire, sig: FileSig, link: boolean) {
+    const { glob, list } = run;
+    const k = this.#key(file);
+    const have = this.#files.get(k);
+    if (have) {
+      const unlisted = !list.has(k) && fire !== true;
+      if ((have.own === undefined || unlisted) && glob.counts(file)) {
+        have.own ??= "glob";
+        if (unlisted && sig() !== null) {
+          if (!glob.files) list.add(k);
+          // Another glob has it, so no event will report it.
+          else if (fire && have.own === "glob") this.#fireOnce(k, have, true);
+        }
+      }
+      // The app's list does not say which files are links.
+      if (link && have.own && have.target === undefined) this.#follow(have);
+      return;
+    }
+    if (!glob.counts(file)) return;
+    let next = sig();
+    if (next === null) {
+      if (!link) return;
+      // A broken link is no file yet: its target may come back, or is back since that look. Else
+      // it leads to a folder.
+      if (existsSync(file) && (next = fileSigOf(file)) === null) return;
+    }
+    const entry = this.#put(file, file, "glob", false, next);
+    if (!glob.files && !fire && next !== null) list.add(k);
+    if (link) this.#follow(entry);
+    if (next === null) return;
+    if (fire === "once") this.#fireOnce(k, entry, true);
+    else if (fire) this.#o.onChange(file, () => this.#differs(entry));
+  }
+
+  // A change found when a glob is reported. The run before found it too: then the app cannot
+  // see it (its list and the glob disagree), and another restart would find it again.
+  #fireOnce(k: string, entry: Entry, exists: boolean) {
+    const { shown } = entry;
+    // The state counts too: a file found new for one run and gone for the next changed twice.
+    const key = `${exists ? "+" : "-"}${k}`;
+    // Kept for this run either way: else two such changes would restart in turn.
+    this.#fired.add(key);
+    if (this.#firedBefore.has(key)) {
+      this.#o.debug(`skip ${shown} (found for the run before)`);
+      return;
+    }
+    queueMicrotask(() => this.#closed || this.#o.onChange(shown, () => this.#differs(entry)));
+  }
+
+  // Whether a list of the app is wrong about a file now. One that went and came back, or came and
+  // went, is no change for an app that only lists it.
+  #differs(entry: Entry): boolean {
+    const exists = sigOf(entry.path) !== null;
+    return this.#reaching(path.dirname(entry.path)).some((run) => this.#wrong(run, entry, exists));
+  }
+
+  // Whether the list of one glob is wrong about a file.
+  #wrong({ glob, list }: RunGlob, entry: Entry, exists: boolean): boolean {
+    if (list.has(this.#key(entry.path))) return !exists;
+    return exists && glob.counts(entry.path);
+  }
+
+  /**
+   * Look at every file again, and for new ones in the walked folders: a change that no event has
+   * reported yet is reported now.
+   */
+  look(): void {
+    if (this.#closed) return;
+    if (this.#o.poll !== false) {
+      this.#rewalk();
+      return;
+    }
+    for (const k of this.#files.keys()) this.#check(k, false);
+    // Not the roots again: that would forget a folder that is a file, or cannot be read, just now.
+    // A copy, as a new folder is walked at once.
+    for (const { dir } of Array.from(this.#walked.values())) this.#rescan(dir);
   }
 
   close(): void {
@@ -328,23 +648,28 @@ export class DirWatcher {
     }
   }
 
-  #walkRoot(root: Root) {
+  // Files under a root that shows up later are new; at start they are not. `listed`: the first
+  // walk of a glob that came with its files: what it finds is new since the app listed them.
+  #walkRoot(root: Root, listed = false) {
     if (!isDir(root.base)) {
       root.missing = true;
       return false;
     }
-    // Files under a root that shows up later are new; at start they are not.
-    this.#walk(root.base, 0, root.depth, root.missing);
+    const fire: Fire = root.missing ? true : listed ? "once" : false;
+    this.#walk(root.owner, root.base, 0, root.depth, fire);
     root.missing = false;
     return true;
   }
 
-  #walk(dir: string, level: number, depth: number, fire: boolean) {
+  #walk(owner: Owner, dir: string, level: number, depth: number, fire: Fire) {
     const k = this.#key(dir);
-    const seen = this.#walked.get(k);
+    const walked = this.#walked.get(k);
+    const seen = walked?.walks.find((w) => w.owner === owner);
     // Roots can share folders (`src/*.ts` and `src/**/*.json`): the deeper walk wins.
     if (seen && seen.depth - seen.level >= depth - level) return;
-    this.#walked.set(k, { dir, depth, level });
+    if (seen) Object.assign(seen, { level, depth });
+    else if (walked) walked.walks.push({ owner, level, depth });
+    else this.#walked.set(k, { dir, walks: [{ owner, level, depth }] });
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -353,55 +678,95 @@ export class DirWatcher {
     }
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      // Linked folders are not entered, so a link cannot make a loop.
-      if (e.isDirectory()) {
-        if (level + 1 < depth && !this.#o.matcher.pruneDir(full))
-          this.#walk(full, level + 1, depth, fire);
-      } else {
-        this.#found(full, fire);
+      if (this.#enters(owner, full, level, depth, e)) {
+        this.#walk(owner, full, level + 1, depth, fire);
+      } else if (e.isFile() || e.isSymbolicLink()) {
+        // Its stat is taken when the owner wants the file.
+        owner.found(full, fire, () => fileSigOf(full), e.isSymbolicLink());
       }
     }
   }
 
-  #found(file: string, fire: boolean) {
+  // Whether a walk to `depth` goes into `full`, an entry of a folder `level` levels below its
+  // root: a folder, or for a glob a link to one. Never a link back to a folder it is in, which
+  // would make a loop.
+  #enters(
+    owner: Owner,
+    full: string,
+    level: number,
+    depth: number,
+    entry: { isDirectory(): boolean; isSymbolicLink(): boolean },
+  ): boolean {
+    const link = owner.run && entry.isSymbolicLink();
+    if (!link && !entry.isDirectory()) return false;
+    if (level + 1 >= depth || owner.prune(full)) return false;
+    if (!link) return true;
+    if (!existsSync(full)) {
+      // Broken: its target may come back as a folder, so it is a root of its own, missing for now.
+      if (!this.#roots.some((root) => root.owner === owner && root.base === full)) {
+        this.#roots.push({ owner, base: full, depth: depth - level - 1, missing: true });
+      }
+      return false;
+    }
+    if (!isDir(full)) return false;
+    const real = realOf(full);
+    if (real === undefined) return false;
+    let dir = full;
+    for (let l = level; l >= 0; l--) {
+      dir = path.dirname(dir);
+      if (realOf(dir) === real) return false;
+    }
+    return true;
+  }
+
+  // A file an `--include` walk found.
+  #found(file: string, fire: Fire, sig: FileSig) {
     const have = this.#files.get(this.#key(file));
     if (have?.own === "static") return;
-    try {
-      if (!statSync(file).isFile()) return;
-    } catch {
+    if (this.#o.matcher.classify(file, "walk") !== "watch") return;
+    const next = sig();
+    if (next === null) return;
+    // Known from the imports or as a link's target: the walk keeps it now, and it is no change.
+    if (have) {
+      this.add(file);
       return;
     }
-    if (this.#o.matcher.classify(file, "walk") !== "watch") return;
-    this.add(file);
-    // Known from the imports or as a link's target: the walk keeps it now, and it is no change.
-    if (have) return;
-    this.#follow(this.#files.get(this.#key(file))!);
+    if (this.#closed) return;
+    this.#follow(this.#put(file, file, "static", true, next));
     if (fire) this.#o.onChange(file);
   }
 
   // An edit to a link's target elsewhere fires no event in the link's folder, so watch the target,
-  // in place of the one it pointed to before.
+  // in place of the one it pointed to before. A missing one may come back.
   #follow(entry: Entry) {
-    let real: string | undefined;
-    try {
-      real = realpathSync.native(entry.path);
-    } catch {}
+    const chain = linkChain(entry.path);
+    const real = realOf(entry.path) ?? chain.end;
     const next = real && this.#key(real) !== this.#key(entry.path) ? this.#key(real) : undefined;
     entry.linkSig = next ? linkSigOf(entry.path) : undefined;
     // Pointing a link in the middle of a chain elsewhere changes neither end: so watch those too.
-    const hops = next ? linkHops(entry.path).filter((h) => this.#key(h) !== next) : [];
+    const hops = next ? chain.hops.filter((h) => this.#key(h) !== next) : [];
     const hopKeys = hops.map((h) => this.#key(h));
     if (next === entry.target && hopKeys.join("\0") === (entry.hops ?? []).join("\0")) return;
     const link = this.#key(entry.path);
+    const edits = entry.own !== "glob";
     for (const k of entry.hops ?? []) this.#release(k, link);
     if (entry.target !== undefined) this.#release(entry.target, link);
     entry.target = next;
     entry.hops = hopKeys;
     if (real && next && !this.#closed) {
-      const target = this.#files.get(next) ?? this.#put(real, entry.path, undefined);
+      const have = this.#files.get(next);
+      const target = have ?? this.#put(real, entry.path, undefined, edits);
       (target.links ??= new Set()).add(link);
+      // Gone or back between the look at the link and this first one at its target, whose stat
+      // has the change already: no event will show it.
+      if (!have && (entry.sig === null) !== (target.sig === null)) {
+        entry.sig = target.sig;
+        entry.gone = target.sig === null;
+        const still = edits ? undefined : () => this.#differs(entry);
+        queueMicrotask(() => this.#closed || this.#o.onChange(entry.shown, still));
+      }
       hops.forEach((h, i) => {
-        const hop = this.#files.get(hopKeys[i]) ?? this.#put(h, entry.path, undefined);
+        const hop = this.#files.get(hopKeys[i]) ?? this.#put(h, entry.path, undefined, edits);
         // A hop can point at another file with the same stat too: see #check.
         hop.linkSig ??= linkSigOf(h);
         (hop.links ??= new Set()).add(link);
@@ -414,20 +779,19 @@ export class DirWatcher {
     const target = this.#files.get(k);
     if (!target?.links) return;
     target.links.delete(link);
-    if (target.own) return;
+    if (target.own && target.own !== "glob") return;
     const [rest] = target.links;
-    if (rest === undefined) this.#remove(k);
-    else target.shown = this.#files.get(rest)?.path ?? target.shown;
+    if (rest !== undefined) target.shown = this.#files.get(rest)?.path ?? target.shown;
+    // A glob wants it still.
+    else if (target.own) target.shown = target.path;
+    else this.#remove(k);
   }
 
   #remove(k: string) {
     const entry = this.#files.get(k);
     if (!entry) return;
     this.#files.delete(k);
-    if (this.#dropping) {
-      this.#dropping.sigs.set(k, entry.sig);
-      this.#dropping.dirs.add(path.dirname(entry.path));
-    }
+    this.#dropping?.add(path.dirname(entry.path));
     for (const h of entry.hops ?? []) this.#release(h, k);
     if (entry.target !== undefined) this.#release(entry.target, k);
     const dk = this.#key(path.dirname(entry.path));
@@ -461,10 +825,17 @@ export class DirWatcher {
     };
     const needed = new Map<string, string>();
     const awaited = new Set<string>();
+    const ends = new Set<string>();
     const place = (dir: string) => {
       let d = dir;
       let below: string | undefined;
       while (!cachedExists(d)) {
+        // A broken link: its target may come back, in another folder.
+        const { end } = linkChain(d);
+        if (end !== undefined && !ends.has(end)) {
+          ends.add(end);
+          place(end);
+        }
         const up = path.dirname(d);
         if (up === d) return;
         below = d;
@@ -478,7 +849,14 @@ export class DirWatcher {
       if (!existsSync(w.dir)) this.#walked.delete(k);
     }
     for (const root of this.#roots) {
-      if (!this.#walkRoot(root)) place(root.base);
+      if (this.#walkRoot(root)) continue;
+      if (!cachedExists(root.base)) {
+        place(root.base);
+        continue;
+      }
+      // A file is there: its folder sees what takes its place.
+      awaited.add(this.#key(root.base));
+      place(path.dirname(root.base));
     }
     for (const f of this.#files.values()) place(path.dirname(f.path));
     for (const d of this.#dropped) place(d);
@@ -499,7 +877,7 @@ export class DirWatcher {
       if (state === "gone") this.#gone(h);
       if (needed.has(k)) {
         h.idle = undefined;
-        if (state === "replaced") this.#refresh(k, h);
+        if (state === "replaced") this.#refresh(h);
       } else {
         // A run that fails early reports fewer files, and the next one reports them again: a
         // restart or a folder moved for a moment must not close and open its watches each time.
@@ -525,8 +903,7 @@ export class DirWatcher {
     // start, or while a folder was missing or replaced.
     for (const dir of fresh) {
       this.#checkDir(dir, false);
-      const walked = this.#walked.get(this.#key(dir));
-      if (walked) this.#rescan(walked);
+      this.#rescan(dir);
     }
   }
 
@@ -550,12 +927,11 @@ export class DirWatcher {
   // macOS: a folder replaced under its watch, by `rm -rf` and `mkdir` or a rename over it. The
   // watch reports the new folder's files from now on, but maybe not those already in it: a folder
   // renamed into place is named in an event for its parent only.
-  #refresh(k: string, h: Handle) {
+  #refresh(h: Handle) {
     h.id = idOf(h.dir);
     this.#o.debug(`replaced ${h.dir}`);
     this.#checkDir(h.dir, false);
-    const walked = this.#walked.get(k);
-    if (walked) this.#rescan(walked);
+    this.#rescan(h.dir);
   }
 
   // macOS: a folder found missing keeps its watch until it is back or `linger` has passed. Its
@@ -576,18 +952,32 @@ export class DirWatcher {
 
   // On macOS libuv has one FSEvents stream for all watches, made again from "now" on each open or
   // close: events not yet delivered (it waits up to 50 ms) or sent meanwhile are lost.
-  // So look at every file again once the new stream runs.
+  // So look at every file again once the new stream runs, and for new ones in the walked folders.
   #restarted() {
-    if (this.#o.platform !== "darwin" || this.#closed) return;
+    if (this.#mac) this.#lookIn(250);
+  }
+
+  // Look, and again after `lookEvery`: a busy macOS may drop events at any time. The pause is at
+  // least 50 times as long as the look took, so that looks use at most 2% of the time in a big
+  // project. At most a minute, as a Mac that sleeps during a look makes it seem hours long.
+  #lookIn(ms: number) {
+    if (this.#closed) return;
     clearTimeout(this.#settleTimer);
     this.#settleTimer = setTimeout(() => {
       this.#settleTimer = undefined;
-      for (const k of this.#files.keys()) this.#check(k, false);
+      const start = performance.now();
+      this.look();
       this.#scheduleSync();
-    }, 250);
+      if (this.#lookEvery === 0) return;
+      const pause = Math.min((performance.now() - start) * 50, 60_000);
+      this.#lookIn(Math.max(this.#lookEvery, pause));
+    }, ms);
   }
 
-  #rescan(walked: WalkedDir) {
+  // Look for new entries in a walked folder, for each owner that walked it.
+  #rescan(dir: string) {
+    const walked = this.#walked.get(this.#key(dir));
+    if (!walked) return;
     let entries;
     try {
       entries = readdirSync(walked.dir);
@@ -637,13 +1027,18 @@ export class DirWatcher {
     if (name === null) {
       // No name (allowed by Node): any file here may have changed, or a new one arrived.
       this.#checkDir(dir);
-      const walked = this.#walked.get(this.#key(dir));
-      if (walked) this.#rescan(walked);
+      this.#rescan(dir);
       this.#scheduleSync();
       return;
     }
     const full = path.join(dir, name);
     const k = this.#key(full);
+    // Dropped at the restart and changed since: a change once the new run reports the file, also
+    // if only its ctime moved. A glob of that run may have the file already.
+    const before = this.#droppedSigs.get(k);
+    if (before && statMoved(before, sigOf(full))) {
+      this.#droppedSigs.set(k, { ...before, ino: -1n });
+    }
     if (this.#files.has(k)) {
       this.#check(k);
     } else {
@@ -675,7 +1070,7 @@ export class DirWatcher {
       this.#drop(dk, h);
       this.#scheduleSync();
     } else if (state === "replaced") {
-      this.#refresh(dk, h);
+      this.#refresh(h);
       this.#scheduleSync();
     } else if (state === "gone") {
       this.#gone(h);
@@ -685,15 +1080,24 @@ export class DirWatcher {
     }
   }
 
+  // One `lstat` for every owner that walked the folder.
   #onWalkedEntry(walked: WalkedDir, full: string) {
-    // Not following links, as the first walk: a linked folder is not entered.
-    if (isRealDir(full)) {
-      if (walked.level + 1 < walked.depth && !this.#o.matcher.pruneDir(full)) {
-        this.#walk(full, walked.level + 1, walked.depth, true);
+    let st: BigIntStats;
+    try {
+      st = lstatSync(full, { bigint: true });
+    } catch {
+      return;
+    }
+    const link = st.isSymbolicLink();
+    // A file's own stat is its `lstat`; a link's is its target's, taken once for every owner.
+    const sig = link ? onceSig(() => fileSigOf(full)) : () => sigFrom(st);
+    for (const { owner, level, depth } of walked.walks) {
+      if (this.#enters(owner, full, level, depth, st)) {
+        this.#walk(owner, full, level + 1, depth, true);
         this.#scheduleSync();
+      } else if (link || st.isFile()) {
+        owner.found(full, true, sig, link);
       }
-    } else {
-      this.#found(full, true);
     }
   }
 
@@ -701,14 +1105,67 @@ export class DirWatcher {
     for (const k of this.#byDir.get(this.#key(dir)) ?? []) this.#check(k, event);
   }
 
+  // Whether only globs want a file, itself or as the target of a link they list: one that appears
+  // or disappears is a change, an edit is not.
+  #presenceOnly(entry: Entry): boolean {
+    if (entry.own && entry.own !== "glob") return false;
+    for (const l of entry.links ?? []) {
+      if (this.#files.get(l)?.own !== "glob") return false;
+    }
+    return true;
+  }
+
+  #checkPresence(entry: Entry, next: Sig) {
+    const was = entry.sig !== null;
+    const is = next !== null;
+    // A link was pointed elsewhere, or is now where a file or nothing was, or the other way round.
+    const moved =
+      entry.linkSig !== undefined
+        ? statMoved(entry.linkSig, linkSigOf(entry.path))
+        : statMoved(entry.sig, next) || !is;
+    const links = Array.from(entry.links ?? [], (l) => this.#files.get(l)!);
+    entry.sig = next;
+    if (was !== is) {
+      entry.gone = was;
+      // A link is there while its target is, and so are the links on the way: so a look at them
+      // does not see this change again.
+      for (const link of links) {
+        link.sig = sigOf(link.path);
+        for (const h of link.hops ?? []) {
+          const hop = this.#files.get(h);
+          if (hop && hop !== entry) hop.sig = sigOf(hop.path);
+        }
+      }
+    }
+    if (moved) {
+      if (entry.linkSig !== undefined) entry.linkSig = linkSigOf(entry.path);
+      // The links through it follow it again, which may drop this entry.
+      for (const link of links) this.#follow(link);
+      if (entry.own && (entry.target !== undefined || isLink(entry.path))) this.#follow(entry);
+    }
+    if (was === is) return;
+    const wanted = entry.own ? [entry, ...links] : links;
+    this.#o.onChange(entry.shown, () => wanted.some((e) => this.#differs(e)));
+  }
+
   #check(k: string, event = true) {
     const entry = this.#files.get(k)!;
+    if (this.#presenceOnly(entry)) this.#checkPresence(entry, sigOf(entry.path));
+    else if (this.#update(k, entry, event)) this.#o.onChange(entry.shown);
+  }
+
+  // Take in what is on disk for a file whose edits count, and tell whether it changed. Without an
+  // event, a ctime that moved alone is left for one that may still come.
+  #update(k: string, entry: Entry, event: boolean): boolean {
     const next = sigOf(entry.path);
-    if (!changed(entry.sig, next, event)) {
+    // A link now, to where the file was moved or to a hard link of it: only the ctime tells.
+    const linked =
+      entry.linkSig === undefined && entry.sig?.ctimeNs !== next?.ctimeNs && isLink(entry.path);
+    if (!linked && !this.#moved(entry.sig, next, event)) {
       // A link stats as its target, so look at the link itself: it may point at another file
       // with the same stat (a hard link of it), or, its target deleted, be gone or pointed at
       // another missing file. Either way its old target must not stay.
-      if (entry.linkSig !== undefined && changed(entry.linkSig, linkSigOf(entry.path), false)) {
+      if (entry.linkSig !== undefined && statMoved(entry.linkSig, linkSigOf(entry.path))) {
         let moved = false;
         const follow = (link: Entry) => {
           const before = link.target;
@@ -723,9 +1180,9 @@ export class DirWatcher {
           const through = this.#files.get(l);
           if (through?.hops?.includes(k)) follow(through);
         }
-        if (moved) this.#o.onChange(entry.shown);
+        return moved;
       }
-      return;
+      return false;
     }
     if (entry.sig && !next) entry.gone = true;
     else if (next) entry.gone = false;
@@ -737,7 +1194,7 @@ export class DirWatcher {
     }
     // A link pointed somewhere else, or removed. Only a link: Windows gives other paths a second
     // spelling (8.3 names), which is the same file.
-    if (entry.own && (entry.target !== undefined || isLink(entry.path))) {
+    if (entry.own && entry.own !== "glob" && (entry.target !== undefined || isLink(entry.path))) {
       this.#follow(entry);
     }
     // A link in the middle of a chain: the links through it follow it again, also when it is
@@ -750,6 +1207,6 @@ export class DirWatcher {
         if (through && (link || (next && through.hops?.includes(k)))) this.#follow(through);
       }
     }
-    this.#o.onChange(entry.shown);
+    return true;
   }
 }

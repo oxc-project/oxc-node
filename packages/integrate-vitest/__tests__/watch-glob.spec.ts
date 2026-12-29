@@ -1,6 +1,11 @@
 import { describe, expect, test } from "vitest";
 
-import { expandBraces, makeMatcher } from "../../cli/src/watch/glob.js";
+import {
+  defaultGlobMatcher,
+  expandBraces,
+  globWatch,
+  makeMatcher,
+} from "../../cli/src/watch/glob.js";
 
 const CWD = "/proj";
 const dirs = new Set(["/proj/config", "/proj/src"]);
@@ -18,6 +23,131 @@ const matcher = (
     isDir: (p) => dirs.has(p),
     ...extra,
   });
+
+describe("globs the app reports", () => {
+  test("the default matcher: an include matches and no exclude does", () => {
+    const test = defaultGlobMatcher({
+      include: ["/p/routes/*.ts", "/p/api/**/*.ts"],
+      exclude: ["/p/**/*.test.ts", "/p/api/**/__tests__"],
+    });
+    expect(test.matches("/p/routes/a.ts")).toBe(true);
+    expect(test.matches("/p/api/v1/b.ts")).toBe(true);
+    expect(test.matches("/p/routes/a.test.ts")).toBe(false);
+    // A folder that an exclude names, with what is in it.
+    expect(test.matches("/p/api/__tests__/b.ts")).toBe(false);
+    expect(test.matches("/p/api/v1/__tests__/deep/b.ts")).toBe(false);
+    expect(test.matches("/p/routes/a.js")).toBe(false);
+    expect(test.matches("/p/routes/deep/a.ts")).toBe(false);
+    // It does not say which folders the walk enters.
+    expect("mayEnter" in test).toBe(false);
+  });
+
+  // The walk starts at the folder that all patterns share, above those that a pattern names.
+  test("without it, the walk enters a hidden folder and node_modules where a pattern names them", () => {
+    for (const platform of ["linux", "win32"] as const) {
+      const at = (p: string) => (platform === "win32" ? `C:${p.replaceAll("/", "\\")}` : p);
+      const drive = platform === "win32" ? "C:" : "";
+      const glob = {
+        roots: [{ base: at("/p") }],
+        include: [
+          `${drive}/p/.hid/\\[a\\]/*.ts`,
+          `${drive}/p/node_modules/pkg/**/*.ts`,
+          `${drive}/p/.git/*.ts`,
+          `${drive}/p/src/**/*.ts`,
+        ],
+      };
+      const watch = globWatch(glob, { matches: () => true }, matcher([]), platform);
+      for (const dir of [".hid", ".hid/[a]", "node_modules", "node_modules/pkg", "src", "src/a"]) {
+        expect(watch.prune(at(`/p/${dir}`)), dir).toBe(false);
+      }
+      for (const dir of [
+        ".git",
+        ".hidden",
+        ".hid/.b",
+        "node_modules/pkg/node_modules",
+        "src/node_modules",
+        "src/.hid",
+      ]) {
+        expect(watch.prune(at(`/p/${dir}`)), dir).toBe(true);
+      }
+    }
+  });
+
+  test("with the embedder's mayEnter, the walk enters what it says, but not .git or what --exclude covers", () => {
+    const glob = { roots: [{ base: "/proj/src" }], include: ["/proj/src/**/*.ts"] };
+    const asked: string[] = [];
+    const mayEnter = (dir: string) => {
+      asked.push(dir);
+      return !dir.endsWith("/no");
+    };
+    const watch = globWatch(
+      glob,
+      { matches: (file) => file.endsWith(".ts"), mayEnter },
+      matcher([], ["src/dist/**", "src/skip.ts"]),
+      "linux",
+    );
+    expect(watch.roots).toEqual([{ base: "/proj/src", depth: Infinity }]);
+    expect(watch.prune("/proj/src/node_modules")).toBe(false);
+    expect(watch.prune("/proj/src/.config")).toBe(false);
+    expect(watch.prune("/proj/src/no")).toBe(true);
+    expect(watch.prune("/proj/src/.git")).toBe(true);
+    expect(watch.prune("/proj/src/dist")).toBe(true);
+    expect(asked).toEqual(["/proj/src/node_modules", "/proj/src/.config", "/proj/src/no"]);
+    // `--exclude` holds for a file that the embedder's matcher accepts.
+    expect(watch.counts("/proj/src/skip.ts")).toBe(false);
+    expect(watch.counts("/proj/src/a.ts")).toBe(true);
+    expect(watch.counts("/proj/src/a.md")).toBe(false);
+  });
+
+  test("Windows: the embedder's matcher gets paths with /, and .git is skipped in any case", () => {
+    const seen: string[] = [];
+    const watch = globWatch(
+      { roots: [{ base: "C:\\proj", depth: 1 }], include: ["C:/proj/*.ts"] },
+      {
+        matches: (file) => (seen.push(file), true),
+        mayEnter: (dir) => (seen.push(dir), true),
+      },
+      { excludes: () => false, excludesDir: () => false },
+      "win32",
+    );
+    expect(watch.counts("C:\\proj\\a.ts")).toBe(true);
+    expect(watch.prune("C:\\proj\\sub")).toBe(false);
+    expect(watch.prune("C:\\proj\\.GIT")).toBe(true);
+    expect(seen).toEqual(["C:/proj/a.ts", "C:/proj/sub"]);
+  });
+
+  describe("without it, the walk skips", () => {
+    const pruneOf = (
+      dot: boolean,
+      excludes: Parameters<typeof globWatch>[2],
+      platform: NodeJS.Platform = "linux",
+    ) => {
+      const glob = { roots: [], include: [], dot };
+      const watch = globWatch(glob, { matches: () => true }, excludes, platform);
+      return (dir: string) => watch.prune(dir);
+    };
+
+    test("node_modules and .git, dot folders unless dot, and what --exclude covers", () => {
+      const prune = pruneOf(false, matcher([], ["dist/**"]));
+      expect(prune("/proj/src/node_modules")).toBe(true);
+      expect(prune("/proj/.git")).toBe(true);
+      expect(prune("/proj/src/.hidden")).toBe(true);
+      expect(prune("/proj/dist")).toBe(true);
+      expect(prune("/proj/src/routes")).toBe(false);
+      const dot = pruneOf(true, matcher([]));
+      expect(dot("/proj/src/.hidden")).toBe(false);
+      expect(dot("/proj/src/node_modules")).toBe(true);
+      expect(dot("/proj/.git")).toBe(true);
+    });
+
+    test("names in any case on Windows", () => {
+      const prune = pruneOf(false, { excludes: () => false, excludesDir: () => false }, "win32");
+      expect(prune("C:\\proj\\Node_Modules")).toBe(true);
+      expect(prune("C:\\proj\\.GIT")).toBe(true);
+      expect(prune("C:\\proj\\src")).toBe(false);
+    });
+  });
+});
 
 describe("makeMatcher", () => {
   test("* stays in one folder, ** crosses folders", () => {
@@ -120,6 +250,10 @@ describe("makeMatcher", () => {
     expect(m.classify("/proj/src/a.ts", "walk")).toBe("watch");
     expect(m.classify("/proj/node_modules/pkg/dist/x.js", "graph")).toBe("exclude");
     expect(m.classify("/proj/node_modules/pkg/src/x.js", "graph")).toBe("watch");
+    // `excludes` is that verdict, whatever the source.
+    expect(m.excludes("/proj/src/a.test.ts")).toBe(true);
+    expect(m.excludes("/proj/node_modules/pkg/dist/x.js")).toBe(true);
+    expect(m.excludes("/proj/src/a.ts")).toBe(false);
   });
 
   test("exclude wins over literals, even the entry", () => {
@@ -234,6 +368,15 @@ describe("makeMatcher", () => {
     ).toBe(true);
   });
 
+  // Without the memo this takes more than 10^10 steps.
+  test("pruneDir answers at once for an include with many `**`", () => {
+    const stars = "**/a*/".repeat(20);
+    const folders = "ab/".repeat(40);
+    expect(matcher([`${stars}x/*.ts`]).pruneDir(`/proj/${folders}node_modules`)).toBe(true);
+    const named = matcher([`${stars}node_modules/*.ts`]);
+    expect(named.pruneDir(`/proj/${folders}node_modules`)).toBe(false);
+  });
+
   test("pruneDir keeps a folder when an exclude spares some of its children", () => {
     const m = matcher(["**/*.ts"], ["dir/!(keep)"]);
     expect(m.pruneDir("/proj/dir")).toBe(false);
@@ -250,8 +393,54 @@ describe("makeMatcher", () => {
     expect(expandBraces("x{1..3}/{a,b}", false)).toEqual(["x{1..3}/a", "x{1..3}/b"]);
     expect(expandBraces("\\{a,b}", false)).toEqual(["\\{a,b}"]);
     expect(expandBraces("src\\{a,b}", true)).toEqual(["src\\a", "src\\b"]);
-    const many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
-    expect(expandBraces(many, false)).toEqual([many]);
+  });
+
+  // Without the limit the second one takes 2^40 steps.
+  test("a glob whose braces stand for too many patterns is an error", () => {
+    const groups = (n: number) => Array(n).fill("{a,b}").join("/");
+    expect(expandBraces(groups(12), false)).toHaveLength(4096);
+    expect(() => expandBraces(groups(40), false)).toThrow(/more than 4096 patterns/);
+    // Node.js would expand the groups of an exclude too, for the first file.
+    expect(() => matcher([`${groups(40)}/*.ts`])).toThrow(/more than 4096 patterns/);
+    expect(() => matcher([], [`${groups(40)}/*.ts`])).toThrow(/more than 4096 patterns/);
+  });
+
+  test("an include with many alternatives is walked from each of its fixed parts, once", () => {
+    const [langs, files] = ["{en,fr,de,es,it,nl,pt,ja,zh}", "{a,b,c,d,e,f,g,h}.json"];
+    const m = matcher([`{src/**,node_modules/**}/locales/${langs}/${files}`]);
+    expect(m.roots()).toEqual([
+      { base: "/proj/src", depth: Infinity },
+      { base: "/proj/node_modules", depth: Infinity },
+    ]);
+    expect(m.pruneDir("/proj/node_modules")).toBe(false);
+    expect(m.pruneDir("/proj/src/node_modules")).toBe(true);
+    expect(m.classify("/proj/src/a/b/c/d/e/locales/zh/h.json", "walk")).toBe("watch");
+    // The deepest of the patterns that share a fixed part.
+    expect(matcher(["src/{*.ts,*/*.ts,*.js}"]).roots()).toEqual([{ base: "/proj/src", depth: 2 }]);
+  });
+
+  test("an empty alternative does not turn a relative include into an absolute one", () => {
+    const langs = "{,en,fr,de,es,it,nl,pt,ja,zh}";
+    const files = "{common,home,auth,errors,settings,profile,cart,checkout}.json";
+    const m = matcher([`${langs}/**/${files}`]);
+    expect(m.roots()).toHaveLength(9);
+    expect(m.roots()[0]).toEqual({ base: "/proj/en", depth: Infinity });
+    // Node.js matches no file by the empty one, so there is nothing to walk for it.
+    expect(m.classify("/proj/a/home.json", "walk")).toBe("default-ignore");
+    expect(m.classify("/proj/en/a/home.json", "walk")).toBe("watch");
+    expect(matcher(["{,en}/*.json"]).roots()).toEqual([{ base: "/proj/en", depth: 1 }]);
+    const win = (include: string) =>
+      makeMatcher({ cwd: "C:\\proj", include: [include], exclude: [], platform: "win32" }).roots();
+    expect(win("{,en}/**/*.json")).toEqual([{ base: "C:\\proj\\en", depth: Infinity }]);
+    // An absolute include keeps it.
+    expect(matcher(["/{,data}/*.json"]).roots()).toEqual([
+      { base: "/", depth: 1 },
+      { base: "/data", depth: 1 },
+    ]);
+    // In the middle it is no folder of its own.
+    const middle = matcher(["**/{,x}/node_modules/*.js"]);
+    expect(middle.pruneDir("/proj/a/node_modules")).toBe(false);
+    expect(middle.classify("/proj/a/node_modules/x.js", "walk")).toBe("watch");
   });
 
   test("pruneDir with **/dist/**", () => {

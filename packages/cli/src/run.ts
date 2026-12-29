@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import { join } from "node:path";
@@ -56,7 +56,8 @@ export function exitLike(code: number | null, signal: NodeJS.Signals | null): ne
 }
 
 export interface SignalAck {
-  env: Record<string, string>;
+  /** For the app. `undefined` removes a variable oxnode itself got, which names another socket. */
+  env: { OXNODE_SIGNAL_ACK: string | undefined };
   onAck(cb: () => void): void;
   close(): void;
 }
@@ -68,7 +69,7 @@ export interface SignalAck {
 export function createSignalAck(): SignalAck {
   const callbacks: (() => void)[] = [];
   const none: SignalAck = {
-    env: {},
+    env: { OXNODE_SIGNAL_ACK: undefined },
     onAck: () => {},
     close: () => {},
   };
@@ -106,7 +107,11 @@ export function createSignalAck(): SignalAck {
   server.on("error", close);
   try {
     server.listen(path);
+    // Node.js creates it with the umask: 002, a common one, lets the group write to it, and
+    // a stray "I" makes oxnode keep a SIGINT from the app.
+    if (server.listening) chmodSync(path, 0o600);
   } catch {
+    close();
     return none;
   }
   server.unref();

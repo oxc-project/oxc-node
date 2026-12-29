@@ -1,7 +1,7 @@
 import { constants } from "node:os";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
-import { exitPlan, SignalGate, usesNodeWatch } from "../../cli/src/run.js";
+import { createSignalAck, exitPlan, SignalGate, usesNodeWatch } from "../../cli/src/run.js";
 
 const gate = (o: { nodeWatch?: boolean; platform?: NodeJS.Platform; terminal?: boolean } = {}) =>
   new SignalGate({
@@ -80,6 +80,19 @@ describe("SignalGate", () => {
   });
 });
 
+describe("createSignalAck", () => {
+  test("without a socket, the app does not get the one oxnode was given", () => {
+    // Too long for a socket path. Windows never has a socket.
+    vi.stubEnv("TMPDIR", `/tmp/${"x".repeat(100)}`);
+    try {
+      // The key has to be there, to override the one in `process.env`.
+      expect(Object.entries(createSignalAck().env)).toEqual([["OXNODE_SIGNAL_ACK", undefined]]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe("exitPlan", () => {
   test("an exit code passes through", () => {
     expect(exitPlan(0, null, "linux")).toEqual({ code: 0 });
@@ -145,6 +158,7 @@ describe("usesNodeWatch", () => {
     // A Node.js flag's value is not the entry: Node.js reads the --no-watch after it.
     [["--watch", "--title", "x", "--no-watch", "app.ts"], false],
     [["--watch", "-r", "./setup.js", "--no-watch", "app.ts"], false],
+    [["--watch", "--process-timeout", "30s", "--no-watch", "app.ts"], false],
     [["--watch-path", "src", "--no-watch", "app.ts"], false],
     [["--watch-preserve-output", "app.ts"], false],
     [["--watch-kill-signal", "SIGINT", "app.ts"], false],

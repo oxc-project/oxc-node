@@ -3,11 +3,13 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     env,
-    ffi::OsStr,
-    fs, io, iter, mem,
+    ffi::{OsStr, OsString},
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io, iter, mem,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -15,29 +17,33 @@ use std::{
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use oxc::{
-    allocator::{Allocator, CloneIn, TakeIn},
+    allocator::{Allocator, CloneIn, GetAllocator, TakeIn},
     ast::{
+        AstKind, CommentPlacement,
         ast::{
-            Argument, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
-            AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetRest,
-            AwaitExpression, BindingPattern, BindingRestElement, CallExpression, Class,
-            Declaration, Decorator, Directive, ExportDefaultDeclarationKind, Expression,
-            ForOfStatement, FunctionType, IdentifierReference, ImportDeclarationSpecifier,
-            ObjectProperty, ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement,
-            StringLiteral, TSExternalModuleDeclaration, TSGlobalDeclaration, TSModuleReference,
-            TSNamespaceDeclaration, TaggedTemplateExpression, TemplateLiteral, VariableDeclaration,
+            Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
+            AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
+            AssignmentTargetProperty, AssignmentTargetRest, AwaitExpression, BindingPattern,
+            BindingRestElement, CallExpression, Class, ClassElement, Declaration, Decorator,
+            Directive, ExportDefaultDeclarationKind, Expression, ForOfStatement, FormalParameter,
+            FunctionType, IdentifierName, IdentifierReference, ImportDeclarationSpecifier,
+            JSXElement, JSXFragment, ObjectProperty, ObjectPropertyKind, Program,
+            PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget, Statement, StringLiteral,
+            TSModuleReference, TSTypeQuery, TaggedTemplateExpression, TemplateLiteral,
+            ThisExpression, VariableDeclaration,
         },
-        builder::AstBuilder,
+        builder::{AstBuild, AstBuilder},
     },
     ast_visit::{Visit, VisitMut, walk, walk_mut},
-    codegen::{Codegen, CodegenOptions, CodegenReturn},
+    codegen::{Codegen, CodegenOptions, CodegenReturn, CommentOptions},
     diagnostics::{
         Diagnostics, GraphicalReportHandler, GraphicalTheme, NamedSource, OxcDiagnostic,
     },
-    parser::{Parser, ParserReturn},
+    parser::{ParseOptions, Parser, ParserReturn},
     semantic::{Scoping, SemanticBuilder, SymbolId},
     span::{SPAN, SourceType, Span},
-    syntax::{module_record::ModuleRecord, scope::ScopeFlags},
+    str::Ident,
+    syntax::{module_record::ModuleRecord, node::NodeId, reference::Reference, scope::ScopeFlags},
     transformer::{
         ClassPropertiesOptions, CompilerAssumptions, DecoratorOptions, ES2022Options,
         ES2026Options, EnvOptions, HelperLoaderOptions, JsxOptions, JsxRuntime, Module,
@@ -53,6 +59,7 @@ use oxc_resolver::{
 };
 use oxc_sourcemap::{SourceMap, Token};
 use phf::Set;
+use rustc_hash::FxHashMap;
 
 #[cfg(all(
     not(target_arch = "x86"),
@@ -64,6 +71,9 @@ use phf::Set;
 ))]
 #[global_allocator]
 static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
+/// `import.meta.glob` expansion, a pass of [`transform_program`].
+mod import_glob;
 
 const BUILTIN_MODULES: Set<&str> = phf::phf_set! {
     "_http_agent",
@@ -141,9 +151,9 @@ const BUILTIN_MODULES: Set<&str> = phf::phf_set! {
 /// * [`TsconfigDiscovery::Manual`] pins one config for the loader context. It is
 ///   also the only mode that [`Resolver::resolve`] consults, because that API
 ///   goes through `manual_tsconfig()` internally.
-/// * [`TsconfigDiscovery::Auto`] resolves a config per file, and [`Resolver::resolve`]
-///   ignores it entirely. Only [`Resolver::find_tsconfig`] sees it, so under `Auto`
-///   the config is looked up here and handed to `resolve_with_context`.
+/// * [`TsconfigDiscovery::AutoStrict`] resolves a config per file, and
+///   [`Resolver::resolve`] ignores it entirely. Only [`Resolver::find_tsconfig`]
+///   sees it, so the config is looked up here and handed to `resolve_with_context`.
 enum TsconfigSource {
     /// An explicit config requested through [`set_tsconfig_path`],
     /// `TS_NODE_PROJECT` or `OXC_TSCONFIG_PATH`. The exact same config applies
@@ -164,18 +174,30 @@ enum TsconfigSource {
     Auto,
 }
 
-/// Extensions that TypeScript only treats as program inputs when `allowJs` is on.
+/// Extensions that TypeScript only treats as program inputs when `allowJs` is on, and that a
+/// specifier may name a TypeScript file with: the aliases of [`source_order`].
 const JS_EXTENSIONS: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
 
-/// The outcome of [`TsconfigSource::walk_nearest`].
+/// The outcome of [`TsconfigSource::nearest_in`].
 enum Nearest {
     /// A usable config answers for the tree.
     Found(Arc<TsConfig>),
-    /// No ancestor has a `tsconfig.json`.
+    /// The directory has no `tsconfig.json` that can be read; its parent is next.
     NotFound,
     /// The nearest config exists but does not parse; never memoized, so a
     /// corrected config is retried on the next resolution.
     Unusable,
+}
+
+/// Where the walk up of [`TsconfigSource::warn_skipped_unreadable`] ends.
+#[derive(Clone, PartialEq, Eq)]
+enum ScanEnd {
+    /// Below this directory, whose config the lookup returned or failed on.
+    Below(PathBuf),
+    /// At the first config that can be read.
+    FirstReadable,
+    /// At the root of the file system.
+    Root,
 }
 
 impl TsconfigSource {
@@ -320,7 +342,26 @@ impl TsconfigSource {
             Self::warn_skipped_unreadable(resolver, original, &found);
         }
         match found {
-            Ok(tsconfig) => tsconfig,
+            Ok(Some(tsconfig)) => {
+                // oxc_resolver 11.25 loads a config whose `extends` or `references` target did
+                // not load and reports it as a diagnostic; before it failed the whole load.
+                // Either way one bad target is no config at all, as the comment above says.
+                if let Some(diagnostic) = tsconfig.diagnostics().first() {
+                    warn_once(format!(
+                        "{}; ignoring it",
+                        describe_tsconfig_error(&diagnostic.error)
+                    ));
+                    return None;
+                }
+                Some(tsconfig)
+            }
+            Ok(None) => {
+                // Nothing claims the file, so the strict walk read past every config
+                // without selecting one. 11.24 failed the whole load when a config it
+                // walked named a target that did not load; report those as it did.
+                Self::warn_unowned_diagnostics(resolver, original);
+                None
+            }
             Err(err) => {
                 tracing::debug!(path = ?path, error = ?err, "failed to discover tsconfig");
                 // Ignoring a broken config is what keeps one bad ancestor from failing
@@ -342,18 +383,17 @@ impl TsconfigSource {
     /// does not say which ancestor referenced it, so then the scan stops at the
     /// first config it can read, which may report fewer than were skipped but
     /// never one the walk did not reach. The outcome depends on the file, as
-    /// ownership does. A successful lookup is cached by the resolver, which
-    /// then never walks that chain again, so such a file is scanned once; a
-    /// failed one is retried, so it is scanned again each time.
+    /// ownership does.
+    ///
+    /// Everything above a directory is the same for every file below it, so a
+    /// scan stops at the first directory that an earlier one with the same end
+    /// went through. The resolver likewise keeps, for as long as this context
+    /// lives, that a directory has no config it can read (issue #1014).
     fn warn_skipped_unreadable(
         resolver: &Resolver,
         path: &Path,
         found: &std::result::Result<Option<Arc<TsConfig>>, ResolveError>,
     ) {
-        static SCANNED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
-        if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
-            return;
-        }
         let Some(directory) = path.parent() else {
             return;
         };
@@ -362,19 +402,51 @@ impl TsconfigSource {
             Err(ResolveError::TsconfigLoadFailed { path, .. }) => path.parent(),
             Ok(None) | Err(_) => None,
         };
-        // Only a stop in the ancestor chain is one the walk can have reached.
-        let stop = stop.filter(|stop| directory.starts_with(stop));
-        if found.is_ok()
-            && !SCANNED.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf())
+        // Each import asks for the config of the file that it is in, so almost every call is for
+        // a directory that is done. That is found by the text of the paths, which is much faster
+        // to hash and to compare than their components.
+        let stop_text = stop.map(Path::as_os_str);
+        let context = loader_context();
+        if stop_text == Some(directory.as_os_str())
+            || context
+                .scanned_unreadable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(directory.as_os_str())
+                .is_some_and(|ends| {
+                    ends.iter().any(|end| match end {
+                        ScanEnd::Below(stop) => stop_text == Some(stop.as_os_str()),
+                        ScanEnd::FirstReadable => false,
+                        ScanEnd::Root => stop_text.is_none(),
+                    })
+                })
         {
             return;
         }
-        // A config found through a reference leaves no stop in the chain, and
-        // then only the first config the scan can use is certainly reached.
-        let conservative = stop.is_none() && matches!(found, Ok(Some(_)));
+        if !path.is_absolute() || path.components().any(|c| c.as_os_str() == "node_modules") {
+            return;
+        }
+        let end = match stop {
+            // Only a stop in the ancestor chain is one the walk can have reached.
+            Some(stop) if directory.starts_with(stop) => ScanEnd::Below(stop.to_path_buf()),
+            // A config found through a reference leaves no stop in the chain, and
+            // then only the first config the scan can use is certainly reached.
+            _ if matches!(found, Ok(Some(_))) => ScanEnd::FirstReadable,
+            _ => ScanEnd::Root,
+        };
         for dir in directory.ancestors() {
-            if Some(dir) == stop {
+            if matches!(&end, ScanEnd::Below(stop) if dir == stop) {
                 return;
+            }
+            {
+                let mut scanned =
+                    context.scanned_unreadable.lock().unwrap_or_else(PoisonError::into_inner);
+                let ends = scanned.entry(dir.as_os_str().to_owned()).or_default();
+                if ends.contains(&end) {
+                    return;
+                }
+                ends.reserve_exact(1);
+                ends.push(end.clone());
             }
             let candidate = dir.join("tsconfig.json");
             if !is_tsconfig_file(&candidate) {
@@ -385,8 +457,57 @@ impl TsconfigSource {
             // file, or the walk would have stopped there instead.
             match resolver.resolve_tsconfig(&candidate) {
                 Err(err) if is_io_failure(&err) => warn_unreadable(&err),
-                Ok(_) if !conservative => {}
+                Ok(_) if end != ScanEnd::FirstReadable => {}
                 _ => return,
+            }
+        }
+    }
+
+    /// Report, the way the error arm below does, the first problem of an ancestor
+    /// `tsconfig.json` the strict walk read past because none of them claims `path`:
+    /// a target its `extends` or `references` names that did not load. 11.25 keeps
+    /// those in `TsConfig::diagnostics` instead of failing the load, and the walk
+    /// drops the configs it did not select with them. `find_tsconfig` walks nothing
+    /// inside `node_modules`, so a dependency's own configs are never reported (issue #957).
+    ///
+    /// The problem that a directory leads to is the same for every file below it, so this
+    /// stops at the first directory that an earlier call went through (issue #1014).
+    fn warn_unowned_diagnostics(resolver: &Resolver, path: &Path) {
+        if path.components().any(|c| c.as_os_str() == "node_modules") {
+            return;
+        }
+        let context = loader_context();
+        for dir in path.ancestors().skip(1) {
+            if !context
+                .scanned_unowned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(dir.as_os_str().to_owned())
+            {
+                return;
+            }
+            let candidate = dir.join("tsconfig.json");
+            if !is_tsconfig_file(&candidate) {
+                continue;
+            }
+            match resolver.resolve_tsconfig(&candidate) {
+                // The strict walk skips an unreadable config and keeps walking, and
+                // `warn_skipped_unreadable` has reported it already.
+                Err(err) if is_io_failure(&err) => continue,
+                // A config that fails to load ended the 11.24 walk here too.
+                Err(err) => {
+                    warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
+                    return;
+                }
+                Ok(tsconfig) => {
+                    if let Some(diagnostic) = tsconfig.diagnostics().first() {
+                        warn_once(format!(
+                            "{}; ignoring it",
+                            describe_tsconfig_error(&diagnostic.error)
+                        ));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -410,7 +531,7 @@ impl TsconfigSource {
     /// ownership) nor for specifiers that name a concrete target
     /// ([`is_bare_specifier`], see [`Self::for_importer`]).
     ///
-    /// The outcome is memoized per importer directory in the loader context;
+    /// The outcome is memoized per walked directory in the loader context;
     /// `resolve_tsconfig` parses, builds and caches the config, so repeated
     /// imports from the same tree cost one parse and one walk. A broken config
     /// is handled exactly as [`Self::discover`] handles it, through
@@ -427,59 +548,68 @@ impl TsconfigSource {
         if path.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
         }
-        // The walk depends only on the directory's ancestor chain (`skip(1)`
-        // drops the file name), so one entry covers every importer in it.
-        let directory = path.parent()?;
         let context = loader_context();
-        if let Some(cached) =
-            context.nearest_tsconfig.lock().unwrap_or_else(PoisonError::into_inner).get(directory)
-        {
-            return cached.clone();
+        let mut walked = Vec::new();
+        let mut outcome = None;
+        // The outcome depends only on the directory's ancestor chain (`skip(1)`
+        // drops the file name), so every directory the walk goes through shares
+        // it, and a walk ends at the first one that an earlier walk settled.
+        for directory in path.ancestors().skip(1) {
+            let settled = context
+                .nearest_tsconfig
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(directory)
+                .cloned();
+            if let Some(settled) = settled {
+                outcome = settled;
+                break;
+            }
+            walked.push(directory);
+            match Self::nearest_in(resolver, directory) {
+                Nearest::Found(tsconfig) => {
+                    outcome = Some(tsconfig);
+                    break;
+                }
+                Nearest::NotFound => {}
+                Nearest::Unusable => return None,
+            }
         }
-        let found = Self::walk_nearest(resolver, path);
-        if let Nearest::Unusable = found {
-            return None;
-        }
-        let outcome = match found {
-            Nearest::Found(tsconfig) => Some(tsconfig),
-            Nearest::NotFound | Nearest::Unusable => None,
-        };
         context
             .nearest_tsconfig
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(directory.to_path_buf(), outcome.clone());
+            .extend(walked.into_iter().map(|directory| (directory.to_path_buf(), outcome.clone())));
         outcome
     }
 
-    /// The ancestor walk behind [`Self::nearest`], before memoization.
-    fn walk_nearest(resolver: &Resolver, path: &Path) -> Nearest {
-        for candidate in path.ancestors().skip(1).map(|dir| dir.join("tsconfig.json")) {
-            if !is_tsconfig_file(&candidate) {
-                continue;
+    /// One step of the walk of [`Self::nearest`]: the config in `directory` itself.
+    fn nearest_in(resolver: &Resolver, directory: &Path) -> Nearest {
+        let candidate = directory.join("tsconfig.json");
+        if !is_tsconfig_file(&candidate) {
+            return Nearest::NotFound;
+        }
+        match resolver.resolve_tsconfig(&candidate) {
+            Ok(tsconfig) => Nearest::Found(tsconfig),
+            // `find_tsconfig_auto` skips a tsconfig that fails with an I/O
+            // error and keeps walking; do the same here.
+            Err(err) if is_io_failure(&err) => {
+                tracing::debug!(
+                    path = ?candidate,
+                    error = ?err,
+                    "nearest tsconfig.json is unreadable; walking on"
+                );
+                warn_unreadable(&err);
+                Nearest::NotFound
             }
-            match resolver.resolve_tsconfig(&candidate) {
-                Ok(tsconfig) => return Nearest::Found(tsconfig),
-                // `find_tsconfig_auto` skips a tsconfig that fails with an I/O
-                // error and keeps walking; do the same here.
-                Err(err) if is_io_failure(&err) => {
-                    tracing::debug!(
-                        path = ?path,
-                        error = ?err,
-                        "nearest tsconfig.json is unreadable; walking on"
-                    );
-                    warn_unreadable(&err);
-                }
-                Err(err) => {
-                    tracing::debug!(path = ?path, error = ?err, "nearest tsconfig.json is not usable");
-                    // Worded as `discover` words it, so a config both reject is
-                    // reported once.
-                    warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
-                    return Nearest::Unusable;
-                }
+            Err(err) => {
+                tracing::debug!(path = ?candidate, error = ?err, "nearest tsconfig.json is not usable");
+                // Worded as `discover` words it, so a config both reject is
+                // reported once.
+                warn_once(format!("{}; ignoring it", describe_tsconfig_error(&err)));
+                Nearest::Unusable
             }
         }
-        Nearest::NotFound
     }
 }
 
@@ -528,21 +658,23 @@ fn is_bare_specifier(specifier: &str) -> bool {
     if specifier.starts_with('\\') {
         return false;
     }
-    // A URI scheme or drive prefix is an ASCII letter, then any of
-    // letters/digits/`+`/`-`/`.`, then a colon (RFC 3986). Looking the colon
-    // up first keeps a bare name — which never contains one — to a single
-    // memchr-backed scan; the per-byte validation runs only when a colon
-    // exists at all.
-    match memchr::memchr(b':', specifier.as_bytes()) {
-        None | Some(0) => true,
-        Some(end) => {
-            let bytes = specifier.as_bytes();
-            !(bytes[0].is_ascii_alphabetic()
-                && bytes[1..end]
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
-        }
-    }
+    scheme_len(specifier).is_none()
+}
+
+/// The length of the URI scheme or drive prefix that `text` starts with, without its
+/// colon: an ASCII letter, then any of letters/digits/`+`/`-`/`.`, then a colon
+/// (RFC 3986). Looking the colon up first keeps a bare name — which never contains one —
+/// to a single memchr-backed scan; the per-byte validation runs only when a colon exists
+/// at all.
+fn scheme_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let end = memchr::memchr(b':', bytes)?;
+    (end > 0
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..end]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+    .then_some(end)
 }
 
 /// The path to look a `tsconfig.json` up by, made absolute against `cwd`.
@@ -561,8 +693,22 @@ fn tsconfig_lookup_path<'a>(cwd: &Path, path: &'a Path) -> Cow<'a, Path> {
     if path.is_absolute() { Cow::Borrowed(path) } else { Cow::Owned(cwd.join(path)) }
 }
 
+/// The working directory of a transformer as an absolute path: tsconfig discovery and
+/// `import.meta.glob` read the file system from it. WASI has no working directory to
+/// resolve a relative one against, so there it stays as it is.
+fn absolute_cwd(cwd: String) -> String {
+    if cfg!(target_family = "wasm") {
+        return cwd;
+    }
+    // `path.resolve("")` is the working directory too.
+    match std::path::absolute(if cwd.is_empty() { "." } else { &cwd }) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => cwd,
+    }
+}
+
 /// Whether a watch parent asked for the files Node.js does not report itself
-/// (issue #450). `register.mjs` turns it on under `WATCH_REPORT_DEPENDENCIES`;
+/// (issue #450). `loader.mjs` turns it on under `WATCH_REPORT_DEPENDENCIES`;
 /// while it is off, recording costs one relaxed load per tsconfig read and
 /// per failed resolve.
 static WATCH_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -610,6 +756,100 @@ pub fn take_watch_dependencies() -> Vec<String> {
     mem::take(&mut WATCH_QUEUE.lock().unwrap_or_else(PoisonError::into_inner).1)
 }
 
+/// A folder the watcher walks for one [`WatchGlob`].
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchGlobRoot {
+    /// An absolute path with `/`.
+    pub base: String,
+    /// Levels below `base` to walk: 1 for the files in it, absent for no limit.
+    pub depth: Option<u32>,
+}
+
+/// An `import.meta.glob` call the transform expanded, as `@oxc-node/core/watch-report`
+/// sends it to the watcher in a `watch:glob` report.
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchGlob {
+    /// The folder that the positive patterns share, and each link below it that leads back to
+    /// a folder it is in and that a pattern names: a walk enters no such link by itself.
+    pub roots: Vec<WatchGlobRoot>,
+    /// The positive patterns: absolute, with `/`, and the literal folder escaped.
+    pub include: Vec<String>,
+    /// The negative patterns, absolute too and without their `!`. One that matches a folder
+    /// excludes everything in it.
+    pub exclude: Option<Vec<String>>,
+    /// `exhaustive`: names that start with `.` and `node_modules` count too.
+    pub dot: Option<bool>,
+    /// `caseSensitive: false`.
+    pub nocase: Option<bool>,
+    /// The files the call listed, the importer included.
+    pub files: Option<Vec<String>>,
+}
+
+/// The globs expanded since the last [`take_watch_globs`]. One list for every thread,
+/// as [`WATCH_QUEUE`] is.
+static WATCH_GLOBS: LazyLock<Mutex<Vec<WatchGlob>>> = LazyLock::new(Default::default);
+
+/// Queue what a transform expanded for the watch parent, while recording is on.
+fn report_watch_globs(globs: Vec<WatchGlob>) {
+    if !watching() || globs.is_empty() {
+        return;
+    }
+    WATCH_GLOBS.lock().unwrap_or_else(PoisonError::into_inner).extend(globs);
+}
+
+/// The `import.meta.glob` calls expanded since the last call, one entry for each call
+/// with a positive pattern. Always empty while recording is off.
+#[cfg_attr(feature = "napi", napi)]
+pub fn take_watch_globs() -> Vec<WatchGlob> {
+    if !watching() {
+        return Vec::new();
+    }
+    mem::take(&mut *WATCH_GLOBS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Whether a file counts for one `watch:glob` entry, and which folders its walk enters, by
+/// the rules the transform listed its files with. For the `globMatcher` of `runWatch`.
+#[cfg_attr(feature = "napi", napi)]
+pub struct GlobMatcher {
+    set: import_glob::GlobSet,
+}
+
+#[cfg_attr(feature = "napi", napi)]
+impl GlobMatcher {
+    /// `include`, `exclude`, `dot` and `nocase` of a [`WatchGlob`].
+    #[cfg_attr(feature = "napi", napi(constructor))]
+    pub fn new(
+        include: Vec<String>,
+        exclude: Option<Vec<String>>,
+        dot: Option<bool>,
+        nocase: Option<bool>,
+    ) -> Self {
+        Self {
+            set: import_glob::GlobSet::from_patterns(
+                &include,
+                &exclude.unwrap_or_default(),
+                dot.unwrap_or(false),
+                nocase.unwrap_or(false),
+            ),
+        }
+    }
+
+    /// Whether `file`, an absolute path with `/`, counts.
+    #[cfg_attr(feature = "napi", napi)]
+    pub fn matches(&self, file: String) -> bool {
+        self.set.is_match(&file)
+    }
+
+    /// Whether the walk enters the folder `dir`, an absolute path with `/`, as the
+    /// transform's walk does: a file below it may count.
+    #[cfg_attr(feature = "napi", napi)]
+    pub fn may_enter(&self, dir: String) -> bool {
+        self.set.enters(&dir)
+    }
+}
+
 /// The paths a failed resolve looked for that are worth watching, sorted
 /// (the resolver's set is unordered) and capped. The resolver also lists a
 /// `package.json` in every ancestor up to the root and the `node_modules`
@@ -639,25 +879,44 @@ fn watch_candidates<'a>(missing: impl IntoIterator<Item = &'a PathBuf>) -> Vec<&
 /// only files that exist, so a failed read is a file some config names, and
 /// creating it must restart too. A unit test pins that; recheck it on each
 /// resolver upgrade.
-struct WatchFs(FileSystemOs);
+struct WatchFs {
+    os: FileSystemOs,
+    /// Whether a file that this process cannot load is missing, for
+    /// [`resolver_for_conditions`].
+    only_code: bool,
+}
+
+impl WatchFs {
+    /// Fails for a file that counts as missing.
+    fn check(&self, path: &Path, metadata: FileMetadata) -> io::Result<FileMetadata> {
+        // Its real path, as a linked workspace package is not a dependency.
+        if self.only_code
+            && metadata.is_file()
+            && !can_load(&self.canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(metadata)
+    }
+}
 
 impl FileSystem for WatchFs {
     #[cfg(not(feature = "yarn_pnp"))]
     fn new() -> Self {
-        Self(<FileSystemOs as FileSystem>::new())
+        Self { os: <FileSystemOs as FileSystem>::new(), only_code: false }
     }
 
     #[cfg(feature = "yarn_pnp")]
     fn new(yarn_pnp: bool) -> Self {
-        Self(<FileSystemOs as FileSystem>::new(yarn_pnp))
+        Self { os: <FileSystemOs as FileSystem>::new(yarn_pnp), only_code: false }
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        FileSystem::read(&self.0, path)
+        FileSystem::read(&self.os, path)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        let text = FileSystem::read_to_string(&self.0, path);
+        let text = FileSystem::read_to_string(&self.os, path);
         // Belt and braces: should a later resolver read package.json as text,
         // the one in every ancestor directory must still not be reported.
         if path.file_name() != Some(OsStr::new("package.json")) {
@@ -674,19 +933,19 @@ impl FileSystem for WatchFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        FileSystem::metadata(&self.0, path)
+        self.check(path, FileSystem::metadata(&self.os, path)?)
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        FileSystem::symlink_metadata(&self.0, path)
+        self.check(path, FileSystem::symlink_metadata(&self.os, path)?)
     }
 
     fn read_link(&self, path: &Path) -> std::result::Result<PathBuf, ResolveError> {
-        FileSystem::read_link(&self.0, path)
+        FileSystem::read_link(&self.os, path)
     }
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        FileSystem::canonicalize(&self.0, path)
+        FileSystem::canonicalize(&self.os, path)
     }
 }
 
@@ -705,33 +964,98 @@ struct LoaderContext {
     /// resolver caches. Keeping them here prevents one Worker's first resolution
     /// from choosing the tsconfig for other workers.
     condition_resolvers: Mutex<Vec<ConditionResolver>>,
-    /// Memoize ancestor walks per importer directory, like the resolver's own
+    /// The base resolver, for which only files that this process can load exist.
+    code_resolver: OnceLock<Resolver>,
+    /// Memoize ancestor walks per walked directory, like the resolver's own
     /// discovery cache. Invalid configs are not cached, so a corrected file is read
     /// again; a newly created config stays invisible for this context's lifetime.
     nearest_tsconfig: Mutex<HashMap<PathBuf, Option<Arc<TsConfig>>>>,
+    /// What [`package_file_format`] found for the `.js` files of each directory.
+    package_formats: DirectoryMap<PackageFormat>,
+    /// The directories that [`TsconfigSource::warn_skipped_unreadable`] went through,
+    /// each with where the scans end.
+    scanned_unreadable: Mutex<HashMap<OsString, Vec<ScanEnd>>>,
+    /// What [`declared_format`] found for each directory of the project.
+    declared_formats: DirectoryMap<Option<&'static str>>,
+    /// The directories that [`TsconfigSource::warn_unowned_diagnostics`] went through.
+    scanned_unowned: Mutex<HashSet<OsString>>,
     /// Whether this environment's Node.js cannot `require()` an ES module a file
     /// compiled to CommonJS may import: too old, or `--no-require-module`, which a
     /// Worker can set apart from its parent. Off by default, so an embedder compiles.
     keeps_es_modules: AtomicBool,
+    /// Whether this environment's `require()` loads an ES module. Off by default.
+    requires_es_modules: AtomicBool,
+    /// [`set_import_glob`]'s override of `OXC_IMPORT_GLOB`, which decides while this is
+    /// `None`. Off by default: it is not Node.js syntax, and a script may test for it.
+    import_glob: Mutex<Option<bool>>,
+    /// Whether the maps that the loader adds to its code carry the source of the file, by
+    /// [`settle_maps_with_source`]. Unset for an embedder without a JavaScript invocation.
+    maps_with_source: OnceLock<bool>,
 }
 
 thread_local! {
     static LOADER_CONTEXT: RefCell<Arc<LoaderContext>> =
         RefCell::new(Arc::new(LoaderContext::default()));
-    static LOADER_ENVIRONMENT: RefCell<Option<LoaderEnvironment>> = const { RefCell::new(None) };
+    static LOADER_ENVIRONMENT: RefCell<Option<EnvironmentSource>> = const { RefCell::new(None) };
+}
+
+/// A value for each directory. The bytes of the path are the key, because the hash of a [`Path`]
+/// is slow, and each resolve looks a directory up.
+struct DirectoryMap<T>(Mutex<FxHashMap<Box<[u8]>, T>>);
+
+impl<T> Default for DirectoryMap<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Copy> DirectoryMap<T> {
+    /// The value for the directory of `file`.
+    fn get(&self, file: &Path) -> Option<T> {
+        self.lock().get(directory_bytes(file)?).copied()
+    }
+
+    fn insert(&self, file: &Path, value: T) {
+        if let Some(directory) = directory_bytes(file) {
+            self.lock().insert(directory.into(), value);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FxHashMap<Box<[u8]>, T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The path of `file` up to its last separator.
+fn directory_bytes(file: &Path) -> Option<&[u8]> {
+    let bytes = file.as_os_str().as_encoded_bytes();
+    let is_separator = |byte: &u8| *byte == b'/' || cfg!(windows) && *byte == b'\\';
+    bytes.iter().rposition(is_separator).map(|separator| &bytes[..separator])
 }
 
 fn loader_context() -> Arc<LoaderContext> {
     LOADER_CONTEXT.with(|context| Arc::clone(&context.borrow()))
 }
 
+/// The environment of an invocation from JavaScript.
+#[derive(Clone)]
+enum EnvironmentSource {
+    Copy(LoaderEnvironment),
+    /// Read when asked, which is rare: a copy takes a quarter of the time of a resolve. The
+    /// function calls [`LoaderEnvironment::read`]: a direct call would make the Rust tests link
+    /// the Node-API.
+    Process(Env, fn(&Env) -> Option<LoaderEnvironment>),
+}
+
 /// Owned values from the calling JavaScript environment. A Worker's `process.env`
 /// can differ from the native process environment, even when a variable is absent.
 /// Keep this per invocation: configuration stays mutable until its existing deadline.
+#[derive(Clone)]
 struct LoaderEnvironment {
     ts_node_project: Option<String>,
     oxc_tsconfig_path: Option<String>,
     oxc_transform_all: Option<String>,
+    oxc_import_glob: Option<String>,
 }
 
 impl LoaderEnvironment {
@@ -748,6 +1072,7 @@ impl LoaderEnvironment {
             ts_node_project: process_env.get_named_property("TS_NODE_PROJECT")?,
             oxc_tsconfig_path: process_env.get_named_property("OXC_TSCONFIG_PATH")?,
             oxc_transform_all: process_env.get_named_property("OXC_TRANSFORM_ALL")?,
+            oxc_import_glob: process_env.get_named_property("OXC_IMPORT_GLOB")?,
         }))
     }
 
@@ -756,17 +1081,29 @@ impl LoaderEnvironment {
             "TS_NODE_PROJECT" => self.ts_node_project.clone(),
             "OXC_TSCONFIG_PATH" => self.oxc_tsconfig_path.clone(),
             "OXC_TRANSFORM_ALL" => self.oxc_transform_all.clone(),
+            "OXC_IMPORT_GLOB" => self.oxc_import_glob.clone(),
             _ => None,
         }
     }
 }
 
-struct LoaderEnvironmentGuard(Option<LoaderEnvironment>);
+struct LoaderEnvironmentGuard(Option<EnvironmentSource>);
 
 impl LoaderEnvironmentGuard {
     fn from_env(env: &Env) -> Result<Self> {
-        let environment = LoaderEnvironment::read(env)?;
-        Ok(Self(LOADER_ENVIRONMENT.with(|current| current.replace(environment))))
+        // The first resolve or transform settles all but `OXC_IMPORT_GLOB`. It reads them while
+        // it holds locks, when no getter of a replaced `process.env` can call the loader.
+        let settled = loader_context().resolver_and_tsconfig.get().is_some();
+        Ok(Self::install(if settled {
+            Some(EnvironmentSource::Process(*env, |env| LoaderEnvironment::read(env).ok()?))
+        } else {
+            LoaderEnvironment::read(env)?.map(EnvironmentSource::Copy)
+        }))
+    }
+
+    /// The environment of an earlier invocation, for work that runs on another thread.
+    fn install(environment: Option<EnvironmentSource>) -> Self {
+        Self(LOADER_ENVIRONMENT.with(|current| current.replace(environment)))
     }
 }
 
@@ -780,17 +1117,29 @@ impl Drop for LoaderEnvironmentGuard {
 
 /// Rust embedders without a JavaScript invocation retain the native environment.
 fn loader_env(name: &str) -> Option<String> {
-    LOADER_ENVIRONMENT.with(|current| match current.borrow().as_ref() {
+    match loader_environment() {
         Some(environment) => environment.var(name),
         None => env::var(name).ok(),
-    })
+    }
+}
+
+fn loader_environment() -> Option<LoaderEnvironment> {
+    // Not borrowed while it reads, because a getter of `process.env` can call the loader.
+    match LOADER_ENVIRONMENT.with(|current| current.borrow().clone())? {
+        EnvironmentSource::Copy(environment) => Some(environment),
+        EnvironmentSource::Process(env, read) => read(&env),
+    }
 }
 
 /// A caller's loader context, captured before submitting work to another thread.
 /// Obtain this from [`OxcTransformer::capture_context`]. Clones share the caller's
 /// frozen configuration and resolver caches. This API does not require `napi`.
 #[derive(Clone)]
-pub struct CapturedLoaderContext(Arc<LoaderContext>);
+pub struct CapturedLoaderContext {
+    context: Arc<LoaderContext>,
+    /// The caller's `process.env`: `OXC_IMPORT_GLOB` is read when the file is transformed.
+    environment: Option<LoaderEnvironment>,
+}
 
 impl CapturedLoaderContext {
     /// Run synchronous work with this context, then restore the executing thread's
@@ -799,7 +1148,9 @@ impl CapturedLoaderContext {
     /// The context applies only while the closure runs. Returning a future does
     /// not carry the context into that future's later execution.
     pub fn with<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _context = LoaderContextGuard::enter(Arc::clone(&self.0));
+        let _environment =
+            LoaderEnvironmentGuard::install(self.environment.clone().map(EnvironmentSource::Copy));
+        let _context = LoaderContextGuard::enter(Arc::clone(&self.context));
         run()
     }
 }
@@ -962,6 +1313,8 @@ pub fn freeze_tsconfig(cwd: String) -> FrozenTsconfig {
 /// config or emit diagnostics; it prevents later changes to the selected config.
 pub fn freeze_tsconfig_js(env: Env, cwd: String) -> Result<FrozenTsconfig> {
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    // The thread of the asynchronous loader is a worker, which follows this one.
+    settle_maps_with_source(&env);
     Ok(freeze_tsconfig(cwd))
 }
 
@@ -1048,7 +1401,7 @@ pub fn get_transform_deps() -> Option<String> {
 }
 
 /// Whether the mode in effect transforms a `node_modules` file at `path`, for
-/// the `pirates` matcher in `register.mjs`. Asking the binding keeps
+/// the `pirates` matcher in `loader.mjs`. Asking the binding keeps
 /// `OXC_TRANSFORM_ALL`'s grammar and the TypeScript-family extensions in one
 /// place, and — unlike a mode snapshotted at module evaluation — honours a
 /// `setTransformDeps` call made after `@oxc-node/core/register` loaded.
@@ -1102,6 +1455,34 @@ pub fn freeze_transform_deps_js(env: Env) -> Result<String> {
     Ok(freeze_transform_deps())
 }
 
+/// Turn the expansion of `import.meta.glob` calls on or off for this thread, whatever
+/// `OXC_IMPORT_GLOB` says. A file transformed after the call sees the new value. A
+/// loader passes [`get_import_glob`] to its `module.register()` hook thread, whose
+/// context starts without the override.
+#[cfg_attr(feature = "napi", napi)]
+pub fn set_import_glob(enabled: bool) {
+    *loader_context().import_glob.lock().unwrap_or_else(PoisonError::into_inner) = Some(enabled);
+}
+
+/// Whether this thread's transforms expand `import.meta.glob` calls: what
+/// [`set_import_glob`] set, else `OXC_IMPORT_GLOB`, read on each call. Absent, empty,
+/// `"0"` and `"false"` leave it off, as for `OXC_TRANSFORM_ALL`; any other value turns
+/// it on.
+pub fn get_import_glob() -> bool {
+    let set = *loader_context().import_glob.lock().unwrap_or_else(PoisonError::into_inner);
+    set.unwrap_or_else(|| loader_env("OXC_IMPORT_GLOB").is_some_and(|value| !is_off(&value)))
+}
+
+#[cfg(feature = "napi")]
+#[napi(js_name = "getImportGlob")]
+/// Whether this thread's transforms expand `import.meta.glob` calls: what `setImportGlob`
+/// set, else this thread's `OXC_IMPORT_GLOB`. Absent, empty, `"0"` and `"false"` leave it
+/// off, as for `OXC_TRANSFORM_ALL`.
+pub fn get_import_glob_js(env: Env) -> Result<bool> {
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    Ok(get_import_glob())
+}
+
 /// Node.js' `--preserve-symlinks` and `--preserve-symlinks-main`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct PreserveSymlinks {
@@ -1137,6 +1518,63 @@ impl PreserveSymlinks {
         }
         flags
     }
+}
+
+/// Whether one of `names` is the first module that Node.js preloads, by the flags in
+/// `NODE_OPTIONS` and on the command line, in that order. Node.js runs every `--require` before
+/// the first `--import`. False where the flags do not tell: a configuration file can hold more of
+/// them, and the hooks of a `--loader` come after all others. So do those of `mock.module()` of
+/// `node:test` on Node.js 22, which needs a flag.
+fn first_preload_is(names: &[String], node_options: Option<&str>, exec_argv: &[String]) -> bool {
+    let node_options = node_options.map(split_node_options).unwrap_or_default();
+    let mut args = node_options.iter().chain(exec_argv).map(String::as_str);
+    let (mut required, mut imported) = (None, None);
+    while let Some(arg) = args.next() {
+        let (name, value) =
+            arg.split_once('=').map_or((arg, None), |(name, value)| (name, Some(value)));
+        let first = match name.replace('_', "-").as_str() {
+            "-r" | "--require" => &mut required,
+            "--import" => &mut imported,
+            "--loader"
+            | "--experimental-loader"
+            | "--config-file"
+            | "--experimental-config-file"
+            | "--experimental-default-config-file"
+            | "--experimental-test-module-mocks" => return false,
+            _ => continue,
+        };
+        let value = value.or_else(|| args.next());
+        *first = first.or(value);
+    }
+    required.or(imported).is_some_and(|first| names.iter().any(|name| name == first))
+}
+
+/// The tag that a copy of the loader puts in the helper imports that it emits, such as `c0123` in
+/// `@oxc-node/core@c0123/helpers/decorate`. It tells the copies in one process apart by their
+/// `directory`, and is the same on each thread.
+#[cfg_attr(feature = "napi", napi)]
+pub fn helper_tag(directory: String) -> String {
+    let mut hasher = DefaultHasher::new();
+    directory.hash(&mut hasher);
+    format!("c{:016x}", hasher.finish())
+}
+
+/// Whether one of `names` is the first module that Node.js preloads in this process, so that no
+/// other code can have registered module hooks before it. `names` holds every way to name the
+/// module after `--import` or `--require`, such as its URL. The answer is `false` in doubt.
+///
+/// Only for the main thread: a `Worker` also runs the preloads of the thread that started it,
+/// which its `process` does not always name.
+#[cfg_attr(feature = "napi", napi)]
+pub fn is_first_preload(env: Env, names: Vec<String>) -> bool {
+    let read = || -> Result<bool> {
+        let process: Object = env.get_global()?.get_named_property("process")?;
+        let exec_argv: Vec<String> = process.get_named_property("execArgv")?;
+        let process_env: Object = process.get_named_property("env")?;
+        let node_options: Option<String> = process_env.get_named_property("NODE_OPTIONS")?;
+        Ok(first_preload_is(&names, node_options.as_deref(), &exec_argv))
+    };
+    read().unwrap_or_default()
 }
 
 /// `NODE_OPTIONS` split into arguments as Node.js splits it: on spaces, with
@@ -1205,9 +1643,58 @@ fn preserve_symlinks(env: &Env) -> PreserveSymlinks {
     })
 }
 
+/// Settles [`LoaderContext::maps_with_source`] for this thread: whether something may read the
+/// source of a file from its source map, a debugger or a coverage tool. In doubt, the maps have it.
+///
+/// A debugger attaches to the workers of a process too, but the inspector of a worker does not
+/// tell. So a worker follows the main thread, and its maps have the source when the loader does
+/// not run there.
+fn settle_maps_with_source(env: &Env) {
+    static MAIN_THREAD: OnceLock<bool> = OnceLock::new();
+    loader_context().maps_with_source.get_or_init(|| {
+        let read = || -> Result<bool> {
+            let process: Object = env.get_global()?.get_named_property("process")?;
+            let process_env: Object = process.get_named_property("env")?;
+            let coverage: Option<String> = process_env.get_named_property("NODE_V8_COVERAGE")?;
+            if coverage.is_some_and(|directory| !directory.is_empty()) {
+                return Ok(true);
+            }
+            let builtin: Function<&str, Object> = process.get_named_property("getBuiltinModule")?;
+            if !builtin.call("node:worker_threads")?.get_named_property("isMainThread")? {
+                return Ok(MAIN_THREAD.get().copied().unwrap_or(true));
+            }
+            // The inspector has a URL once it is active, however it was started.
+            let inspector = builtin.call("node:inspector")?;
+            let url: Function<(), Option<String>> = inspector.get_named_property("url")?;
+            let active = url.call(())?.is_some();
+            Ok(*MAIN_THREAD.get_or_init(|| active))
+        };
+        read().unwrap_or(true)
+    });
+}
+
+/// The map that the loader adds to its code. It leaves out the source where only Node.js reads
+/// the map, which takes the line that an error report shows from the file.
+fn loader_map(mut map: SourceMap<'static>) -> SourceMap<'static> {
+    let with_source = loader_context().maps_with_source.get().copied().unwrap_or(true);
+    if !with_source && map.get_sources().flatten().all(is_file_reference) {
+        map.set_source_contents(Vec::new());
+    }
+    map
+}
+
+/// Whether Node.js, which reads `source` as a URL, finds the file that it names: the load hook
+/// writes a URL, and the `require()` hook a path.
+fn is_file_reference(source: &str) -> bool {
+    source.starts_with("file:")
+        || source.starts_with('/')
+            && !source
+                .contains(|c: char| matches!(c, '%' | '#' | '?' | '\\') || c.is_ascii_control())
+}
+
 /// A resolver for one set of export conditions, one [`ExtensionOrder`] and
 /// one answer to whether symlinks resolve to their real path.
-type ConditionResolver = (Vec<String>, ExtensionOrder, bool, Arc<Resolver>);
+type ConditionResolver = (Vec<String>, ExtensionOrder, bool, bool, Arc<Resolver>);
 
 /// Which file wins when several share a name (`dep.js` beside `dep.ts`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1224,6 +1711,9 @@ enum ExtensionOrder {
     /// Node.js loads it, and `x.ts`, `x.tsx` or `x.jsx` when it does not (issue
     /// #878). Extensionless specifiers still try TypeScript first.
     Named,
+    /// The file the specifier names and no other, for an import that the expansion of
+    /// `import.meta.glob` wrote ([`EXACT_FILE`]), whatever imports it.
+    Exact,
 }
 
 fn resolver_for_conditions(
@@ -1231,24 +1721,40 @@ fn resolver_for_conditions(
     conditions: &[String],
     order: ExtensionOrder,
     symlinks: bool,
+    only_code: bool,
 ) -> Arc<Resolver> {
     let context = loader_context();
     let mut resolvers = context.condition_resolvers.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((.., resolver)) = resolvers
-        .iter()
-        .find(|(names, o, s, _)| names == conditions && *o == order && *s == symlinks)
-    {
+    if let Some((.., resolver)) = resolvers.iter().find(|(names, o, s, c, _)| {
+        names == conditions && *o == order && *s == symlinks && *c == only_code
+    }) {
         return Arc::clone(resolver);
     }
+    let base = if only_code {
+        context.code_resolver.get_or_init(|| {
+            let options = base.options().clone();
+            #[cfg(not(feature = "yarn_pnp"))]
+            let mut files = <WatchFs as FileSystem>::new();
+            #[cfg(feature = "yarn_pnp")]
+            let mut files = <WatchFs as FileSystem>::new(options.yarn_pnp);
+            files.only_code = true;
+            Resolver::new_with_file_system(files, options)
+        })
+    } else {
+        base
+    };
     let options =
         ResolveOptions { condition_names: conditions.to_vec(), symlinks, ..base.options().clone() };
     let options = match order {
         ExtensionOrder::Package => options,
         ExtensionOrder::Source => source_order(options),
         ExtensionOrder::Named => named_order(options),
+        ExtensionOrder::Exact => {
+            ResolveOptions { extension_alias: Vec::new(), ..source_order(options) }
+        }
     };
     let resolver = Arc::new(base.clone_with_options(options));
-    resolvers.push((conditions.to_vec(), order, symlinks, Arc::clone(&resolver)));
+    resolvers.push((conditions.to_vec(), order, symlinks, only_code, Arc::clone(&resolver)));
     resolver
 }
 
@@ -1371,12 +1877,15 @@ impl DepsMode {
 fn deps_mode_from_env() -> DepsMode {
     match loader_env("OXC_TRANSFORM_ALL") {
         None => DepsMode::Off,
-        Some(value) => match value.as_str() {
-            "" | "0" | "false" => DepsMode::Off,
-            "typescript" => DepsMode::Typescript,
-            _ => DepsMode::All,
-        },
+        Some(value) if is_off(&value) => DepsMode::Off,
+        Some(value) if value == "typescript" => DepsMode::Typescript,
+        Some(_) => DepsMode::All,
     }
+}
+
+/// The values of a switch variable that leave it off: empty, `"0"` and `"false"`.
+fn is_off(value: &str) -> bool {
+    matches!(value, "" | "0" | "false")
 }
 
 /// The mode named through [`set_transform_deps`], and what [`init_resolver`]
@@ -1435,10 +1944,16 @@ mod windows_file_url;
 /// encoded `%23` or `%3F` is a file-name character, a raw `#` or `?` is not.
 ///
 /// Returns `None` if `url` is not a `file://` URL, or if its escapes do not
-/// decode to valid UTF-8.
+/// decode to valid UTF-8. A host other than `localhost`, which Node.js rejects,
+/// stays at the start, so that path is relative.
 #[cfg(not(windows))]
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let path = url_path(url.strip_prefix(PATH_PREFIX)?);
+    // `localhost` is the only host Node.js allows, and means none.
+    let path = match path.split_at_checked("localhost".len()) {
+        Some((host, path)) if host.eq_ignore_ascii_case("localhost") => path,
+        _ => path,
+    };
     // The URL parser reads a raw `\` as `/`, as it does in every special URL.
     let path = if memchr::memchr(b'\\', path.as_bytes()).is_some() {
         Cow::Owned(path.replace('\\', "/"))
@@ -1527,6 +2042,18 @@ fn has_malformed_escape(pathname: &str) -> bool {
     memchr::memchr_iter(b'%', bytes).any(|index| {
         !bytes.get(index + 1..index + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
     })
+}
+
+/// What stands for the last `/` of a specifier that `import.meta.glob` generates for a
+/// JavaScript file: `./routes/%2E/x.js` is `x.js` and no TypeScript file in its place, while
+/// `./routes/x.js` would be `x.ts` where there is one. An encoded `.` segment is nothing
+/// people write, and the URL parser drops it, so for Node.js it is the URL of `routes/x.js`.
+const EXACT_FILE: &str = "/%2E/";
+
+/// Whether the relative URL `pathname` is one that `import.meta.glob` generated, with
+/// [`EXACT_FILE`] before the file name.
+fn names_exact_file(pathname: &str) -> bool {
+    pathname.rfind('/').is_some_and(|at| pathname[..=at].ends_with(EXACT_FILE))
 }
 
 /// The resolver request — the directory to resolve from and the specifier —
@@ -1701,22 +2228,24 @@ fn loader_requires_esm(major: u32, minor: u32, patch: u32) -> bool {
 /// lowered even on Node.js >= 24.
 #[cfg_attr(feature = "napi", napi(module_exports))]
 pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
+    // `--no-require-module` turns `require()` of an ES module off.
+    let require_module = env
+        .get_global()
+        .and_then(|global| global.get_named_property::<Object>("process"))
+        .and_then(|process| process.get_named_property::<Object>("features"))
+        .and_then(|features| features.get_named_property::<Option<bool>>("require_module"))
+        .ok()
+        .flatten()
+        == Some(true);
+    // Each Worker loads the addon in its own environment, with its own context.
+    let context = loader_context();
+    context.requires_es_modules.store(require_module, Ordering::Relaxed);
     // An unknown version (an older runtime, or a WASI host without the call) leaves the
-    // flag off and `using` lowered.
+    // flags off and `using` lowered.
     if let Ok(version) = env.get_node_version() {
         NATIVE_EXPLICIT_RESOURCE_MANAGEMENT
             .store(version.major >= NATIVE_EXPLICIT_RESOURCE_MANAGEMENT_SINCE, Ordering::Relaxed);
-        // `--no-require-module` turns `require()` of an ES module off.
-        let require_module = env
-            .get_global()
-            .and_then(|global| global.get_named_property::<Object>("process"))
-            .and_then(|process| process.get_named_property::<Object>("features"))
-            .and_then(|features| features.get_named_property::<Option<bool>>("require_module"))
-            .ok()
-            .flatten()
-            == Some(true);
-        // Each Worker loads the addon in its own environment, with its own context.
-        loader_context().keeps_es_modules.store(
+        context.keeps_es_modules.store(
             !(require_module && loader_requires_esm(version.major, version.minor, version.patch)),
             Ordering::Relaxed,
         );
@@ -1731,7 +2260,8 @@ pub fn detect_runtime_syntax(_exports: Object, env: Env) -> Result<()> {
 // own `Task` if it needs a promise. Capture `OxcTransformer::capture_context()` on
 // the caller thread before queuing that task, then run its synchronous transform
 // inside `CapturedLoaderContext::with`. The `Output` itself cannot cross the host's
-// napi boundary, so map `source()`/`source_map()` onto its own `#[napi(object)]` type.
+// napi boundary, so map `source()`/`source_map()` onto its own `#[napi(object)]` type. The
+// `RequireOutput` of `OxcTransformer::transform_for_require` can cross it.
 #[cfg_attr(feature = "napi", napi)]
 pub struct Output {
     code: String,
@@ -1748,7 +2278,8 @@ impl Output {
     }
 
     #[cfg_attr(feature = "napi", napi)]
-    /// Returns the source map as a JSON string
+    /// Returns the source map as a JSON string, or `null` for JavaScript with nothing to
+    /// transform, which `source` returns as it is
     /// Cache the result of this function if you need to use it multiple times
     pub fn source_map(&self) -> Option<String> {
         self.map.as_ref().map(|source_map| source_map.to_json_string())
@@ -1765,6 +2296,14 @@ pub fn transform(path: String, source: Either<String, &[u8]>) -> Result<Output> 
 pub fn transform_js(env: Env, path: String, source: Either<String, &[u8]>) -> Result<Output> {
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
     transform(path, source)
+}
+
+/// The code `transformForRequire` hands to the `require()` hook.
+#[napi(object)]
+pub struct RequireOutput {
+    pub code: String,
+    /// The source map as a JSON string
+    pub map: Option<String>,
 }
 
 /// The code `transformModuleRunner` hands to `@oxc-node/core/importer`.
@@ -1805,14 +2344,15 @@ pub fn transform_module_runner(
     let lookup_path = tsconfig_lookup_path(&cwd, src_path).into_owned();
     let context = loader_context();
     let (resolver, tsconfig_source) =
-        context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd));
+        context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd.clone()));
     let resolved_tsconfig = tsconfig_source.for_path(resolver, &lookup_path);
     let is_es_module = is_module_file(src_path);
     let mut runner = ModuleRunner { sync: sync.unwrap_or(false), ..Default::default() };
     // The load hook's arguments: a file reported as CommonJS flips to an ES module when
     // its syntax says so.
-    let (output, _) = oxc_transform(
+    let Transformed { output, .. } = oxc_transform(
         src_path,
+        Some(&cwd),
         &source,
         resolved_tsconfig.as_ref().map(|t| &t.compiler_options),
         Some(Module::Preserve),
@@ -1893,6 +2433,7 @@ impl Task for TransformTask {
             let resolved_tsconfig = tsconfig_source.for_path(resolver, &lookup_path);
             oxc_transform(
                 src_path,
+                Some(Path::new(&self.cwd)),
                 &self.source,
                 resolved_tsconfig.as_ref().map(|t| &t.compiler_options),
                 Some(Module::CommonJS),
@@ -1903,7 +2444,7 @@ impl Task for TransformTask {
                 self.helper_module_name.as_deref(),
                 None,
             )
-            .map(|(output, _)| output)
+            .map(|transformed| transformed.output)
         })
     }
 
@@ -1930,7 +2471,7 @@ impl OxcTransformer {
     pub fn new(cwd: Option<String>, helper_module_name: Option<String>) -> Self {
         Self {
             cwd: match cwd {
-                Some(cwd) => cwd,
+                Some(cwd) => absolute_cwd(cwd),
                 None => env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap(),
             },
             helper_module_name,
@@ -1948,7 +2489,7 @@ impl OxcTransformer {
     pub fn capture_context(&self) -> CapturedLoaderContext {
         let _ = select_tsconfig(PathBuf::from(&self.cwd));
         let _ = freeze_transform_deps();
-        CapturedLoaderContext(loader_context())
+        CapturedLoaderContext { context: loader_context(), environment: loader_environment() }
     }
 
     pub fn transform(&self, path: String, source: Either<String, &[u8]>) -> Result<Output> {
@@ -1962,6 +2503,7 @@ impl OxcTransformer {
         let resolved_tsconfig = tsconfig_source.for_path(resolver, &lookup_path);
         oxc_transform(
             src_path,
+            Some(Path::new(&self.cwd)),
             &source,
             resolved_tsconfig.as_ref().map(|t| &t.compiler_options),
             Some(Module::CommonJS),
@@ -1970,7 +2512,7 @@ impl OxcTransformer {
             self.helper_module_name.as_deref(),
             None,
         )
-        .map(|(output, _)| output)
+        .map(|transformed| transformed.output)
     }
 
     #[cfg(feature = "napi")]
@@ -2017,6 +2559,33 @@ impl OxcTransformer {
     ) -> Result<AsyncTask<TransformTask>> {
         let _environment = LoaderEnvironmentGuard::from_env(&env)?;
         Ok(self.transform_async(path, source))
+    }
+}
+
+#[cfg_attr(feature = "napi", napi)]
+impl OxcTransformer {
+    /// `transform` for the `require()` hook, with the result in a plain object.
+    ///
+    /// An `Output` has a finalizer. When a worker thread ends before V8 has collected
+    /// its `Output` objects, Node.js can crash with an access violation
+    /// (nodejs/node#68402).
+    #[cfg_attr(feature = "napi", napi)]
+    pub fn transform_for_require(
+        &self,
+        env: Env,
+        path: String,
+        source: Either<String, &[u8]>,
+    ) -> Result<RequireOutput> {
+        if let Either::A(code) = &source
+            && compiled_by_load_hook(code)
+        {
+            return Ok(RequireOutput { code: code.clone(), map: None });
+        }
+        settle_maps_with_source(&env);
+        let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+        let output = self.transform(path, source)?;
+        let map = output.map.map(|map| loader_map(map).to_json_string());
+        Ok(RequireOutput { code: output.code, map })
     }
 }
 
@@ -2084,22 +2653,26 @@ fn target_has_native_class_fields(target: &str) -> bool {
 /// CommonJS — unless it also has top-level await, or redeclares a name the CommonJS
 /// wrapper binds.
 fn parsed_as_esm(program: &Program<'_>, module_record: &ModuleRecord<'_>) -> bool {
-    // `import type X = require()` is erased with the types, so it leaves no `require`, and
-    // an alias such as `import C = N.C` compiles to a plain binding.
-    let ts_cjs_construct = program.body.iter().any(|statement| match statement {
+    has_esm_syntax(program, module_record)
+        || (program.source_type.is_module()
+            && !has_commonjs_construct(program)
+            && (!program.body.iter().any(is_type_only_module_declaration)
+                || has_top_level_await(program)
+                || redeclares_commonjs_binding(program)))
+}
+
+/// Whether the file has an `import x = require()` or `export =`, which compile to `require`
+/// and `module.exports`. `import type X = require()` is erased with the types, so it leaves
+/// no `require`, and an alias such as `import C = N.C` compiles to a plain binding.
+fn has_commonjs_construct(program: &Program<'_>) -> bool {
+    program.body.iter().any(|statement| match statement {
         Statement::TSExportAssignment(_) => true,
         Statement::TSImportEqualsDeclaration(decl) => {
             !decl.import_kind.is_type()
                 && matches!(decl.module_reference, TSModuleReference::ExternalModuleReference(_))
         }
         _ => false,
-    });
-    has_esm_syntax(program, module_record)
-        || (program.source_type.is_module()
-            && !ts_cjs_construct
-            && (!program.body.iter().any(is_type_only_module_declaration)
-                || has_top_level_await(program)
-                || redeclares_commonjs_binding(program)))
+    })
 }
 
 /// Whether the file binds, at its top level and with `let`, `const`, `using` or `class`,
@@ -2194,9 +2767,8 @@ fn is_type_only_declaration(declaration: &Declaration<'_>) -> bool {
 }
 
 /// Whether a `.cts` file has an `import`/`export` declaration that needs compiling to
-/// CommonJS. An empty `export {}` exports nothing and is not one: the TypeScript transform
-/// appends it whenever it erases a file's last `import`/`export`, to keep the file a
-/// module.
+/// CommonJS. An empty `export {}` exports nothing and is not one: `tsc` writes it to keep a
+/// file a module.
 fn has_cts_module_declaration(program: &Program<'_>) -> bool {
     program.body.iter().any(|statement| match statement {
         Statement::ExportNamedDeclaration(decl) => !decl.specifiers.is_empty(),
@@ -2220,13 +2792,26 @@ fn is_cts(source_type: SourceType) -> bool {
     source_type.is_typescript() && source_type.is_commonjs()
 }
 
+/// The parser options for a file whose [`ModuleRecord`] is read: the parser only builds one
+/// on request.
+fn module_record_options() -> ParseOptions {
+    ParseOptions { build_module_record: true, ..Default::default() }
+}
+
+/// The module record of a parse with [`module_record_options`].
+fn requested(module_record: Option<ModuleRecord<'_>>) -> ModuleRecord<'_> {
+    module_record.expect("requested by `module_record_options`")
+}
+
 /// Whether a `.cts` file that failed to parse uses `import.meta`, which the CommonJS
 /// parse rejects as a syntax error: it parses cleanly as a module and has one.
 fn cts_uses_import_meta(source: &str, source_type: SourceType) -> bool {
     let allocator = Allocator::default();
     let ParserReturn { diagnostics, module_record, .. } =
-        Parser::new(&allocator, source, source_type.with_module(true)).parse();
-    diagnostics.is_empty() && !module_record.import_metas.is_empty()
+        Parser::new(&allocator, source, source_type.with_module(true))
+            .with_options(module_record_options())
+            .parse();
+    diagnostics.is_empty() && !requested(module_record).import_metas.is_empty()
 }
 
 /// The error for a `.cts` file that uses ECMAScript module syntax.
@@ -2255,7 +2840,7 @@ fn cts_module_syntax_error(path: &Path) -> Error {
 }
 
 /// The first line of Node.js' `ERR_REQUIRE_ASYNC_MODULE` message, which the `pirates`
-/// hook in `register.mjs` recognises to give the error Node.js' code.
+/// hook in `loader.mjs` recognises to give the error Node.js' code.
 const REQUIRE_ASYNC_MODULE_MESSAGE: &str = "require() cannot be used on an ESM graph with \
                                             top-level await. Use import() instead.";
 
@@ -2266,6 +2851,43 @@ fn require_async_module_error(path: &Path) -> Error {
         Status::GenericFailure,
         format!("{REQUIRE_ASYNC_MODULE_MESSAGE}\n  Requiring {}", path.display()),
     )
+}
+
+/// Whether the file holds type declarations only: `.d.ts`, `.d.mts`, `.d.cts`, or a form
+/// such as `.d.css.ts`.
+fn is_declaration_file(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        // The compiler reads a file named `.d.ts` as source: `.d.` cannot come first.
+        let mut rest = name.char_indices().skip(1).map(|(start, _)| &name[start..]);
+        rest.any(|rest| rest.starts_with(".d."))
+            && [".d.mts", ".d.cts", ".ts"].iter().any(|end| name.ends_with(end))
+    })
+}
+
+fn in_node_modules(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| path.contains(NODE_MODULES_PATH))
+}
+
+fn is_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SOURCE_FIRST_EXTENSIONS.contains(&extension))
+}
+
+/// Whether the file is JavaScript, TypeScript, JSON or an addon that this process can load, which
+/// the source of a dependency is only under [`deps_mode`]. The counterpart of `canLoad` in
+/// `packages/core/cjs-resolve.mjs`.
+fn can_load(path: &Path) -> bool {
+    let Some(extension) = path.extension() else {
+        // JavaScript, such as a command's file.
+        return true;
+    };
+    let extension = extension.to_str();
+    if is_source(path) || matches!(extension, Some("es" | "es6")) {
+        !is_declaration_file(path) && (!in_node_modules(path) || deps_mode().transforms(extension))
+    } else {
+        matches!(extension, Some("js" | "mjs" | "cjs" | "json" | "node"))
+    }
 }
 
 /// Whether Node.js runs the file as CommonJS whatever its syntax: a `.cts`/`.cjs`
@@ -2289,19 +2911,171 @@ fn is_module_file(path: &Path) -> bool {
     }
 }
 
+/// Whether a file without module syntax runs as an ES module: `import` gives it that format, and
+/// it does not need the CommonJS wrapper. `require()` then has to run it as one too. Otherwise
+/// the file runs twice, once in each format.
+fn is_module_by_format(
+    path: &Path,
+    compiler_options: Option<&CompilerOptions>,
+    program: &Program<'_>,
+    module_record: &ModuleRecord<'_>,
+) -> bool {
+    let context = loader_context();
+    context.requires_es_modules.load(Ordering::Relaxed)
+        && !has_esm_syntax(program, module_record)
+        && imports_as_module(&context, path, compiler_options)
+        // The parser takes an extension that it does not know, such as `.es6`, for a module.
+        && if program.source_type.is_module() && source_type_from_path(path).is_some() {
+            parsed_as_esm(program, module_record)
+        } else {
+            !uses_commonjs_scope(program)
+        }
+}
+
+/// Whether the resolve hook, or Node.js where the hook leaves the format to it, reports `module`
+/// for the file.
+fn imports_as_module(
+    context: &LoaderContext,
+    path: &Path,
+    compiler_options: Option<&CompilerOptions>,
+) -> bool {
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    let module = match extension {
+        Some("mts" | "mjs") => return true,
+        Some("cts" | "cjs") => return false,
+        Some("ts" | "tsx") => compiler_options.and_then(|options| options.module.as_deref()),
+        _ => None,
+    };
+    if module.is_some_and(is_es_module_setting) {
+        return true;
+    }
+    let Some((base, _)) = context.resolver_and_tsconfig.get() else { return false };
+    let is_dependency = in_node_modules(path);
+    let format = if is_dependency && !deps_mode().resolves_format(extension) {
+        package_file_format(context, &path_resolver(base), path).flatten()
+    } else {
+        declared_format(context, base, path, None, is_dependency)
+    };
+    format == Some("module")
+}
+
+/// Whether the file reads what only the CommonJS wrapper gives it: one of its variables, or
+/// `this` at the top level. A `declare`d variable is the one of the wrapper. A `var` of the same
+/// name is too, until the file assigns it, and so is the name of a function in a block.
+fn uses_commonjs_scope(program: &Program<'_>) -> bool {
+    /// Finds `this` and `arguments` outside functions.
+    struct WrapperFinder(bool);
+
+    impl<'a> Visit<'a> for WrapperFinder {
+        fn visit_this_expression(&mut self, _it: &ThisExpression) {
+            self.0 = true;
+        }
+
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            self.0 |= it.name == "arguments";
+        }
+
+        fn visit_ts_type_query(&mut self, _it: &TSTypeQuery<'a>) {}
+
+        fn visit_function(&mut self, _it: &oxc::ast::ast::Function<'a>, _flags: ScopeFlags) {}
+
+        // Only the decorators, also those of parameters, and the computed keys run outside the
+        // class.
+        fn visit_class_element(&mut self, it: &ClassElement<'a>) {
+            let decorators = match it {
+                ClassElement::MethodDefinition(method) => {
+                    for parameter in &method.value.params.items {
+                        self.visit_decorators(&parameter.decorators);
+                    }
+                    &method.decorators
+                }
+                ClassElement::PropertyDefinition(property) => &property.decorators,
+                ClassElement::AccessorProperty(accessor) => &accessor.decorators,
+                ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => return,
+            };
+            self.visit_decorators(decorators);
+            if it.computed()
+                && let Some(key) = it.property_key()
+            {
+                self.visit_property_key(key);
+            }
+        }
+    }
+
+    let mut wrapper = WrapperFinder(false);
+    wrapper.visit_program(program);
+    wrapper.0 || {
+        // A direct `eval` can read each of the others.
+        let is_wrapper_name = |name: &str| {
+            matches!(name, "require" | "module" | "exports" | "__filename" | "__dirname" | "eval")
+        };
+        let scoping = SemanticBuilder::new().build(program).semantic.into_scoping();
+        scoping.root_unresolved_references().iter().any(|(name, references)| {
+            is_wrapper_name(name)
+                && references.iter().any(|&id| scoping.get_reference(id).is_value())
+        }) || scoping.symbol_ids().any(|symbol| {
+            let flags = scoping.symbol_flags(symbol);
+            let hoists = flags.is_function_scoped_declaration() || flags.is_function();
+            is_wrapper_name(scoping.symbol_name(symbol))
+                && (flags.is_ambient()
+                    || hoists && scoping.symbol_scope_id(symbol) == scoping.root_scope_id())
+                && scoping.get_resolved_references(symbol).any(Reference::is_value)
+        })
+    }
+}
+
 /// The `type` of the nearest `package.json`, once the resolver is set up.
 fn package_type(path: &Path) -> Option<PackageType> {
     let context = loader_context();
-    let (Some((resolver, _)), Some(directory), Some(name)) = (
-        context.resolver_and_tsconfig.get(),
-        path.parent(),
-        path.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return None;
+    let (resolver, _) = context.resolver_and_tsconfig.get()?;
+    resolve_own(resolver, path)?.package_json()?.r#type()
+}
+
+/// Resolves a file by its own path. The resolution that found it describes the package of the
+/// request, and a symbolic link there can lead to a file of another package.
+fn resolve_own(resolver: &Resolver, path: &Path) -> Option<Resolution> {
+    let name = format!("./{}", path.file_name()?.to_str()?);
+    let (directory, specifier) = resolver_request(path.parent()?, &name)?;
+    resolver.resolve(&directory, &specifier).ok()
+}
+
+/// The resolver for a path that a resolution gave. It finds that file and no other: a link stays
+/// one where Node.js keeps its path, as with `--preserve-symlinks`.
+fn path_resolver(base: &Resolver) -> Arc<Resolver> {
+    resolver_for_conditions(base, &[], ExtensionOrder::Exact, false, false)
+}
+
+/// The format that the `type` of the nearest `package.json` gives a file whose extension does not
+/// name one. `found` is the resolution that led to it, if there is one.
+fn declared_format(
+    context: &LoaderContext,
+    base: &Resolver,
+    path: &Path,
+    found: Option<&Resolution>,
+    is_dependency: bool,
+) -> Option<&'static str> {
+    // Two files of a directory can differ in `node_modules`, by their extension.
+    let formats = (!is_dependency).then_some(&context.declared_formats);
+    if let Some(format) = formats.and_then(|formats| formats.get(path)) {
+        return format;
+    }
+    let own = resolve_own(&path_resolver(base), path);
+    let file = own.as_ref().or(found)?;
+    let format = match file.module_type() {
+        Some(ModuleType::Module) => Some("module"),
+        Some(ModuleType::CommonJs) => Some("commonjs"),
+        // The resolver reads the `type` for `.js` and `.ts` files only.
+        _ => {
+            file.package_json().and_then(|package_json| package_json.r#type()).map(|ty| match ty {
+                PackageType::Module => "module",
+                PackageType::CommonJs => "commonjs",
+            })
+        }
     };
-    resolver_request(directory, &format!("./{name}"))
-        .and_then(|(directory, specifier)| resolver.resolve(&directory, &specifier).ok())
-        .and_then(|resolution| resolution.package_json().and_then(|json| json.r#type()))
+    if let Some(formats) = formats {
+        formats.insert(path, format);
+    }
+    format
 }
 
 /// Whether `program` awaits at its top level: an `await`, a `for await` or an
@@ -2348,6 +3122,10 @@ struct Parsed<'a> {
 /// only becomes valid as a module is one. Node.js's own syntax detection counts
 /// top-level await as module syntax, so such a file reported as `commonjs` must not be
 /// handed to the CommonJS machinery, which rejects it.
+///
+/// Also retries as CommonJS. Node.js runs a CommonJS file as a function body, where `return`
+/// and `new.target` are valid at the top level. oxc accepts them only in a file that it knows
+/// is CommonJS, and the extension does not say so for `.js` and `.ts`.
 fn parse_source<'a>(
     allocator: &'a Allocator,
     source: &'a str,
@@ -2355,26 +3133,56 @@ fn parse_source<'a>(
     allow_module_retry: bool,
 ) -> Parsed<'a> {
     let ParserReturn { program, diagnostics, module_record, .. } =
-        Parser::new(allocator, source, source_type).parse();
+        Parser::new(allocator, source, source_type).with_options(module_record_options()).parse();
     if allow_module_retry && source_type.is_unambiguous() && !diagnostics.is_empty() {
-        let retry = Parser::new(allocator, source, source_type.with_module(true)).parse();
+        let retry = Parser::new(allocator, source, source_type.with_module(true))
+            .with_options(module_record_options())
+            .parse();
         if retry.diagnostics.is_empty() {
             return Parsed {
                 program: retry.program,
                 diagnostics: retry.diagnostics,
-                module_record: retry.module_record,
+                module_record: requested(retry.module_record),
                 only_module_parse: true,
             };
         }
     }
-    Parsed { program, diagnostics, module_record, only_module_parse: false }
+    if source_type.is_unambiguous() && !diagnostics.is_empty() {
+        let retry = Parser::new(allocator, source, source_type.with_commonjs(true))
+            .with_options(module_record_options())
+            .parse();
+        let module_record = requested(retry.module_record);
+        if retry.diagnostics.is_empty() && !has_esm_syntax(&retry.program, &module_record) {
+            return Parsed {
+                program: retry.program,
+                diagnostics: retry.diagnostics,
+                module_record,
+                only_module_parse: false,
+            };
+        }
+    }
+    Parsed {
+        program,
+        diagnostics,
+        module_record: requested(module_record),
+        only_module_parse: false,
+    }
+}
+
+/// What [`oxc_transform`] returns.
+struct Transformed {
+    output: Output,
+    /// A file reported as CommonJS is an ES module, and is compiled as one.
+    flipped_to_module: bool,
 }
 
 // The callers pass a grab-bag of parse and transform decisions; grouping them into a
-// struct would shuffle more code than it clarifies.
+// struct would shuffle more code than it clarifies. `cwd` is the transformer's working
+// directory, which a relative `src_path` is relative to; the load hook passes a URL.
 #[allow(clippy::too_many_arguments)]
 fn oxc_transform<S: TryAsStr>(
     src_path: &Path,
+    cwd: Option<&Path>,
     code: &S,
     compiler_options: Option<&CompilerOptions>,
     module_target: Option<Module>,
@@ -2382,7 +3190,7 @@ fn oxc_transform<S: TryAsStr>(
     is_es_module: bool,
     helper_module_name: Option<&str>,
     module_runner: Option<&mut ModuleRunner>,
-) -> Result<(Output, bool)> {
+) -> Result<Transformed> {
     let allocator = Allocator::default();
     // `.js`, `.jsx`, `.ts`, `.tsx` and extensionless files are ambiguous: oxc decides
     // between a script and an ES module by looking for `import`/`export` syntax, so a
@@ -2404,11 +3212,7 @@ fn oxc_transform<S: TryAsStr>(
         if is_cts(source_type) && cts_uses_import_meta(source_str, source_type) {
             return Err(cts_module_syntax_error(src_path));
         }
-        let msg = join_errors(diagnostics.into_vec(), source_str, src_path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to parse {}:\n{}", src_path.display(), msg),
-        ));
+        return Err(diagnostics_error("parse", diagnostics.into_vec(), source_str, src_path));
     }
     // A `.ts`/`.js` file inside a CommonJS package is reported as `commonjs`, but nothing
     // here downlevels ESM syntax — the module transform only rewrites TypeScript's
@@ -2461,6 +3265,19 @@ fn oxc_transform<S: TryAsStr>(
         && parsed_as_esm(&program, &module_record)
         && lowers_to_commonjs(src_path, compiler_options, &program, &module_record);
     let flip_to_module = flip_to_module && !lower_to_commonjs;
+    // `pirates` gives Node.js the code without the format of the file, and Node.js runs code
+    // without module syntax as CommonJS. The `export {}` that is added below makes it a module.
+    // Only the loaders name a helper module, and only `pirates` asks them for CommonJS.
+    let module_by_format = matches!(module_target, Some(Module::CommonJS))
+        && helper_module_name.is_some()
+        && is_module_by_format(src_path, compiler_options, &program, &module_record);
+    if module_by_format {
+        // The transform imports its helpers for a module, and `require()`s them for a script.
+        program.source_type = program.source_type.with_module(true);
+    }
+
+    let has_module_syntax =
+        source_type.is_unambiguous() && has_esm_syntax(&program, &module_record);
 
     // `Module::Esm` and `Module::Preserve` emit identically for ES module input; the only
     // difference is that `Esm` makes the `import =` / `export =` lowerings report a
@@ -2475,10 +3292,19 @@ fn oxc_transform<S: TryAsStr>(
     } else {
         module_target
     };
+    // Erasing a file's last `import`/`export` leaves no module syntax either, and oxc adds an
+    // `export {}` only where the target is not CommonJS. A file that is still a module here has
+    // to stay one, unless it needs the CommonJS wrapper.
+    let keeps_module = module_by_format
+        || (matches!(effective_module, Some(Module::CommonJS))
+            && !lower_to_commonjs
+            && program.source_type.is_module()
+            && program.body.iter().any(has_module_declaration_statement)
+            && !has_commonjs_construct(&program));
     let mut commonjs_runner = ModuleRunner::commonjs();
     let module_runner = if lower_to_commonjs { Some(&mut commonjs_runner) } else { module_runner };
 
-    let output = transform_program(
+    let mut output = transform_program(
         &allocator,
         src_path,
         &mut program,
@@ -2486,15 +3312,254 @@ fn oxc_transform<S: TryAsStr>(
         compiler_options,
         effective_module,
         enable_top_level_await && !flip_to_module,
+        has_module_syntax,
         helper_module_name,
         module_runner,
+        glob_importer(&module_record, src_path, cwd),
     )?;
-    Ok((output, flip_to_module))
+    if keeps_module && !program.body.iter().any(has_module_declaration_statement) {
+        output.code.push_str("\nexport {};\n");
+    }
+    Ok(Transformed { output, flipped_to_module: flip_to_module })
+}
+
+/// The importer for the `import.meta.glob` pass of [`transform_program`], or `None` where it
+/// does not run: the parser found no `import.meta`, the pass is off for this thread
+/// ([`get_import_glob`]), or `src_path` is no file. A relative `src_path` is the transformer's,
+/// against its working directory, `cwd`.
+fn glob_importer(
+    module_record: &ModuleRecord<'_>,
+    src_path: &Path,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    if module_record.import_metas.is_empty() || !get_import_glob() {
+        return None;
+    }
+    import_glob::importer_path(src_path, cwd)
+}
+
+/// Stands for a constructor parameter in the field written for its parameter property. It is
+/// not a valid name, so oxc never takes it for one of the constructor's bindings, which it
+/// renames where a field initializer uses the same name.
+const PARAMETER: &str = "\0";
+
+/// Writes out the parameter properties of decorated classes, in the order `tsc` gives them.
+/// `class A { constructor(public x: T) {} }` becomes
+/// - `class A { x; constructor(x: T) { this.x = x; } }` under `useDefineForClassFields`,
+/// - `class A { x = x; constructor(x: T) {} }` without it, where the initializer is the
+///   parameter: a [`PARAMETER`] that [`NameParameters`] names once oxc has lowered the class.
+///
+/// oxc lowers the fields of every class with standard decorators, and then assigns a
+/// parameter property ahead of everything else it moves into the constructor. Under define
+/// semantics `tsc` declares the field first, which hides an inherited accessor, and assigns
+/// it after the field initializers. Under assignment semantics it assigns it after the
+/// callbacks that method decorators pass to `addInitializer`. oxc places a field that way.
+struct ParameterProperties<'a> {
+    ast: AstBuilder<'a>,
+    use_define_for_class_fields: bool,
+    /// Whether a [`PARAMETER`] was written.
+    unnamed: bool,
+}
+
+impl<'a> VisitMut<'a> for ParameterProperties<'a> {
+    fn visit_class(&mut self, class: &mut Class<'a>) {
+        walk_mut::walk_class(self, class);
+        if class.decorators.is_empty()
+            && !class.body.body.iter().any(|element| element.has_decorator())
+        {
+            return;
+        }
+        let derived = class.heritage.is_some();
+        let fields = class.body.body.iter_mut().find_map(|element| match element {
+            ClassElement::MethodDefinition(method) if method.kind.is_constructor() => {
+                self.write_out(&mut method.value, derived)
+            }
+            _ => None,
+        });
+        if let Some(fields) = fields {
+            class.body.body.splice(0..0, fields);
+        }
+    }
+}
+
+impl<'a> ParameterProperties<'a> {
+    /// Turns the parameter properties of `constructor` into plain parameters and returns the
+    /// fields to declare. `None` leaves the constructor to oxc: one without a body (an overload
+    /// or an ambient class), or a derived class with no `super()` statement at the top level of
+    /// its body, which leaves no place the assignments could go.
+    fn write_out(
+        &mut self,
+        constructor: &mut oxc::ast::ast::Function<'a>,
+        derived: bool,
+    ) -> Option<Vec<ClassElement<'a>>> {
+        let ast = &self.ast;
+        let statements = &mut constructor.body.as_mut()?.statements;
+        let position = if derived {
+            statements.iter().position(|statement| {
+                matches!(statement, Statement::ExpressionStatement(statement)
+                    if statement.expression.is_super_call_expression())
+            })? + 1
+        } else {
+            0
+        };
+        let mut fields = Vec::new();
+        let mut assignments = Vec::new();
+        for param in &mut constructor.params.items {
+            if !param.has_modifier() {
+                continue;
+            }
+            let Some(ident) = param.pattern.get_binding_identifier() else { continue };
+            let (span, name) = (ident.span, ident.name);
+            param.accessibility = None;
+            param.readonly = false;
+            param.r#override = false;
+            let value = if self.use_define_for_class_fields {
+                assignments.push(Statement::new_expression_statement(
+                    SPAN,
+                    Expression::new_assignment_expression(
+                        SPAN,
+                        AssignmentOperator::Assign,
+                        AssignmentTarget::new_static_member_expression(
+                            span,
+                            Expression::new_this_expression(span, ast),
+                            IdentifierName::new(SPAN, name, ast),
+                            false,
+                            ast,
+                        ),
+                        Expression::new_identifier(span, name, ast),
+                        ast,
+                    ),
+                    ast,
+                ));
+                None
+            } else {
+                self.unnamed = true;
+                Some(Expression::new_identifier(span, PARAMETER, ast))
+            };
+            fields.push(ClassElement::new_property_definition(
+                span,
+                PropertyDefinitionType::PropertyDefinition,
+                [],
+                PropertyKey::new_static_identifier(span, name, ast),
+                None,
+                value,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                ast,
+            ));
+        }
+        statements.splice(position..position, assignments);
+        Some(fields)
+    }
+}
+
+/// Gives every [`PARAMETER`] the name of the parameter it shares its span with, as oxc left
+/// it. By now the reference is in the constructor's body, which is visited after the parameters.
+#[derive(Default)]
+struct NameParameters<'a>(HashMap<u32, Ident<'a>>);
+
+impl<'a> VisitMut<'a> for NameParameters<'a> {
+    fn visit_formal_parameter(&mut self, param: &mut FormalParameter<'a>) {
+        if let Some(ident) = param.pattern.get_binding_identifier() {
+            self.0.insert(ident.span.start, ident.name);
+        }
+        walk_mut::walk_formal_parameter(self, param);
+    }
+
+    fn visit_identifier_reference(&mut self, ident: &mut IdentifierReference<'a>) {
+        if ident.name == PARAMETER
+            && let Some(name) = self.0.get(&ident.span.start)
+        {
+            ident.name = *name;
+        }
+    }
+}
+
+/// Whether `program` is JavaScript in which [`transform_program`] has nothing to change, so that
+/// Node.js can run the source as it is (issue #1013). Each check stands for one part of the
+/// transform: a part added there needs one here.
+fn runs_as_written(
+    program: &Program<'_>,
+    source_str: &str,
+    lowers_class_fields: bool,
+    lowers_top_level_await: bool,
+    expands_globs: bool,
+) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        /// Syntax that is always rewritten.
+        lowered: bool,
+        /// A class element that is rewritten when class fields are.
+        class_fields: bool,
+    }
+
+    impl<'a> Visit<'a> for Finder {
+        fn visit_jsx_element(&mut self, _it: &JSXElement<'a>) {
+            self.lowered = true;
+        }
+
+        fn visit_jsx_fragment(&mut self, _it: &JSXFragment<'a>) {
+            self.lowered = true;
+        }
+
+        fn visit_decorator(&mut self, _it: &Decorator<'a>) {
+            self.lowered = true;
+        }
+
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            self.lowered |=
+                it.kind.is_using() && !NATIVE_EXPLICIT_RESOURCE_MANAGEMENT.load(Ordering::Relaxed);
+            walk::walk_variable_declaration(self, it);
+        }
+
+        fn visit_class_element(&mut self, it: &ClassElement<'a>) {
+            match it {
+                ClassElement::AccessorProperty(_) => self.lowered = true,
+                ClassElement::PropertyDefinition(_) | ClassElement::StaticBlock(_) => {
+                    self.class_fields = true;
+                }
+                ClassElement::MethodDefinition(method) => {
+                    self.class_fields |= method.key.is_private_identifier();
+                }
+                ClassElement::TSIndexSignature(_) => {}
+            }
+            walk::walk_class_element(self, it);
+        }
+
+        // oxc's JSX transform adds a `displayName` to these, with or without JSX.
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            self.lowered |= it.callee.is_specific_id("createReactClass")
+                || it.callee.is_specific_member_access("React", "createClass");
+            walk::walk_call_expression(self, it);
+        }
+    }
+
+    let contains =
+        |text: &str| memchr::memmem::find(source_str.as_bytes(), text.as_bytes()).is_some();
+    // In the comments of a compiled file, `sourceMappingURL` names its source map and `sourceURL`
+    // the file it was built from. Stack traces would show that file, for `sourceURL` with the
+    // positions of the compiled one. The map of the transform keeps them on the file itself.
+    if !program.source_type.is_javascript()
+        || contains("sourceMappingURL=")
+        || contains("sourceURL=")
+        || (expands_globs && contains("glob"))
+        || (lowers_top_level_await && has_top_level_await(program))
+    {
+        return false;
+    }
+    let mut finder = Finder::default();
+    finder.visit_program(program);
+    !finder.lowered && !(finder.class_fields && lowers_class_fields)
 }
 
 /// Semantic analysis, transform and codegen for an already-parsed program. Split from
 /// parsing so the CommonJS sniff path can decide from the parse result and transform
-/// straight away, without a second parse.
+/// straight away, without a second parse. `glob_importer` is [`glob_importer`]'s answer.
 #[allow(clippy::too_many_arguments)]
 fn transform_program<'a>(
     allocator: &'a Allocator,
@@ -2504,25 +3569,37 @@ fn transform_program<'a>(
     compiler_options: Option<&CompilerOptions>,
     module_target: Option<Module>,
     enable_top_level_await: bool,
+    // The load hook runs the file as an ES module for its syntax, in a CommonJS package too.
+    has_module_syntax: bool,
     helper_module_name: Option<&str>,
     mut module_runner: Option<&mut ModuleRunner>,
+    glob_importer: Option<String>,
 ) -> Result<Output> {
+    let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     let legacy_decorators =
         compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
-    if !legacy_decorators && has_decorator(program, source_str) {
-        // A tsconfig only claims JavaScript files with `allowJs` (see
-        // `TsconfigSource::for_importer`), so `experimentalDecorators` alone never reaches one.
-        let allow_js =
-            if program.source_type.is_javascript() { " and `\"allowJs\": true`" } else { "" };
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!(
-                "Failed to transform {}: decorators require `\"experimentalDecorators\": true`\
-                 {allow_js} in a tsconfig.json that includes this file; standard (TC39) \
-                 decorators are not supported yet",
-                src_path.display()
-            ),
-        ));
+    if module_runner.is_none()
+        && runs_as_written(
+            program,
+            source_str,
+            !use_define_for_class_fields || legacy_decorators,
+            enable_top_level_await,
+            glob_importer.is_some(),
+        )
+    {
+        return Ok(Output { code: source_str.to_owned(), map: None });
+    }
+    let mut unnamed_parameters = false;
+    // A decorator cannot be written without an `@`, so most files skip the walk.
+    if !legacy_decorators
+        && program.source_type.is_typescript()
+        && memchr::memchr(b'@', source_str.as_bytes()).is_some()
+    {
+        let ast = AstBuilder::from_program(allocator, program);
+        let mut properties =
+            ParameterProperties { ast, use_define_for_class_fields, unnamed: false };
+        properties.visit_program(program);
+        unnamed_parameters = properties.unnamed;
     }
 
     // `with_enum_eval` pre-computes each enum member's value for the transformer.
@@ -2536,24 +3613,27 @@ fn transform_program<'a>(
     // JavaScript on its way out.
     let cts = is_cts(program.source_type);
 
-    let use_define_for_class_fields = use_define_for_class_fields(compiler_options);
     // `useDefineForClassFields` selects `[[Define]]` semantics; oxc's `setPublicClassFields`
     // assumption selects the opposite, `[[Set]]`, so it is the negation of it.
     let set_public_class_fields = !use_define_for_class_fields;
-    let legacy_decorators =
-        compiler_options.and_then(|c| c.experimental_decorators).unwrap_or(false);
     // Every Node.js release with `module.register()` runs class fields, `#private` members
     // and static blocks natively, so they are only lowered where the emitted class has to
     // differ from the source: `[[Set]]` field semantics, and legacy decorators, which are
-    // applied to the lowered class.
+    // applied to the lowered class. Standard decorators need no entry here: oxc lowers the
+    // classes that use them and leaves the others native.
     let lower_class_features = set_public_class_fields || legacy_decorators;
-    let TransformerReturn { diagnostics, .. } = Transformer::new(
+    let TransformerReturn { diagnostics, scoping, .. } = Transformer::new(
         allocator,
         src_path,
         &TransformOptions {
             assumptions: CompilerAssumptions { set_public_class_fields, ..Default::default() },
             decorator: DecoratorOptions {
                 legacy: legacy_decorators,
+                // Lowers standard (TC39) decorators and `accessor` fields, which no Node.js
+                // release parses. `None` would follow `env`, which has no target here, and leave
+                // both as written. With `legacy` it has to be `None`: oxc ignores the option there
+                // and reports a warning when it is set.
+                lower: (!legacy_decorators).then_some(true),
                 emit_decorator_metadata: compiler_options
                     .and_then(|c| c.emit_decorator_metadata)
                     .unwrap_or(false),
@@ -2650,20 +3730,20 @@ fn transform_program<'a>(
     if !diagnostics.is_empty() {
         // An ES module with top-level await cannot become CommonJS. `require()` of
         // one is Node.js' `ERR_REQUIRE_ASYNC_MODULE`, which code catches to fall back
-        // to `import()` (issue #842); a CommonJS file's top-level await is a syntax
+        // to `import()` (issue #842); a CommonJS script's top-level await is a syntax
         // error to Node.js instead.
         if matches!(module_target, Some(Module::CommonJS))
             && enable_top_level_await
             && has_top_level_await(program)
-            && !is_commonjs_file(src_path)
+            && (has_module_syntax || !is_commonjs_file(src_path))
         {
             return Err(require_async_module_error(src_path));
         }
-        let msg = join_errors(diagnostics.into_vec(), source_str, src_path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to transform {}:\n{}", src_path.display(), msg),
-        ));
+        return Err(diagnostics_error("transform", diagnostics.into_vec(), source_str, src_path));
+    }
+
+    if unnamed_parameters {
+        NameParameters::default().visit_program(program);
     }
 
     if cts {
@@ -2672,12 +3752,18 @@ fn transform_program<'a>(
         if has_cts_module_declaration(program) {
             return Err(cts_module_syntax_error(src_path));
         }
-        // The empty `export {}` the transform appends when it erases a file's last
-        // `import`/`export` would make Node.js detect module syntax and run the file as an
+        // An empty `export {}` would make Node.js detect module syntax and run the file as an
         // ES module, without `require` or `module`. It exports nothing, so drop it.
         program.body.retain(|statement| {
             !matches!(statement, Statement::ExportNamedDeclaration(decl) if decl.specifiers.is_empty())
         });
+    }
+
+    // After the TypeScript transform, as Vite's plugin runs after Vite's: what is left
+    // is JavaScript. The module runner below turns the generated imports into its calls.
+    if let Some(importer) = glob_importer {
+        let globs = import_glob::expand(allocator, &importer, program, &scoping, source_str);
+        report_watch_globs(globs);
     }
 
     let esm = matches!(module_target, Some(Module::Esm));
@@ -2699,8 +3785,17 @@ fn transform_program<'a>(
         }
     }
 
+    drop_arrow_parameter_comments(program);
+    // [`retain_lines`] cannot join a comment's lines, so one that takes more lines in the
+    // output than the source had room for would push the code after it down.
+    let print_comments = module_runner.is_none();
     let CodegenReturn { code, map, .. } = Codegen::new()
         .with_options(CodegenOptions {
+            comments: CommentOptions {
+                normal: print_comments,
+                jsdoc: print_comments,
+                ..Default::default()
+            },
             source_map_path: Some(src_path.to_path_buf()),
             ..Default::default()
         })
@@ -2711,6 +3806,33 @@ fn transform_program<'a>(
         return Ok(Output { code, map });
     }
     Ok(Output { code, map })
+}
+
+/// Drops the comments around the parentheses of an arrow function's parameters.
+///
+/// TypeScript allows a line break there where a type stands between, as in
+/// `return <T,> /* ... */ (x: T) => x` or `(x) // ...` before a return type. Printed without
+/// the type, the comment's line break makes `return` end early, and is a syntax error after
+/// `async` and before `=>`. A comment inside empty parentheses stays.
+fn drop_arrow_parameter_comments(program: &mut Program<'_>) {
+    struct Parameters(HashSet<NodeId>);
+
+    impl<'a> Visit<'a> for Parameters {
+        fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+            self.0.insert(it.params.node_id());
+            walk::walk_arrow_function_expression(self, it);
+        }
+    }
+
+    if program.comments.is_empty() {
+        return;
+    }
+    let mut parameters = Parameters(HashSet::default());
+    parameters.visit_program(program);
+    program.comments.retain(|comment| {
+        comment.placement == CommentPlacement::Dangling
+            || comment.node_id.get().is_none_or(|owner| !parameters.0.contains(&owner))
+    });
 }
 
 /// What the module runner asks of [`transform_program`] on top of the normal
@@ -2779,12 +3901,23 @@ fn hoisted_export<'s, 'a>(statement: &'s Statement<'a>) -> Option<(&'s str, &'s 
         return None;
     };
     let value = descriptor.properties.iter().find_map(|property| {
-        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-        if property.key.static_name().is_none_or(|key| key != "get") {
+        // The getter is `get: function () {}` or `get () {}`. The runner writes the shorthand
+        // as a method property named `get`, which `Object.defineProperty` reads as an
+        // accessor whatever the method's kind is.
+        let (key, body) = match property {
+            ObjectPropertyKind::ObjectProperty(property) => {
+                let Expression::FunctionExpression(getter) = &property.value else { return None };
+                (property.key.static_name()?, getter.body.as_ref()?.statements.as_slice())
+            }
+            ObjectPropertyKind::MethodProperty(method) => {
+                (method.key.static_name()?, method.value.body.as_ref()?.statements.as_slice())
+            }
+            _ => return None,
+        };
+        if key != "get" {
             return None;
         }
-        let Expression::FunctionExpression(getter) = &property.value else { return None };
-        match getter.body.as_ref()?.statements.as_slice() {
+        match body {
             [Statement::ReturnStatement(ret)] => ret.argument.as_ref(),
             _ => None,
         }
@@ -2831,6 +3964,20 @@ const IMPORT_STAR_HELPER: &str = "var __importStar = function (mod) { if (mod &&
 const EXPORT_STAR_HELPER: &str = "var __exportStar = function (m, exports) { for (const p in m) \
      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) \
      Object.defineProperty(exports, p, { enumerable: true, get: function () { return m[p]; } }); };";
+
+/// Ends a source that the load hook compiled to CommonJS, after its source map. When the CommonJS
+/// loader runs that file, Node.js gives the source to the `require()` hook. To compile it again
+/// would lose the columns of the source map. `compiled-file.mjs` has a copy of this.
+const COMPILED_BY_LOAD_HOOK: &str = "\n// Compiled by @oxc-node/core";
+
+/// Whether this source is the output of the load hook. A hook of the program can have added code.
+fn compiled_by_load_hook(source: &str) -> bool {
+    source.rsplit_once(COMPILED_BY_LOAD_HOOK).is_some_and(|(compiled, _)| {
+        let line = compiled.rfind('\n').map_or(0, |end| end + 1);
+        // A file of the program can contain the comment, but not after a source map.
+        compiled[line..].starts_with("//# sourceMappingURL=data:")
+    })
+}
 
 /// Whether this ES module is compiled to CommonJS, as `tsc` compiles it, instead of
 /// running as an ES module: a file whose package is `"type": "commonjs"` and whose
@@ -2940,17 +4087,49 @@ fn top_level_declarators<'p, 'a>(
         .flat_map(|declaration| declaration.declarations.iter())
 }
 
-/// Parses generated CommonJS into `allocator`, without mappings.
-fn parse_generated<'a>(
-    allocator: &'a Allocator,
+/// Gives every node it visits an ID of the program the builder is for. The parser numbers
+/// the nodes of each source from 1, and the codegen prints a comment at the node with its
+/// owner's ID, so generated nodes that kept theirs would take comments of that program.
+struct Renumber<'b, 'a>(&'b AstBuilder<'a>);
+
+impl<'a> Visit<'a> for Renumber<'_, 'a> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        kind.set_node_id(self.0.node_id());
+    }
+}
+
+/// Parses generated code of `source_type` for the program `ast` is for, without mappings.
+fn parse_generated_program<'a>(
+    ast: &AstBuilder<'a>,
     source: &str,
-) -> (oxc::allocator::Vec<'a, Directive<'a>>, oxc::allocator::Vec<'a, Statement<'a>>) {
+    source_type: SourceType,
+) -> Program<'a> {
+    let allocator = ast.allocator();
     let source = allocator.alloc_str(source);
     let ParserReturn { mut program, diagnostics, .. } =
-        Parser::new(allocator, source, SourceType::cjs()).parse();
+        Parser::new(allocator, source, source_type).parse();
     debug_assert!(diagnostics.is_empty(), "{diagnostics:?} in {source}");
     Unmap.visit_program(&mut program);
+    Renumber(ast).visit_program(&program);
+    program
+}
+
+/// Parses generated CommonJS for the program `ast` is for, without mappings.
+fn parse_generated<'a>(
+    ast: &AstBuilder<'a>,
+    source: &str,
+) -> (oxc::allocator::Vec<'a, Directive<'a>>, oxc::allocator::Vec<'a, Statement<'a>>) {
+    let program = parse_generated_program(ast, source, SourceType::cjs());
     (program.directives, program.body)
+}
+
+/// Parses generated ES module statements (`import`, `export`) for the program `ast` is for,
+/// without mappings.
+fn parse_generated_module<'a>(
+    ast: &AstBuilder<'a>,
+    source: &str,
+) -> oxc::allocator::Vec<'a, Statement<'a>> {
+    parse_generated_program(ast, source, SourceType::mjs()).body
 }
 
 /// `exports.name` for an export name, or `exports["name"]` when it is not an identifier.
@@ -3055,11 +4234,11 @@ fn top_level_bindings<'s>(statement: &'s Statement<'_>) -> (Vec<&'s str>, bool) 
 /// Runs after the runner transform has hoisted the imports and exports and dropped the
 /// imports' awaits. The caller has ruled out `import.meta` and top-level await.
 fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
-    struct Rewrite<'a> {
-        ast: AstBuilder<'a>,
+    struct Rewrite<'b, 'a> {
+        ast: &'b AstBuilder<'a>,
     }
 
-    impl<'a> VisitMut<'a> for Rewrite<'a> {
+    impl<'a> VisitMut<'a> for Rewrite<'_, 'a> {
         fn visit_expression(&mut self, expression: &mut Expression<'a>) {
             walk_mut::walk_expression(self, expression);
             if let Expression::CallExpression(call) = expression
@@ -3067,14 +4246,14 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
                 && let Some(source) =
                     call.arguments.first_mut().and_then(Argument::as_expression_mut)
             {
-                let source = source.take_in(&self.ast);
+                let source = source.take_in(self.ast);
                 let options = call
                     .arguments
                     .get_mut(1)
                     .and_then(Argument::as_expression_mut)
-                    .map(|options| options.take_in(&self.ast));
+                    .map(|options| options.take_in(self.ast));
                 *expression =
-                    Expression::new_import_expression(call.span, source, options, None, &self.ast);
+                    Expression::new_import_expression(call.span, source, options, None, self.ast);
             }
         }
 
@@ -3084,6 +4263,8 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
             }
         }
     }
+
+    let ast = AstBuilder::from_program(allocator, program);
 
     // `export const a = 1, b = f();` has `a` exported before `f()` runs, as `tsc` emits
     // `exports.a = 1, exports.b = f()`: one declaration per declarator gives each export
@@ -3103,7 +4284,7 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
                         kind,
                         declarations,
                         false,
-                        &AstBuilder::new(allocator),
+                        &ast,
                     ));
                 }
             }
@@ -3161,7 +4342,7 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
                 scoping.get_root_binding(name.as_str().into()).is_none()
                     && !scoping
                         .root_unresolved_references()
-                        .contains_key(&oxc::str::Ident::from(name.as_str()))
+                        .contains_key(&Ident::from(name.as_str()))
             })
             .expect("an unused name")
     });
@@ -3268,6 +4449,7 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
     }
 
     let mut prelude = String::from("\"use strict\";\n");
+    let helpers_start = prelude.len();
     prelude.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
     let mut cleared = Vec::new();
     let mut assigned_after: HashMap<usize, String> = HashMap::new();
@@ -3436,9 +4618,8 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
             helpers.push('\n');
         }
     }
-    prelude.insert_str(prelude.find("Object.defineProperty").unwrap_or(0), &helpers);
-
-    let (directives, prelude) = parse_generated(allocator, &prelude);
+    prelude.insert_str(helpers_start, &helpers);
+    let (directives, prelude) = parse_generated(&ast, &prelude);
     let mut body =
         oxc::allocator::Vec::with_capacity_in(program.body.len() + prelude.len(), &allocator);
     body.extend(prelude);
@@ -3448,10 +4629,10 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
             continue;
         }
         match replacements.remove(&index) {
-            Some(replacement) => body.extend(parse_generated(allocator, &replacement).1),
+            Some(replacement) => body.extend(parse_generated(&ast, &replacement).1),
             None if Some(index) == default_function => {
                 body.push(default_function_declaration(
-                    allocator,
+                    &ast,
                     statement,
                     default_name.as_deref().expect("named with the function"),
                 ));
@@ -3464,13 +4645,13 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
                         })
                     }) =>
                 {
-                    body.extend(exported_declarations(allocator, declaration.unbox(), &members));
+                    body.extend(exported_declarations(&ast, declaration.unbox(), &members));
                 }
                 statement => body.push(statement),
             },
         }
         if let Some(assignments) = assigned_after.remove(&index) {
-            body.extend(parse_generated(allocator, &assignments).1);
+            body.extend(parse_generated(&ast, &assignments).1);
         }
     }
     program.body = body;
@@ -3478,12 +4659,12 @@ fn lower_runner_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Program<
         program.directives.extend(directives);
     }
     if !members.is_empty() {
-        ExportedBindings { allocator, scoping: &scoping, members: &members }.visit_program(program);
+        ExportedBindings { ast: &ast, scoping: &scoping, members: &members }.visit_program(program);
     }
     if let Some(default_name) = &default_name {
         RenameDefault { name: allocator.alloc_str(default_name) }.visit_program(program);
     }
-    Rewrite { ast: AstBuilder::new(allocator) }.visit_program(program);
+    Rewrite { ast: &ast }.visit_program(program);
 }
 
 const SSR_EXPORT_DEFAULT: &str = "__vite_ssr_export_default__";
@@ -3509,8 +4690,8 @@ fn binding_symbol(declarator: &oxc::ast::ast::VariableDeclarator<'_>) -> Option<
 }
 
 /// One generated expression, without mappings.
-fn generated_expression<'a>(allocator: &'a Allocator, source: &str) -> Expression<'a> {
-    let (_, mut body) = parse_generated(allocator, &format!("{source};"));
+fn generated_expression<'a>(ast: &AstBuilder<'a>, source: &str) -> Expression<'a> {
+    let (_, mut body) = parse_generated(ast, &format!("{source};"));
     match body.pop() {
         Some(Statement::ExpressionStatement(statement)) => statement.unbox().expression,
         _ => unreachable!("{source} is an expression"),
@@ -3519,7 +4700,7 @@ fn generated_expression<'a>(allocator: &'a Allocator, source: &str) -> Expressio
 
 /// `const __vite_ssr_export_default__ = function () {}` as `function default_1() {}`.
 fn default_function_declaration<'a>(
-    allocator: &'a Allocator,
+    ast: &AstBuilder<'a>,
     statement: Statement<'a>,
     name: &str,
 ) -> Statement<'a> {
@@ -3528,7 +4709,7 @@ fn default_function_declaration<'a>(
     let Some(Expression::FunctionExpression(mut function)) = declarator.init.take() else {
         unreachable!("checked by the caller")
     };
-    let (_, mut named) = parse_generated(allocator, &format!("function {name}() {{}}"));
+    let (_, mut named) = parse_generated(ast, &format!("function {name}() {{}}"));
     let Some(Statement::FunctionDeclaration(mut named)) = named.pop() else { unreachable!() };
     function.r#type = FunctionType::FunctionDeclaration;
     function.id = named.id.take();
@@ -3539,7 +4720,7 @@ fn default_function_declaration<'a>(
 /// declarator is an assignment to its export (or nothing, without an initializer), and the
 /// others keep a declaration of their own.
 fn exported_declarations<'a>(
-    allocator: &'a Allocator,
+    ast: &AstBuilder<'a>,
     declaration: VariableDeclaration<'a>,
     members: &HashMap<SymbolId, String>,
 ) -> Vec<Statement<'a>> {
@@ -3550,26 +4731,21 @@ fn exported_declarations<'a>(
             && let Some(init) = declarator.init.take()
         {
             // Every binding of the pattern is a member: `[exports.a = 1] = v;`.
-            let builder = AstBuilder::new(allocator);
-            let target = pattern_target(allocator, declarator.id, members);
+            let target = pattern_target(ast, declarator.id, members);
             let assignment = Expression::new_assignment_expression(
                 declarator.span,
                 AssignmentOperator::Assign,
                 target,
                 init,
-                &builder,
+                ast,
             );
-            statements.push(Statement::new_expression_statement(
-                declarator.span,
-                assignment,
-                &builder,
-            ));
+            statements.push(Statement::new_expression_statement(declarator.span, assignment, ast));
             continue;
         }
         match binding_symbol(&declarator).and_then(|symbol| members.get(&symbol)) {
             Some(member) => {
                 let Some(init) = declarator.init.take() else { continue };
-                let (_, mut assignment) = parse_generated(allocator, &format!("{member} = 0;"));
+                let (_, mut assignment) = parse_generated(ast, &format!("{member} = 0;"));
                 let Some(Statement::ExpressionStatement(statement)) = assignment.last_mut() else {
                     unreachable!()
                 };
@@ -3582,7 +4758,7 @@ fn exported_declarations<'a>(
                 statements.extend(assignment);
             }
             None => {
-                let (_, mut kept) = parse_generated(allocator, &format!("{kind} binding;"));
+                let (_, mut kept) = parse_generated(ast, &format!("{kind} binding;"));
                 let Some(Statement::VariableDeclaration(kept_declaration)) = kept.last_mut() else {
                     unreachable!()
                 };
@@ -3606,7 +4782,11 @@ fn names_a_default(pattern: &BindingPattern<'_>) -> bool {
                 || names_a_default(&assignment.left)
         }
         BindingPattern::ArrayPattern(array) => {
-            array.elements.iter().flatten().any(names_a_default)
+            array
+                .elements
+                .iter()
+                .filter_map(ArrayPatternElement::as_binding_pattern)
+                .any(names_a_default)
                 || array.rest.as_ref().is_some_and(|rest| names_a_default(&rest.argument))
         }
         BindingPattern::ObjectPattern(object) => {
@@ -3619,31 +4799,26 @@ fn names_a_default(pattern: &BindingPattern<'_>) -> bool {
 /// `pattern` as an assignment target, its bindings replaced by the `exports` members
 /// they became.
 fn pattern_target<'a>(
-    allocator: &'a Allocator,
+    ast: &AstBuilder<'a>,
     pattern: BindingPattern<'a>,
     members: &HashMap<SymbolId, String>,
 ) -> AssignmentTarget<'a> {
-    let builder = AstBuilder::new(allocator);
     let maybe_default = |pattern: BindingPattern<'a>| match pattern {
         BindingPattern::AssignmentPattern(assignment) => {
             let assignment = assignment.unbox();
             AssignmentTargetMaybeDefault::new_assignment_target_with_default(
                 assignment.span,
-                pattern_target(allocator, assignment.left, members),
+                pattern_target(ast, assignment.left, members),
                 assignment.right,
-                &builder,
+                ast,
             )
         }
-        pattern => AssignmentTargetMaybeDefault::from(pattern_target(allocator, pattern, members)),
+        pattern => AssignmentTargetMaybeDefault::from(pattern_target(ast, pattern, members)),
     };
     let rest = |rest: Option<oxc::allocator::Box<'a, BindingRestElement<'a>>>| {
         rest.map(|rest| {
             let rest = rest.unbox();
-            AssignmentTargetRest::boxed(
-                rest.span,
-                pattern_target(allocator, rest.argument, members),
-                &builder,
-            )
+            AssignmentTargetRest::boxed(rest.span, pattern_target(ast, rest.argument, members), ast)
         })
     };
     match pattern {
@@ -3653,7 +4828,7 @@ fn pattern_target<'a>(
                 .get()
                 .and_then(|symbol| members.get(&symbol))
                 .expect("every binding of the pattern is a member");
-            let (_, mut body) = parse_generated(allocator, &format!("{member} = 0;"));
+            let (_, mut body) = parse_generated(ast, &format!("{member} = 0;"));
             match body.pop() {
                 Some(Statement::ExpressionStatement(statement)) => {
                     match statement.unbox().expression {
@@ -3666,33 +4841,42 @@ fn pattern_target<'a>(
         }
         BindingPattern::ArrayPattern(array) => {
             let array = array.unbox();
-            let mut elements =
-                oxc::allocator::Vec::with_capacity_in(array.elements.len(), &allocator);
-            elements.extend(array.elements.into_iter().map(|element| element.map(maybe_default)));
+            let mut elements = oxc::allocator::Vec::with_capacity_in(array.elements.len(), ast);
+            elements.extend(array.elements.into_iter().map(|element| {
+                match element {
+                    ArrayPatternElement::Elision(elision) => {
+                        ArrayAssignmentTargetElement::Elision(elision)
+                    }
+                    element => ArrayAssignmentTargetElement::from(maybe_default(
+                        BindingPattern::try_from(element)
+                            .expect("every non-elision element is a binding pattern"),
+                    )),
+                }
+            }));
             AssignmentTarget::new_array_assignment_target(
                 array.span,
                 elements,
                 rest(array.rest),
-                &builder,
+                ast,
             )
         }
         BindingPattern::ObjectPattern(object) => {
             let object = object.unbox();
             let mut properties =
-                oxc::allocator::Vec::with_capacity_in(object.properties.len(), &allocator);
+                oxc::allocator::Vec::with_capacity_in(object.properties.len(), ast);
             properties.extend(object.properties.into_iter().map(|property| {
                 AssignmentTargetProperty::new_assignment_target_property_property(
                     property.span,
                     property.key,
                     maybe_default(property.value),
-                    &builder,
+                    ast,
                 )
             }));
             AssignmentTarget::new_object_assignment_target(
                 object.span,
                 properties,
                 rest(object.rest),
-                &builder,
+                ast,
             )
         }
         BindingPattern::AssignmentPattern(_) => unreachable!("only inside an array or object"),
@@ -3785,7 +4969,7 @@ fn target_identifier<'t, 'a>(
 
 /// Reads and writes of a binding that became `exports.name` go through `exports.name`.
 struct ExportedBindings<'s, 'a> {
-    allocator: &'a Allocator,
+    ast: &'s AstBuilder<'a>,
     scoping: &'s Scoping,
     members: &'s HashMap<SymbolId, String>,
 }
@@ -3802,7 +4986,7 @@ impl<'a> VisitMut<'a> for ExportedBindings<'_, 'a> {
         if let Expression::Identifier(ident) = expression
             && let Some(member) = self.member(ident)
         {
-            *expression = generated_expression(self.allocator, member);
+            *expression = generated_expression(self.ast, member);
             return;
         }
         walk_mut::walk_expression(self, expression);
@@ -3813,7 +4997,7 @@ impl<'a> VisitMut<'a> for ExportedBindings<'_, 'a> {
         if let Expression::Identifier(ident) = call.callee.without_parentheses()
             && let Some(member) = self.member(ident)
         {
-            call.callee = generated_expression(self.allocator, &format!("(0, {member})"));
+            call.callee = generated_expression(self.ast, &format!("(0, {member})"));
         }
         walk_mut::walk_call_expression(self, call);
     }
@@ -3823,7 +5007,7 @@ impl<'a> VisitMut<'a> for ExportedBindings<'_, 'a> {
         if let Expression::Identifier(ident) = tagged.tag.without_parentheses()
             && let Some(member) = self.member(ident)
         {
-            tagged.tag = generated_expression(self.allocator, &format!("(0, {member})"));
+            tagged.tag = generated_expression(self.ast, &format!("(0, {member})"));
         }
         walk_mut::walk_tagged_template_expression(self, tagged);
     }
@@ -3833,7 +5017,7 @@ impl<'a> VisitMut<'a> for ExportedBindings<'_, 'a> {
             && let Some(member) = self.member(ident)
         {
             let Expression::AssignmentExpression(assignment) =
-                generated_expression(self.allocator, &format!("{member} = 0"))
+                generated_expression(self.ast, &format!("{member} = 0"))
             else {
                 unreachable!()
             };
@@ -3856,7 +5040,7 @@ impl<'a> VisitMut<'a> for ExportedBindings<'_, 'a> {
                 format!("({{ {key}: {member} }} = 0)")
             };
             let Expression::ParenthesizedExpression(parenthesized) =
-                generated_expression(self.allocator, &source)
+                generated_expression(self.ast, &source)
             else {
                 unreachable!()
             };
@@ -4105,11 +5289,22 @@ fn breaks_inside(line_starts: &[usize], mut ranges: Vec<(u32, u32)>) -> Vec<bool
 pub struct ResolveContext {
     /// Export conditions of the relevant `package.json`
     pub conditions: Vec<String>,
-    /// An object whose key-value pairs represent the assertions for the module to import
-    pub import_attributes: HashMap<String, String>,
+    /// An object whose key-value pairs represent the assertions for the module to import.
+    /// `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+    pub import_attributes: Either<HashMap<String, String>, Null>,
 
     #[napi(js_name = "parentURL")]
     pub parent_url: Option<String>,
+}
+
+impl ResolveContext {
+    /// The import attributes, or `None` for a request without any.
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        match &self.import_attributes {
+            Either::A(attributes) if !attributes.is_empty() => Some(attributes),
+            _ => None,
+        }
+    }
 }
 
 #[napi(object)]
@@ -4134,7 +5329,7 @@ impl FromNapiValue for OxcResolveOptions {
 }
 
 /// The files a tsconfig `paths` alias or `baseUrl` maps a bare `require()` request to,
-/// in the order to try them. Not checked on disk: `register.mjs` resolves each one with
+/// in the order to try them. Not checked on disk: `loader.mjs` resolves each one with
 /// Node.js' CommonJS resolution, ahead of the request itself.
 ///
 /// An import resolves through [`create_resolve`], which applies the importer's tsconfig
@@ -4143,9 +5338,9 @@ impl FromNapiValue for OxcResolveOptions {
 /// aliases it resolved as an ES module (#905).
 ///
 /// The config is the one [`create_resolve`] applies to `parent`
-/// ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
-/// bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
-/// read when this is the loader context's first resolution.
+/// ([`TsconfigSource::for_importer`]), and as there, nothing maps a relative request or a
+/// request from inside `node_modules`, and `"*"` or `"/*"` also maps an absolute path.
+/// `cwd` is only read when this is the loader context's first resolution.
 #[cfg_attr(feature = "napi", napi)]
 pub fn tsconfig_path_candidates(
     env: Env,
@@ -4161,7 +5356,7 @@ pub fn tsconfig_path_candidates(
 }
 
 fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<PathBuf> {
-    if !is_bare_specifier(specifier)
+    if !(is_bare_specifier(specifier) || Path::new(specifier).is_absolute())
         || parent.components().any(|component| component.as_os_str() == "node_modules")
     {
         return Vec::new();
@@ -4198,7 +5393,6 @@ fn path_alias_candidates(cwd: PathBuf, parent: &Path, specifier: &str) -> Vec<Pa
 }
 
 #[cfg_attr(feature = "napi", napi)]
-#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
 #[allow(clippy::type_complexity)]
 pub fn create_resolve<'env>(
     env: &'env Env,
@@ -4210,6 +5404,380 @@ pub fn create_resolve<'env>(
         FnArgs<(String, Option<ResolveContext>)>,
         Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
     >,
+) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
+    resolve_file(env, options, specifier, context, next_resolve, false)
+}
+
+/// `createResolve` for the hook that runs last: `nextResolve` is Node.js' own resolution. A file
+/// that the resolver found is then the answer, and Node.js does not resolve it a second time.
+/// The hooks of the first preload run last (`isFirstPreload`).
+#[cfg_attr(feature = "napi", napi)]
+#[allow(clippy::type_complexity)]
+pub fn create_last_resolve<'env>(
+    env: &'env Env,
+    options: OxcResolveOptions,
+    specifier: String,
+    context: ResolveContext,
+    next_resolve: Function<
+        'env,
+        FnArgs<(String, Option<ResolveContext>)>,
+        Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
+    >,
+) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
+    resolve_file(env, options, specifier, context, next_resolve, true)
+}
+
+/// The path of the file that `createResolve` finds for an import of `specifier` in the file
+/// `parent`, or `null` when it would leave the import to Node.js. `cwd` is only used by the first
+/// resolution of a thread.
+///
+/// For `require()`, which needs no URL and no format, so there is less to pass between JavaScript
+/// and Rust.
+#[cfg_attr(feature = "napi", napi)]
+pub fn resolve_for_require(
+    env: Env,
+    cwd: String,
+    parent: String,
+    specifier: String,
+    conditions: Vec<String>,
+) -> Result<Option<String>> {
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    if specifier.starts_with("node:")
+        || specifier.starts_with("nodejs:")
+        || specifier.starts_with("data:")
+        || BUILTIN_MODULES.contains(specifier.as_str())
+    {
+        return Ok(None);
+    }
+    let context = loader_context();
+    let (resolver, tsconfig_source) =
+        context.resolver_and_tsconfig.get_or_init(|| init_resolver(PathBuf::from(cwd)));
+    let found = find_file(
+        resolver,
+        tsconfig_source,
+        FileRequest {
+            specifier: &specifier,
+            file_specifier: &specifier,
+            is_file_url: is_file_url(&specifier),
+            parent: Some(Path::new(&parent)),
+            parent_is_directory: false,
+            conditions: &conditions,
+            preserve: preserve_symlinks(&env),
+            cwd: None,
+        },
+    )?;
+    Ok(found.resolution.ok().map(|resolution| resolution.path().to_string_lossy().into_owned()))
+}
+
+/// Whether an import names a file by its URL.
+///
+/// A `file:` URL is an absolute path in every form Node.js hands over,
+/// UNC `file://server/…` included. Schemes are case-insensitive, so
+/// `FILE://…` qualifies too; only the Windows UNC handling needs that
+/// spelling, so other platforms keep the plain prefix check.
+fn is_file_url(specifier: &str) -> bool {
+    if cfg!(windows) {
+        specifier.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    } else {
+        specifier.starts_with("file://")
+    }
+}
+
+/// A request to find a file for, see [`find_file`].
+struct FileRequest<'a> {
+    specifier: &'a str,
+    /// `specifier` as the URL parser of Node.js reads it.
+    file_specifier: &'a str,
+    /// Whether `file_specifier` is a `file:` URL.
+    is_file_url: bool,
+    /// The importing file, or a directory to resolve from.
+    parent: Option<&'a Path>,
+    parent_is_directory: bool,
+    conditions: &'a [String],
+    preserve: PreserveSymlinks,
+    /// Used without a `parent`.
+    cwd: Option<&'a Path>,
+}
+
+/// What [`find_file`] found.
+struct FoundFile<'a> {
+    resolution: std::result::Result<Resolution, ResolveError>,
+    /// The `?query` and `#fragment` of the request, which belong to the URL of the file.
+    suffix: &'a str,
+    resolver: Arc<Resolver>,
+}
+
+/// The file that the resolver finds for a request of an ES module.
+fn find_file<'a>(
+    base_resolver: &Resolver,
+    tsconfig_source: &TsconfigSource,
+    request: FileRequest<'a>,
+) -> Result<FoundFile<'a>> {
+    let FileRequest {
+        specifier,
+        file_specifier,
+        is_file_url,
+        parent,
+        parent_is_directory,
+        conditions,
+        preserve,
+        cwd,
+    } = request;
+    // The importing file itself, when the parent is a file. Discovery
+    // needs the file rather than its directory, because `TsconfigDiscovery::AutoStrict`
+    // matches a config's `files` / `include` / `exclude` against the file path.
+    // A directory parent has no file to discover from, as the entry point has not.
+    let parent_file = parent.filter(|_| !parent_is_directory);
+
+    // On POSIX, `//host/x.ts` is the URL `file://host/x.ts`, which Node.js rejects for any host
+    // but `localhost`. The resolver would read the path `/host/x.ts`, so only an alias that
+    // starts with `//` goes to it. `///x.ts` has no host, and on Windows it is a UNC path.
+    let names_host = || {
+        let separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+        let bytes = specifier.as_bytes();
+        if cfg!(windows)
+            || !specifier.starts_with('/')
+            || !separator(bytes.get(1))
+            || separator(bytes.get(2))
+        {
+            return false;
+        }
+        let tsconfig = match (tsconfig_source, parent_file) {
+            (TsconfigSource::Manual(tsconfig), _) => tsconfig.clone(),
+            (TsconfigSource::Auto, Some(parent_file)) => {
+                tsconfig_source.for_importer(base_resolver, parent_file, specifier)
+            }
+            _ => None,
+        };
+        !tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.paths.as_ref())
+            .is_some_and(|paths| paths.keys().any(|alias| alias.starts_with("//")))
+    };
+
+    let mut order = extension_order(parent, parent_file);
+    // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
+    // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
+    // has no parent URL: a preload's parent is the working directory.
+    let symlinks = !if parent.is_none() {
+        preserve.preserve_symlinks_main
+    } else {
+        preserve.preserve_symlinks
+    };
+    let directory = match parent {
+        Some(directory) if parent_is_directory => directory,
+        Some(parent_file) => parent_file
+            .parent()
+            .ok_or_else(|| Error::new(Status::GenericFailure, "Parent URL is not a file URL"))?,
+        None => cwd.expect("parentless resolution has a cwd"),
+    };
+    tracing::debug!(directory = ?directory);
+
+    // What the resolver is asked for — the directory to resolve from and the
+    // specifier — or `None` when it cannot be asked exactly and Node's own
+    // resolution has to answer, and the `?query` / `#fragment` the resolved URL
+    // carries. A file URL — and, in ESM, a relative or absolute-path specifier —
+    // is a URL reference: its pathname is percent-encoded (`./dep%23x.ts` names
+    // `dep#x.ts`) and a raw `?` or `#` starts its query or fragment (issues
+    // #837, #856). The resolver reads specifiers as paths, so the pathname is
+    // decoded here and its characters escaped, and the query and fragment are
+    // kept back from it and put on the URL it resolves to, as Node.js does. An
+    // encoded separator or a malformed escape is never decoded: Node rejects it.
+    // `require()` never gets here: `loader.mjs` leaves it to Node.js' own
+    // CommonJS resolution, which reads its specifier as a path.
+    let is_path_reference = specifier.starts_with("./")
+        || specifier.starts_with("../")
+        // `//host/…` is an alias, or a UNC path on Windows: see `names_host`.
+        || specifier.starts_with('/') && !matches!(specifier.as_bytes().get(1), Some(b'/' | b'\\'));
+    let mut suffix = "";
+    let request = if is_file_url {
+        let pathname = url_path(file_specifier);
+        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
+            None
+        } else {
+            suffix = &file_specifier[pathname.len()..];
+            // For any other URL, such as one with a host on POSIX, Node.js raises its own error.
+            file_url_to_path(file_specifier)
+                .filter(|path| path.is_absolute())
+                .and_then(|path| resolver_request(Path::new("/"), &path.to_string_lossy()))
+        }
+    } else if is_path_reference
+        // `memchr3` takes at most three bytes, and two passes still beat one
+        // pass of a `char` set, which decodes every character.
+        && (memchr::memchr3(b'%', b'\\', b'?', specifier.as_bytes()).is_some()
+            || memchr::memchr(b'#', specifier.as_bytes()).is_some())
+    {
+        let pathname = url_path(specifier);
+        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
+            None
+        } else {
+            suffix = &specifier[pathname.len()..];
+            if names_exact_file(pathname) {
+                order = ExtensionOrder::Exact;
+            }
+            // A raw `\` is a `/` to the URL parser (`./dir\a.ts` names
+            // `dir/a.ts`), while the resolver would read it as a POSIX
+            // file-name character. Escapes that do not decode to UTF-8
+            // (`%FF`) are malformed to Node too.
+            let pathname_slashes = pathname.replace('\\', "/");
+            decode_url_path(&pathname_slashes)
+                .and_then(|decoded| resolver_request(directory, &decoded))
+        }
+    } else if names_host() {
+        None
+    } else {
+        Some((Cow::Borrowed(directory), Cow::Borrowed(specifier)))
+    };
+    let shared = resolver_for_conditions(base_resolver, conditions, order, symlinks, false);
+    let resolver = shared.as_ref();
+
+    let resolve = |resolver: &Resolver| match (&request, is_file_url, tsconfig_source, parent_file)
+    {
+        // The fallback below hands the specifier to Node's own resolution,
+        // which reads the URL exactly or raises Node's own error.
+        (None, ..) => Err(ResolveError::NotFound(specifier.to_owned())),
+        (Some((directory, resolver_specifier)), true, ..) => {
+            resolver.resolve(directory, resolver_specifier)
+        }
+        // `Resolver::resolve` only ever consults a *manually* configured tsconfig,
+        // so under `TsconfigDiscovery::AutoStrict` it would silently ignore `paths` and
+        // `baseUrl`. The obvious alternative, `resolve_file`, rediscovers the
+        // config itself, which would bypass `for_path` — losing both its
+        // JavaScript probe and its "a broken ancestor config means no config"
+        // error handling. `resolve_with_context` is the API that takes an
+        // already-resolved config, so the importer's config is worked out once,
+        // in one place, and handed straight to the resolver. The entry-point
+        // case (no parent URL, only a working directory) has no file to discover
+        // from and still goes through `resolve`.
+        (Some((directory, resolver_specifier)), false, TsconfigSource::Auto, Some(parent_file)) => {
+            let tsconfig = tsconfig_source.for_importer(resolver, parent_file, specifier);
+            resolver.resolve_with_context(
+                directory,
+                resolver_specifier,
+                tsconfig.as_deref(),
+                &mut ResolverContext::default(),
+            )
+        }
+        (Some((directory, resolver_specifier)), ..) => {
+            resolver.resolve(directory, resolver_specifier)
+        }
+    };
+    let mut resolution = resolve(resolver);
+    // oxc's own answer, before any fallback below.
+    let failed = resolution.is_err();
+    let is_dependency_source =
+        |resolved: &Resolution| in_node_modules(resolved.path()) && is_source(resolved.path());
+    let package_resolver = || {
+        resolver_for_conditions(base_resolver, conditions, ExtensionOrder::Package, symlinks, false)
+    };
+    // TypeScript first is for the project's own files. A package that ships its
+    // `.ts` (or `.jsx`) sources beside the compiled `.js` is still run from what
+    // it compiled, as it is when the package imports itself. When the source
+    // or named order lands on an extension it tries ahead of the package order,
+    // the request is resolved again with the package order. Any other result means
+    // the files tried before it are absent, so the package order picks it too,
+    // except for a `.jsx` specifier that lands on `.js`: the package order has
+    // no `.jsx` alias, and the `.js` is kept, as tsc and tsx resolve it.
+    if order != ExtensionOrder::Package
+        && let Ok(resolved) = &resolution
+        && is_dependency_source(resolved)
+    {
+        resolution = resolve(&package_resolver());
+    }
+
+    // The config whose `paths` and `baseUrl` apply to the request.
+    let importer_tsconfig = || match (tsconfig_source, parent_file, is_file_url) {
+        (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
+        (TsconfigSource::Auto, Some(parent_file), false) => {
+            tsconfig_source.for_importer(resolver, parent_file, specifier)
+        }
+        _ => None,
+    };
+
+    // `paths` can map a request to the type declarations written for it
+    // (`"pkg": ["./types/pkg.d.ts"]`). They hold no code, so the request is resolved as if they,
+    // and every other file that cannot be loaded, were missing: to the alias's next targets,
+    // then `baseUrl`, then the package. When none of them has code, as for an alias to shared
+    // types, the declaration file is kept and loads as an empty module.
+    if let Ok(mapped) = &resolution
+        && is_declaration_file(mapped.path())
+        && is_bare_specifier(specifier)
+        && !is_declaration_file(Path::new(specifier))
+        && let Some((directory, resolver_specifier)) = &request
+        && let Some(tsconfig) = importer_tsconfig()
+    {
+        let resolve = |order: ExtensionOrder| {
+            let resolver =
+                resolver_for_conditions(base_resolver, conditions, order, symlinks, true);
+            let tried = &mut ResolverContext::default();
+            let found = resolver.resolve_with_context(
+                directory,
+                resolver_specifier,
+                Some(&tsconfig),
+                tried,
+            );
+            // Any of these files would run instead of what is found.
+            for path in watch_candidates(&tried.missing_dependencies) {
+                if can_load(path) {
+                    report_watch_path(path);
+                }
+            }
+            found
+        };
+        let mut found = resolve(order);
+        if order != ExtensionOrder::Package && found.as_ref().is_ok_and(is_dependency_source) {
+            found = resolve(ExtensionOrder::Package);
+        }
+        match found {
+            Ok(found) if can_load(found.path()) => resolution = Ok(found),
+            // A malformed `package.json`, which other aliases do not get past either.
+            Err(error @ ResolveError::Json(_)) => resolution = Err(error),
+            _ => {}
+        }
+    }
+
+    // A file that does not exist yet can still be created, so a watch parent
+    // learns every path the resolver tried (`x.ts` for `./x.js`, `dir/index.ts`,
+    // a `paths` alias's targets). It runs ahead of the early returns below, so a
+    // request with import attributes (`./data.json` with `type: "json"`) is
+    // covered too. The paths are asked of the resolver again rather than
+    // collected on every resolve, which keeps the hot path as it is: only a
+    // failure while watching pays for the second run.
+    if watching()
+        && failed
+        && !parent.is_some_and(in_node_modules)
+        && let Some((directory, resolver_specifier)) = &request
+    {
+        // The config the failed resolve used.
+        let tsconfig = importer_tsconfig();
+        let mut resolve_context = ResolverContext::default();
+        let _ = resolver.resolve_with_context(
+            directory,
+            resolver_specifier,
+            tsconfig.as_deref(),
+            &mut resolve_context,
+        );
+        for path in watch_candidates(&resolve_context.missing_dependencies) {
+            report_watch_path(path);
+        }
+    }
+
+    Ok(FoundFile { resolution, suffix, resolver: shared })
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
+#[allow(clippy::type_complexity)]
+fn resolve_file<'env>(
+    env: &'env Env,
+    options: OxcResolveOptions,
+    specifier: String,
+    context: ResolveContext,
+    next_resolve: Function<
+        'env,
+        FnArgs<(String, Option<ResolveContext>)>,
+        Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>,
+    >,
+    next_is_node: bool,
 ) -> Result<Either<ResolveFnOutput, PromiseRaw<'env, ResolveFnOutput>>> {
     let _environment = LoaderEnvironmentGuard::from_env(env)?;
     tracing::debug!(specifier = ?specifier, context = ?context);
@@ -4269,25 +5837,17 @@ pub fn create_resolve<'env>(
         })
     });
 
-    // A `file:` URL is an absolute path in every form Node.js hands over,
-    // UNC `file://server/…` included. Schemes are case-insensitive, so
-    // `FILE://…` qualifies too; only the Windows UNC handling needs that
-    // spelling, so other platforms keep the plain prefix check.
-    #[cfg(windows)]
-    let is_absolute_path =
-        file_specifier.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
-    #[cfg(not(windows))]
-    let is_absolute_path = file_specifier.starts_with("file://");
+    let is_file_url = is_file_url(file_specifier);
 
-    // The path of the parent URL, a file or a directory.
-    let parent =
-        match context.parent_url.as_deref() {
-            Some(parent) => Some(file_url_to_path(parent).ok_or_else(|| {
-                Error::new(Status::GenericFailure, "Parent URL is not a file URL")
-            })?),
-            None => None,
-        };
-    let parent = parent.as_deref();
+    // The path of the parent URL, a file or a directory. Node.js resolves for any other parent,
+    // such as the `data:` of a `module.register()` call without a parent URL.
+    let parent = match context.parent_url.as_deref().map(file_url_to_path) {
+        Some(None) => {
+            let resolved = add_short_circuit(specifier, None, context, next_resolve)?;
+            return fixup_typescript_dep_format(resolved);
+        }
+        parent => parent.flatten(),
+    };
     // A parent URL that ends in `/` is the directory to resolve from, not a file:
     // Node.js resolves `--import` preloads from `pathToFileURL(cwd + "/")`, which
     // is `file:///` when the working directory is `/` (issue #862).
@@ -4295,189 +5855,27 @@ pub fn create_resolve<'env>(
         let path = url_path(parent);
         path.ends_with('/') || path.ends_with('\\')
     });
-    // The importing file itself, when the parent URL is a file's. Discovery
-    // needs the file rather than its directory, because `TsconfigDiscovery::Auto`
-    // matches a config's `files` / `include` / `exclude` against the file path.
-    // A directory parent has no file to discover from, as the entry point has not.
-    let parent_file = parent.filter(|_| !parent_is_directory);
-
-    let in_node_modules =
-        |path: &Path| path.to_str().is_some_and(|path| path.contains(NODE_MODULES_PATH));
-    let order = extension_order(parent, parent_file);
-    // Node.js keeps a symlinked path under `--preserve-symlinks`, and the entry
-    // point's under `--preserve-symlinks-main` (issue #845). Only the entry point
-    // has no parent URL: a preload's parent is the working directory.
     let preserve = preserve_symlinks(env);
-    let symlinks = !if parent.is_none() {
-        preserve.preserve_symlinks_main
-    } else {
-        preserve.preserve_symlinks
-    };
-    let resolver = resolver_for_conditions(base_resolver, &context.conditions, order, symlinks);
-    let resolver = resolver.as_ref();
-
-    let directory = match parent {
-        Some(directory) if parent_is_directory => directory,
-        Some(parent_file) => parent_file
-            .parent()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "Parent URL is not a file URL"))?,
-        None => cwd.as_deref().expect("parentless resolution has a cwd"),
-    };
-    tracing::debug!(directory = ?directory);
-
-    // What the resolver is asked for — the directory to resolve from and the
-    // specifier — or `None` when it cannot be asked exactly and Node's own
-    // resolution has to answer, and the `?query` / `#fragment` the resolved URL
-    // carries. A file URL — and, in ESM, a relative or absolute-path specifier —
-    // is a URL reference: its pathname is percent-encoded (`./dep%23x.ts` names
-    // `dep#x.ts`) and a raw `?` or `#` starts its query or fragment (issues
-    // #837, #856). The resolver reads specifiers as paths, so the pathname is
-    // decoded here and its characters escaped, and the query and fragment are
-    // kept back from it and put on the URL it resolves to, as Node.js does. An
-    // encoded separator or a malformed escape is never decoded: Node rejects it.
-    // `require()` never gets here: `register.mjs` leaves it to Node.js' own
-    // CommonJS resolution, which reads its specifier as a path.
-    let is_path_reference = specifier.starts_with("./")
-        || specifier.starts_with("../")
-        // `//host/…` is a network-path reference whose first segment is the
-        // file URL's host, not a directory: Node's URL resolver answers it.
-        || specifier.starts_with('/') && !matches!(specifier.as_bytes().get(1), Some(b'/' | b'\\'));
-    let mut suffix = "";
-    let request = if is_absolute_path {
-        let pathname = url_path(file_specifier);
-        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
-            None
-        } else {
-            let specifier_path = file_url_to_path(file_specifier)
-                .ok_or_else(|| Error::new(Status::GenericFailure, "Specifier is not a file URL"))?;
-            suffix = &file_specifier[pathname.len()..];
-            resolver_request(Path::new("/"), &specifier_path.to_string_lossy())
-        }
-    } else if is_path_reference
-        // `memchr3` takes at most three bytes, and two passes still beat one
-        // pass of a `char` set, which decodes every character.
-        && (memchr::memchr3(b'%', b'\\', b'?', specifier.as_bytes()).is_some()
-            || memchr::memchr(b'#', specifier.as_bytes()).is_some())
-    {
-        let pathname = url_path(&specifier);
-        if has_encoded_separator(pathname) || has_malformed_escape(pathname) {
-            None
-        } else {
-            suffix = &specifier[pathname.len()..];
-            // A raw `\` is a `/` to the URL parser (`./dir\a.ts` names
-            // `dir/a.ts`), while the resolver would read it as a POSIX
-            // file-name character. Escapes that do not decode to UTF-8
-            // (`%FF`) are malformed to Node too.
-            let pathname_slashes = pathname.replace('\\', "/");
-            decode_url_path(&pathname_slashes)
-                .and_then(|decoded| resolver_request(directory, &decoded))
-        }
-    } else {
-        Some((Cow::Borrowed(directory), Cow::Borrowed(specifier.as_str())))
-    };
-    // The resolved file's URL, with the query and fragment kept back above.
+    let FoundFile { resolution, suffix, resolver } = find_file(
+        base_resolver,
+        tsconfig_source,
+        FileRequest {
+            specifier: &specifier,
+            file_specifier,
+            is_file_url,
+            parent: parent.as_deref(),
+            parent_is_directory,
+            conditions: &context.conditions,
+            preserve,
+            cwd: cwd.as_deref(),
+        },
+    )?;
+    // The resolved file's URL, with the query and fragment of the request.
     let url_of = |resolution: &Resolution| {
         let mut url = oxc_resolved_path_to_url(resolution);
         url.push_str(suffix);
         url
     };
-
-    let resolve =
-        |resolver: &Resolver| match (&request, is_absolute_path, tsconfig_source, parent_file) {
-            // The fallback below hands the specifier to Node's own resolution,
-            // which reads the URL exactly or raises Node's own error.
-            (None, ..) => Err(ResolveError::NotFound(specifier.clone())),
-            (Some((directory, resolver_specifier)), true, ..) => {
-                resolver.resolve(directory, resolver_specifier)
-            }
-            // `Resolver::resolve` only ever consults a *manually* configured tsconfig,
-            // so under `TsconfigDiscovery::Auto` it would silently ignore `paths` and
-            // `baseUrl`. The obvious alternative, `resolve_file`, rediscovers the
-            // config itself, which would bypass `for_path` — losing both its
-            // JavaScript probe and its "a broken ancestor config means no config"
-            // error handling. `resolve_with_context` is the API that takes an
-            // already-resolved config, so the importer's config is worked out once,
-            // in one place, and handed straight to the resolver. The entry-point
-            // case (no parent URL, only a working directory) has no file to discover
-            // from and still goes through `resolve`.
-            (
-                Some((directory, resolver_specifier)),
-                false,
-                TsconfigSource::Auto,
-                Some(parent_file),
-            ) => {
-                let tsconfig = tsconfig_source.for_importer(resolver, parent_file, &specifier);
-                resolver.resolve_with_context(
-                    directory,
-                    resolver_specifier,
-                    tsconfig.as_deref(),
-                    &mut ResolverContext::default(),
-                )
-            }
-            (Some((directory, resolver_specifier)), ..) => {
-                resolver.resolve(directory, resolver_specifier)
-            }
-        };
-    let mut resolution = resolve(resolver);
-    // oxc's own answer, before any fallback below.
-    let failed = resolution.is_err();
-    // TypeScript first is for the project's own files. A package that ships its
-    // `.ts` (or `.jsx`) sources beside the compiled `.js` is still run from what
-    // it compiled, as it is when the package imports itself. When the source
-    // or named order lands on an extension it tries ahead of the package order,
-    // the request is resolved again with the package order. Any other result means
-    // the files tried before it are absent, so the package order picks it too,
-    // except for a `.jsx` specifier that lands on `.js`: the package order has
-    // no `.jsx` alias, and the `.js` is kept, as tsc and tsx resolve it.
-    if order != ExtensionOrder::Package
-        && let Ok(resolved) = &resolution
-        && in_node_modules(resolved.path())
-        && resolved
-            .path()
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| SOURCE_FIRST_EXTENSIONS.contains(&ext))
-    {
-        let package_resolver = resolver_for_conditions(
-            base_resolver,
-            &context.conditions,
-            ExtensionOrder::Package,
-            symlinks,
-        );
-        resolution = resolve(&package_resolver);
-    }
-
-    // A file that does not exist yet can still be created, so a watch parent
-    // learns every path the resolver tried (`x.ts` for `./x.js`, `dir/index.ts`,
-    // a `paths` alias's targets). It runs ahead of the early returns below, so a
-    // request with import attributes (`./data.json` with `type: "json"`) is
-    // covered too. The paths are asked of the resolver again rather than
-    // collected on every resolve, which keeps the hot path as it is: only a
-    // failure while watching pays for the second run.
-    if watching()
-        && failed
-        && !parent.is_some_and(in_node_modules)
-        && let Some((directory, resolver_specifier)) = &request
-    {
-        // The config the failed resolve used.
-        let tsconfig = match (tsconfig_source, parent_file, is_absolute_path) {
-            (TsconfigSource::Manual(tsconfig), ..) => tsconfig.clone(),
-            (TsconfigSource::Auto, Some(parent_file), false) => {
-                tsconfig_source.for_importer(resolver, parent_file, &specifier)
-            }
-            _ => None,
-        };
-        let mut resolve_context = ResolverContext::default();
-        let _ = resolver.resolve_with_context(
-            directory,
-            resolver_specifier,
-            tsconfig.as_deref(),
-            &mut resolve_context,
-        );
-        for path in watch_candidates(&resolve_context.missing_dependencies) {
-            report_watch_path(path);
-        }
-    }
 
     // JSON modules, resolved with oxc-node's own resolver so that tsconfig `paths`, package
     // `exports` and conditions apply to them like they do to everything else. Deciding this
@@ -4501,11 +5899,11 @@ pub fn create_resolve<'env>(
     // and `commonjs-typescript` send a dependency this process transforms
     // back to Node.js' type-stripping translator, which refuses
     // `node_modules` outright before `load` can run (issue #821).
-    if !context.import_attributes.is_empty() {
+    if let Some(attributes) = context.attributes() {
         tracing::debug!(
             "short-circuiting import attributes resolve: {}, attributes: {:?}",
             specifier,
-            context.import_attributes
+            attributes
         );
         return fixup_typescript_dep_format(next_resolve.call((specifier, Some(context)).into())?);
     };
@@ -4514,6 +5912,8 @@ pub fn create_resolve<'env>(
         tracing::debug!(resolution = ?resolution, "resolved");
         let p = resolution.path();
         let url = url_of(&resolution);
+        // The entry point has checks of its own in Node.js, such as for `--input-type`.
+        let settled = next_is_node && context.parent_url.is_some() && node_keeps_url(p, &url);
         // `node_modules` files keep the `null` format so Node.js delegates `load`
         // to its own implementation — the load hook cannot report "skip"
         // otherwise (see #189). The exception: files this process is asked to
@@ -4524,9 +5924,8 @@ pub fn create_resolve<'env>(
         // `.wasm`, addons) stay deferred either way.
         let transformable_dependency =
             || deps_mode().resolves_format(p.extension().and_then(|ext| ext.to_str()));
-        if !p.to_str().map(|p| p.contains(NODE_MODULES_PATH)).unwrap_or(false)
-            || transformable_dependency()
-        {
+        let is_dependency = in_node_modules(p);
+        if !is_dependency || transformable_dependency() {
             let format = {
                 let ext = p.extension().and_then(|ext| ext.to_str());
 
@@ -4540,50 +5939,48 @@ pub fn create_resolve<'env>(
                             // importer's.
                             if (ext == "ts" || ext == "tsx")
                                 && let Some(default_module) = default_module_from_tsconfig(
-                                    tsconfig_source.for_path(resolver, p).as_deref(),
+                                    tsconfig_source.for_path(&resolver, p).as_deref(),
                                 )
                             {
                                 return Some(default_module);
                             }
-                            match resolution.module_type() {
-                                Some(ModuleType::Module) => Some("module"),
-                                Some(ModuleType::CommonJs) => Some("commonjs"),
+                            match ext {
+                                "js" | "ts" | "jsx" | "tsx" | "es" | "es6" => None,
                                 // `.wasm` and other non-JavaScript formats have their
-                                // own answer; keep the previous CommonJS default
-                                // rather than reclassify them by package type.
-                                Some(_) => Some("commonjs"),
-                                // `esm_file_format` consults the package `type` only
-                                // for `.js`/`.ts`, and Node's own ESM_FILE_FORMAT
-                                // also answers with it for extensionless files.
-                                // Extend the fallback to the other source
-                                // extensions oxc registers; every other extension
-                                // keeps the CommonJS default.
-                                None => match ext {
-                                    "js" | "ts" | "jsx" | "tsx" | "es" | "es6" => None,
-                                    _ => Some("commonjs"),
-                                },
+                                // own answer; keep the CommonJS default rather than
+                                // reclassify them by package type.
+                                _ => Some("commonjs"),
                             }
                         }
                     })
-                    // Extensions the loader accepts but the resolver does not
-                    // classify (`.jsx`/`.tsx`/`.es`/`.es6`), plus extensionless
-                    // files, fall back to the resolved package.json `type`:
-                    // `"type": "module"` files run as ESM.
+                    // Node's own ESM_FILE_FORMAT also answers with the package `type`
+                    // for extensionless files, and the source extensions oxc registers
+                    // are treated the same way.
                     .or_else(|| {
-                        resolution
-                            .package_json()
-                            .and_then(|package_json| package_json.r#type())
-                            .map(|ty| match ty {
-                                PackageType::Module => "module",
-                                PackageType::CommonJs => "commonjs",
-                            })
+                        declared_format(&state, base_resolver, p, Some(&resolution), is_dependency)
                     })
                     .unwrap_or("commonjs");
                 tracing::debug!(path = ?p, format = ?format);
                 format
             };
+            if settled {
+                return Ok(Either::A(settled_output(url, Some(format))));
+            }
             return add_short_circuit(url, Some(format), context, next_resolve);
         } else {
+            if settled {
+                // Not the entry point, which `--preserve-symlinks-main` is for.
+                let resolver = resolver_for_conditions(
+                    base_resolver,
+                    &context.conditions,
+                    ExtensionOrder::Package,
+                    !preserve.preserve_symlinks,
+                    false,
+                );
+                if let Some(format) = package_file_format(&state, &resolver, p) {
+                    return Ok(Either::A(settled_output(url, format)));
+                }
+            }
             return add_short_circuit(url, None, context, next_resolve);
         }
     }
@@ -4606,7 +6003,8 @@ pub fn create_resolve<'env>(
 /// The format to report for a JSON module: `json` when the caller wrote an import
 /// attribute, `module` otherwise so that [`load`] can synthesise its named exports.
 fn json_format(context: &ResolveContext) -> &'static str {
-    if context.import_attributes.contains_key("type") { "json" } else { "module" }
+    let has_type = context.attributes().is_some_and(|attributes| attributes.contains_key("type"));
+    if has_type { "json" } else { "module" }
 }
 
 // Same rationale as `ResolveContext` above: kept compiled for marshalling
@@ -4646,6 +6044,11 @@ pub fn load<'env>(
     >,
     helper_module_name: Option<String>,
 ) -> Result<Either<LoadFnOutput, PromiseRaw<'env, LoadFnOutput>>> {
+    // A worker can have a `process.env` of its own, and the transform reads `OXC_IMPORT_GLOB`.
+    // The environment comes from the callback: embedders call this without an `Env`.
+    let env = Env::from_raw(next_load.value().env);
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    settle_maps_with_source(&env);
     tracing::debug!(url = ?url, context = ?context, "load");
     if url.starts_with("data:") || {
         match context.format {
@@ -4660,11 +6063,15 @@ pub fn load<'env>(
     }
 
     let loaded = next_load.call((url.clone(), Some(context)).into())?;
+    // A hook of the program can resolve the first file that this loads.
     let context_state = loader_context();
-    let (resolver, tsconfig_source) = context_state
-        .resolver_and_tsconfig
-        .get()
-        .ok_or_else(|| Error::new(Status::GenericFailure, "Failed to get resolver and tsconfig"))?;
+    let (resolver, tsconfig_source) = match context_state.resolver_and_tsconfig.get() {
+        Some(initialized) => initialized,
+        None => {
+            let cwd = env::current_dir()?;
+            context_state.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd))
+        }
+    };
 
     // `url` is a `file://` URL here. Auto discovery needs the plain absolute
     // path: `find_tsconfig` bails out on anything that is not absolute, so
@@ -4684,6 +6091,7 @@ pub fn load<'env>(
         // there; the callback outlives this function and must be `'static`.
         Either::B(promise) => promise
             .then(move |ctx| {
+                let _environment = LoaderEnvironmentGuard::from_env(&ctx.env)?;
                 transform_output(
                     url,
                     ctx.value,
@@ -4762,11 +6170,7 @@ fn load_commonjs_esm(
     // From here on the file is handed back transformed, so surface parse errors exactly
     // as the source-bearing path would.
     if !diagnostics.is_empty() {
-        let msg = join_errors(diagnostics.into_vec(), source, &path);
-        return Err(Error::new(
-            Status::GenericFailure,
-            format!("Failed to parse {}:\n{}", path.display(), msg),
-        ));
+        return Err(diagnostics_error("parse", diagnostics.into_vec(), source, &path));
     }
     // Where `tsc` would compile it to CommonJS, it stays CommonJS, compiled here and
     // handed back with its source: `cjs-module-lexer` reads an ES module importer's named
@@ -4782,13 +6186,16 @@ fn load_commonjs_esm(
             resolved_compiler_options,
             Some(Module::CommonJS),
             false,
+            true,
             helper_module_name.as_deref(),
             Some(&mut ModuleRunner::commonjs()),
+            glob_importer(&module_record, &path, None),
         )?;
         tracing::debug!("loaded {} format: commonjs", url);
+        let source = code_with_inline_map(transformed, COMPILED_BY_LOAD_HOOK);
         return Ok(Some(LoadFnOutput {
             format: "commonjs".to_owned(),
-            source: Some(Either4::B(Uint8Array::from_string(code_with_inline_map(transformed)))),
+            source: Some(Either4::A(source)),
             response_url: Some(url.to_owned()),
         }));
     }
@@ -4804,13 +6211,15 @@ fn load_commonjs_esm(
         resolved_compiler_options,
         Some(Module::Esm),
         false,
+        true,
         helper_module_name.as_deref(),
         None,
+        glob_importer(&module_record, &path, None),
     )?;
     tracing::debug!("loaded {} format: module", url);
     Ok(Some(LoadFnOutput {
         format: "module".to_owned(),
-        source: Some(Either4::B(Uint8Array::from_string(code_with_inline_map(transformed)))),
+        source: Some(transformed_source(transformed)),
         response_url: Some(url.to_owned()),
     }))
 }
@@ -4861,26 +6270,38 @@ fn reject_cts_module_syntax(
         resolved_compiler_options,
         Some(Module::CommonJS),
         true,
+        false,
         None,
+        None,
+        // Only the verdict on the module syntax is kept.
         None,
     );
     if has_cts_module_declaration(&program) { Err(cts_module_syntax_error(path)) } else { Ok(None) }
 }
 
-/// The generated code with its source map appended as a data URL, if one was produced.
-fn code_with_inline_map(output: Output) -> String {
+/// A load result's source, returned as a JS string. A napi-rs `Uint8Array` built from
+/// Rust data is an external ArrayBuffer: its finalizer runs on a V8 worker thread and
+/// calls `uv_async_send()`, which aborts Node.js on Windows when that runs during
+/// environment teardown (nodejs/node#67417).
+fn transformed_source(output: Output) -> Either4<String, Uint8Array, Buffer, Null> {
+    Either4::A(code_with_inline_map(output, ""))
+}
+
+/// The generated code with its source map appended as a data URL, if one was produced, and `end`.
+fn code_with_inline_map(output: Output, end: &str) -> String {
     match output.map {
         Some(sm) => {
-            let sm = sm.to_data_url();
+            let sm = loader_map(sm).to_data_url();
             const SOURCEMAP_PREFIX: &str = "\n//# sourceMappingURL=";
-            let len = sm.len() + output.code.len() + 22;
+            let len = output.code.len() + SOURCEMAP_PREFIX.len() + sm.len() + end.len();
             let mut output_code = String::with_capacity(len);
             output_code.push_str(&output.code);
             output_code.push_str(SOURCEMAP_PREFIX);
             output_code.push_str(sm.as_str());
+            output_code.push_str(end);
             output_code
         }
-        None => output.code,
+        None => output.code + end,
     }
 }
 
@@ -4896,6 +6317,32 @@ fn source_matches_file(url: &str, source: &Either4<String, Uint8Array, Buffer, N
     };
     let Some(path) = file_url_to_path(url_path(url)) else { return false };
     std::fs::read(path).is_ok_and(|file| file == bytes)
+}
+
+/// The ES module for a JSON file: its value as the default export, and a named export for each
+/// key of an object that is an identifier.
+///
+/// The text goes through `JSON.parse`, as in an object literal a `__proto__` key sets the
+/// prototype. The variables are never named after a key: `json`, `eval` or `arguments` would be
+/// a syntax error.
+fn json_module(source: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(source)?;
+    let mut module = format!(
+        "const json = JSON.parse({});\nexport default json;\n",
+        serde_json::Value::from(source)
+    );
+    if let serde_json::Value::Object(object) = value {
+        let names = object.keys().filter(|key| {
+            !oxc::syntax::keyword::is_reserved_keyword(key)
+                && oxc::syntax::identifier::is_identifier_name(key)
+        });
+        for (index, name) in names.enumerate() {
+            module.push_str(&format!(
+                "const ${index} = json.{name};\nexport {{ ${index} as {name} }};\n"
+            ));
+        }
+    }
+    Ok(module)
 }
 
 fn transform_output(
@@ -4954,6 +6401,10 @@ fn transform_output(
                 && output.format == "commonjs"
                 && let Ok(source) = output.source.as_ref().unwrap().try_as_str()
             {
+                // Another copy of the loader compiled it.
+                if compiled_by_load_hook(source) {
+                    return Ok(output);
+                }
                 // `.cts` compares before the syntax check: that check rejects module
                 // syntax instead of flipping, so running it on another hook's source
                 // would report the `.cts` verdict where the transform below reports
@@ -5020,38 +6471,15 @@ fn transform_output(
             }
 
             if is_json {
-                let source = output.source.as_ref().unwrap().to_source()?;
-                let source_str = &*source;
-                let json: serde_json::Value = serde_json::from_str(source_str)?;
-                if let serde_json::Value::Object(obj) = json {
-                    let obj_len = obj.len();
-                    let mut source = String::with_capacity(obj_len * 24 + source_str.len() * 2);
-                    source.push_str("const json = ");
-                    source.push_str(source_str);
-                    source.push('\n');
-                    source.push_str("export default json\n");
-                    for key in obj.keys() {
-                        if !oxc::syntax::keyword::is_reserved_keyword(key)
-                            && oxc::syntax::identifier::is_identifier_name(key)
-                        {
-                            source.push_str(&format!("export const {key} = json.{key};\n"));
-                        }
-                    }
-                    tracing::debug!("loaded {} format: module", url);
-                    return Ok(LoadFnOutput {
-                        format: "module".to_owned(),
-                        source: Some(Either4::A(source)),
-                        response_url: Some(url),
-                    });
-                }
-                // An array or scalar has no keys to turn into named exports. Keep it an ES
-                // module instead of wrapping it in `module.exports`: `commonjs` output is
-                // cached by filename, so `./data.json?v=1` and `./data.json?v=2` would
-                // collapse into one shared module instead of staying one module per URL.
+                // An array or scalar stays an ES module too, although it has no named exports:
+                // `commonjs` output is cached by filename, so `./data.json?v=1` and
+                // `./data.json?v=2` would collapse into one shared module instead of staying one
+                // module per URL.
+                let source = json_module(&output.source.as_ref().unwrap().to_source()?)?;
                 tracing::debug!("loaded {} format: module", url);
                 return Ok(LoadFnOutput {
                     format: "module".to_owned(),
-                    source: Some(Either4::A(format!("export default {source_str}"))),
+                    source: Some(Either4::A(source)),
                     response_url: Some(url),
                 });
             }
@@ -5061,8 +6489,9 @@ fn transform_output(
             // would parse it in script mode and enable the top-level-await rewrite for
             // code Node.js runs as a module.
             let is_es_module = matches!(output.format.as_str(), "module" | "module-typescript");
-            let (transform_output, flipped_to_module) = oxc_transform(
+            let Transformed { output: transform_output, flipped_to_module, .. } = oxc_transform(
                 src_path,
+                None,
                 output.source.as_ref().unwrap(),
                 resolved_compiler_options,
                 Some(Module::Preserve),
@@ -5088,11 +6517,10 @@ fn transform_output(
             } else {
                 format
             };
-            let output_code = code_with_inline_map(transform_output);
             tracing::debug!("loaded {} format: {}", url, format);
             Ok(LoadFnOutput {
                 format,
-                source: Some(Either4::B(Uint8Array::from_string(output_code))),
+                source: Some(transformed_source(transform_output)),
                 response_url: Some(url),
             })
         }
@@ -5255,6 +6683,8 @@ fn is_io_failure(err: &ResolveError) -> bool {
 const WASI_ENOTCAPABLE: i32 = 76;
 
 fn is_tsconfig_file(candidate: &Path) -> bool {
+    #[cfg(test)]
+    tests::TSCONFIG_PROBES.with(|probes| probes.set(probes.get() + 1));
     // One lstat distinguishes a missing entry from a broken symlink. For a
     // regular Unix entry it also gives exactly the metadata stat would return.
     let entry = fs::symlink_metadata(candidate);
@@ -5443,8 +6873,11 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
             None
         }
         // Nothing was requested: let the resolver find, per file, the nearest
-        // `tsconfig.json` that actually claims it.
-        (None, _) => Some(TsconfigDiscovery::Auto),
+        // `tsconfig.json` that actually claims it. Strict, so a config that does
+        // not claim the file is not applied to it even when no other one does;
+        // 11.25's relaxed `Auto` hands back the nearest config for a file no
+        // config claims, which would compile it with options it opted out of.
+        (None, _) => Some(TsconfigDiscovery::AutoStrict),
     };
 
     let mut resolver = Resolver::new(ResolveOptions {
@@ -5499,57 +6932,10 @@ fn init_resolver(cwd: PathBuf) -> (Resolver, TsconfigSource) {
     (resolver, tsconfig_source)
 }
 
-/// Whether `program` contains a decorator that survives type stripping.
-///
-/// oxc lowers only legacy (`experimentalDecorators`) decorators; without that option it
-/// emits them untouched, and no Node.js release parses decorator syntax, so the file
-/// would fail at the `@` with a bare `SyntaxError: Invalid or unexpected token`. Finding
-/// one lets the transform say what to change instead. A decorator cannot be written
-/// without an `@`, so most files are ruled out by one `memchr` pass and never walked.
-///
-/// Ambient declarations (`declare class`, and anything inside `declare namespace`,
-/// `declare module "x"` or `declare global`) are erased whole, decorators included, and
-/// `tsc` accepts decorators there without `experimentalDecorators`, so they are skipped.
-fn has_decorator(program: &Program<'_>, source: &str) -> bool {
-    struct DecoratorFinder(bool);
-
-    impl<'a> Visit<'a> for DecoratorFinder {
-        fn visit_decorator(&mut self, _decorator: &Decorator<'a>) {
-            self.0 = true;
-        }
-
-        fn visit_class(&mut self, class: &Class<'a>) {
-            if !class.declare {
-                walk::walk_class(self, class);
-            }
-        }
-
-        fn visit_ts_namespace_declaration(&mut self, namespace: &TSNamespaceDeclaration<'a>) {
-            if !namespace.declare {
-                walk::walk_ts_namespace_declaration(self, namespace);
-            }
-        }
-
-        // `module "x" {}` and `global {}` are only valid in an ambient context, so they
-        // are erased whether or not they carry `declare` themselves.
-        fn visit_ts_external_module_declaration(
-            &mut self,
-            _module: &TSExternalModuleDeclaration<'a>,
-        ) {
-        }
-
-        fn visit_ts_global_declaration(&mut self, _global: &TSGlobalDeclaration<'a>) {}
-    }
-
-    // A declaration file is ambient throughout, `declare` or not, and emits nothing.
-    if program.source_type.is_typescript_definition()
-        || memchr::memchr(b'@', source.as_bytes()).is_none()
-    {
-        return false;
-    }
-    let mut finder = DecoratorFinder(false);
-    finder.visit_program(program);
-    finder.0
+/// `Failed to parse <path>` or `Failed to transform <path>`, with the report of [`join_errors`].
+fn diagnostics_error(action: &str, errors: Vec<OxcDiagnostic>, source: &str, path: &Path) -> Error {
+    let report = join_errors(errors, source, path);
+    Error::new(Status::GenericFailure, format!("Failed to {action} {}:\n{report}", path.display()))
 }
 
 /// Render each diagnostic as a colorless report with its location — a
@@ -5641,6 +7027,65 @@ fn line_column(source: &str, offset: usize) -> (usize, usize) {
         memchr::memchr_iter(b'\n', before.as_bytes()).count() + 1,
         before[line_start..].chars().count() + 1,
     )
+}
+
+/// Whether Node.js would resolve the `file:` URL of a file that exists to the same URL. It
+/// rejects an encoded separator, and rewrites a query or a fragment as the URL parser does. A file
+/// that is neither JavaScript nor TypeScript is left to it as well: it has rules of its own for an
+/// addon, WebAssembly and a file without an extension.
+fn node_keeps_url(path: &Path, url: &str) -> bool {
+    // A path that is not Unicode has no such URL.
+    path.to_str().is_some()
+        && matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "es" | "es6")
+        )
+        && memchr::memchr2(b'?', b'#', url.as_bytes()).is_none()
+        && !has_encoded_separator(url)
+}
+
+/// The format that Node.js reports for a JavaScript file in `node_modules`. `Some(None)` is a
+/// `.js` file whose `package.json` has no `type`: Node.js tells its format from the source, once
+/// it loads the file. `None` leaves the answer to Node.js.
+type PackageFormat = Option<Option<&'static str>>;
+
+/// The [`PackageFormat`] of `path`. The resolution that found it describes the package of the
+/// request, and a symbolic link there can lead to a file of another package. So this looks from
+/// the file itself, once for each directory.
+fn package_file_format(context: &LoaderContext, resolver: &Resolver, path: &Path) -> PackageFormat {
+    match path.extension()?.to_str()? {
+        "mjs" => return Some(Some("module")),
+        "cjs" => return Some(Some("commonjs")),
+        "js" => {}
+        _ => return None,
+    }
+    let formats = &context.package_formats;
+    if let Some(format) = formats.get(path) {
+        return format;
+    }
+    let file = resolve_own(resolver, path)?;
+    if file.path() != path {
+        return None;
+    }
+    // Without a `package.json` in the package, the resolver goes on to the one above
+    // `node_modules`, and Node.js does not.
+    let format = file.package_json().map(|_| match file.module_type() {
+        Some(ModuleType::Module) => Some("module"),
+        Some(ModuleType::CommonJs) => Some("commonjs"),
+        _ => None,
+    });
+    formats.insert(path, format);
+    format
+}
+
+/// The answer of the resolve hook that needs no `nextResolve`.
+fn settled_output(url: String, format: Option<&'static str>) -> ResolveFnOutput {
+    ResolveFnOutput {
+        format: format.map(|format| Either::A(format.to_owned())),
+        short_circuit: Some(true),
+        url,
+        import_attributes: None,
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -5759,9 +7204,14 @@ fn path_to_file_url(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{cell::Cell, path::PathBuf};
 
     use super::*;
+
+    thread_local! {
+        /// How often [`is_tsconfig_file`] looked for a file, on this test's thread.
+        pub(super) static TSCONFIG_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
 
     // The compare form must keep `pathToFileURL`'s encode set exactly.
     #[test]
@@ -5820,6 +7270,43 @@ mod tests {
             split_node_options(r#" --a  "b c" --d="e \" f" "#),
             ["--a", "b c", r#"--d=e " f"#]
         );
+    }
+
+    #[test]
+    fn first_preload_follows_node() {
+        let first = |options: Option<&str>, argv: &[&str]| {
+            let names = ["file:///core/register.mjs", "@oxc-node/core/register"];
+            let argv = argv.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+            first_preload_is(&names.map(str::to_owned), options, &argv)
+        };
+        assert!(first(None, &["--import", "file:///core/register.mjs"]));
+        assert!(first(None, &["--enable-source-maps", "--import=@oxc-node/core/register"]));
+        assert!(first(Some(r#"--import "@oxc-node/core/register""#), &["--import", "./hook.mjs"]));
+        assert!(first(None, &["--import", "@oxc-node/core/register", "--import", "./hook.mjs"]));
+
+        // Another module comes first. `NODE_OPTIONS` is read before the command line.
+        assert!(!first(None, &["--import", "./hook.mjs", "--import", "@oxc-node/core/register"]));
+        assert!(!first(Some("--import ./hook.mjs"), &["--import=@oxc-node/core/register"]));
+        // Each `--require` runs before each `--import`.
+        for require in [&["-r", "./hook.cjs"][..], &["--require=./hook.cjs"]] {
+            assert!(!first(None, &[&["--import", "@oxc-node/core/register"], require].concat()));
+        }
+        assert!(first(None, &["--import", "./hook.mjs", "-r", "@oxc-node/core/register"]));
+        for unknown in [
+            "--loader=./hook.mjs",
+            "--experimental-loader",
+            "--experimental_loader",
+            "--config-file=node.config.json",
+            "--experimental-config-file",
+            "--experimental-default-config-file",
+            "--experimental-test-module-mocks",
+        ] {
+            assert!(!first(None, &["--import", "@oxc-node/core/register", unknown]), "{unknown}");
+            assert!(!first(Some(unknown), &["--import", "@oxc-node/core/register"]), "{unknown}");
+        }
+        // A module of the program imports the loader, or `--import` has no value.
+        assert!(!first(None, &[]));
+        assert!(!first(None, &["--import"]));
     }
 
     // Issue #844: a tsconfig that cannot be used is named in a readable warning,
@@ -6011,49 +7498,6 @@ mod tests {
     // windows_file_url.rs; what remains here is the platform behavior this
     // file owns.
 
-    fn parses_with_decorator(source: &str) -> bool {
-        parses_with_decorator_as(source, SourceType::ts())
-    }
-
-    fn parses_with_decorator_as(source: &str, source_type: SourceType) -> bool {
-        let allocator = Allocator::default();
-        let ret = Parser::new(&allocator, source, source_type).parse();
-        assert!(ret.diagnostics.is_empty(), "{source:?} should parse");
-        has_decorator(&ret.program, source)
-    }
-
-    #[test]
-    fn has_decorator_finds_every_decorator_position() {
-        assert!(parses_with_decorator("@dec class A {}"));
-        assert!(parses_with_decorator("export default @dec class {}"));
-        assert!(parses_with_decorator("class A { @dec method() {} }"));
-        assert!(parses_with_decorator("class A { @dec accessor x = 1; }"));
-        assert!(parses_with_decorator("class A { constructor(@inject x: number) {} }"));
-        assert!(parses_with_decorator("const A = class { @dec static y = 1; };"));
-    }
-
-    #[test]
-    fn has_decorator_ignores_an_at_sign_outside_decorators() {
-        assert!(!parses_with_decorator("class A {}"));
-        assert!(!parses_with_decorator("/** @deprecated */ class A {}"));
-        assert!(!parses_with_decorator("const email = \"a@b.c\";"));
-        assert!(!parses_with_decorator("const t = `@${1}`; // @ts-ignore"));
-    }
-
-    #[test]
-    fn has_decorator_skips_ambient_declarations() {
-        assert!(!parses_with_decorator("@dec declare class A { @dec x: string }"));
-        assert!(!parses_with_decorator("export @dec declare class A {}"));
-        assert!(!parses_with_decorator("declare namespace N { @dec class A { @dec x: string } }"));
-        assert!(!parses_with_decorator("declare module \"m\" { @dec class A {} }"));
-        assert!(!parses_with_decorator("declare global { @dec class A {} }"));
-        // Only the ambient part is skipped.
-        assert!(parses_with_decorator("@dec declare class A {}\n@dec class B {}"));
-        assert!(parses_with_decorator("namespace N { @dec class A {} }"));
-        // Everything in a declaration file is ambient, `declare` or not.
-        assert!(!parses_with_decorator_as("export @dec class A {}", SourceType::d_ts()));
-    }
-
     // Expected strings below are what Node's `pathToFileURL` writes for the
     // same path (issue #837).
     #[test]
@@ -6159,6 +7603,7 @@ mod tests {
             fn drop(&mut self) {
                 WATCH_ENABLED.store(false, Ordering::Relaxed);
                 *WATCH_QUEUE.lock().unwrap_or_else(PoisonError::into_inner) = Default::default();
+                WATCH_GLOBS.lock().unwrap_or_else(PoisonError::into_inner).clear();
             }
         }
         let guard = Reset(LOCK.lock().unwrap_or_else(PoisonError::into_inner));
@@ -6203,6 +7648,42 @@ mod tests {
         assert!(take_watch_dependencies().is_empty());
         report_watch_path(&file);
         assert_eq!(take_watch_dependencies(), [url_of(&file)]);
+    }
+
+    // `import.meta.glob` calls are recorded as the files are: only while recording is on,
+    // and each list taken once.
+    #[test]
+    fn watch_globs_are_recorded_only_while_on() {
+        let _lock = watch_lock();
+        let root = watch_fixture("watch-globs", &[("routes/a.ts", ""), ("main.ts", "")]);
+        let main = root.join("main.ts").to_string_lossy().into_owned();
+        // From this test's own folder: other tests may expand globs at the same time.
+        let mine = || {
+            take_watch_globs()
+                .into_iter()
+                .filter(|glob| glob.include[0].contains("oxc-node-watch-globs-"))
+                .collect::<Vec<_>>()
+        };
+        set_import_glob(true);
+        let transform = || {
+            let source = "import.meta.glob('./routes/*.ts');\n";
+            match OxcTransformer::new(None, None).transform(main.clone(), Either::A(source.into()))
+            {
+                Ok(output) => output.code,
+                Err(error) => panic!("{}", mem::ManuallyDrop::new(error).reason),
+            }
+        };
+        assert!(transform().contains("./routes/a.ts"));
+        assert!(mine().is_empty());
+        enable_watch_report();
+        assert!(mine().is_empty());
+        transform();
+        let globs = mine();
+        assert_eq!(globs.len(), 1, "{globs:?}");
+        assert_eq!(globs[0].files.as_ref().unwrap().len(), 1);
+        assert!(mine().is_empty());
+        set_import_glob(false);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     // Pins what `WatchFs` relies on: oxc_resolver reads tsconfig files, and only
@@ -6280,12 +7761,77 @@ mod tests {
             ..Default::default()
         });
         enable_watch_report();
-        assert!(resolver.find_tsconfig(root.join("src/main.ts")).is_err());
+        // The resolver loads the config and reports the missing target as a diagnostic;
+        // oxc-node still treats the config as none, and the read it attempted is reported.
+        let found = resolver.find_tsconfig(root.join("src/main.ts")).unwrap().unwrap();
+        assert!(
+            found
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| matches!(diagnostic.error, ResolveError::TsconfigNotFound(_)))
+        );
+        assert!(TsconfigSource::discover(&resolver, &root.join("src/main.ts")).is_none());
         let reported = take_watch_dependencies();
         for file in ["tsconfig.json", "cfg/base.json"] {
             assert!(reported.contains(&url_of(&root.join(file))), "{file}: {reported:?}");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // Issue #1014: each walk up looks once for the config of a folder, however many files
+    // the folder has.
+    #[test]
+    fn tsconfig_walks_probe_each_folder_once() {
+        // The resolver reports the configs it reads to the process-wide watch recorder.
+        let _lock = watch_lock();
+        let root = watch_fixture(
+            "tsconfig-probes",
+            &[
+                ("owned/tsconfig.json", r#"{ "include": ["src"] }"#),
+                ("owned/src/a.ts", ""),
+                ("plain/src/a.js", ""),
+                ("plain/src/deep/a.js", ""),
+            ],
+        );
+        let resolver = Resolver::new(ResolveOptions {
+            tsconfig: Some(TsconfigDiscovery::AutoStrict),
+            ..Default::default()
+        });
+        // What the hooks look up for one file: the config to compile it with, and the one its
+        // imports resolve with.
+        let probes = |file: &str| {
+            let path = root.join(file);
+            let before = TSCONFIG_PROBES.get();
+            let compiled_with = TsconfigSource::Auto.for_path(&resolver, &path);
+            let resolved_with = TsconfigSource::Auto.for_importer(&resolver, &path, "pkg");
+            let owned = file.starts_with("owned");
+            assert_eq!((compiled_with.is_some(), resolved_with.is_some()), (owned, owned));
+            TSCONFIG_PROBES.get() - before
+        };
+
+        // `owned/src`, below the folder of the config that claims the file.
+        assert_eq!(probes("owned/src/a.ts"), 1);
+        assert_eq!(probes("owned/src/b.ts"), 0);
+
+        // The two scans for warnings and `nearest` look in every folder up to the root.
+        let folders = root.join("plain/src").ancestors().count();
+        assert_eq!(probes("plain/src/a.js"), 3 * folders);
+        assert_eq!(probes("plain/src/b.js"), 0);
+        assert_eq!(probes("plain/src/c.ts"), 0);
+        // A folder below adds only itself, and one above was looked in already.
+        assert_eq!(probes("plain/src/deep/a.js"), 3);
+        assert_eq!(probes("plain/a.js"), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declaration_files_by_name() {
+        for name in ["x.d.ts", "x.d.mts", "x.d.cts", "x.d.css.ts", ".d.d.ts", "é.d.ts"] {
+            assert!(is_declaration_file(Path::new(name)), "{name}");
+        }
+        for name in [".d.ts", "x.ts", "d.ts", "x.d.js", "x.d.tsx", "x.d.ts/index.ts"] {
+            assert!(!is_declaration_file(Path::new(name)), "{name}");
+        }
     }
 
     #[test]
@@ -6362,6 +7908,10 @@ mod tests {
             Some(PathBuf::from("/x/main#hash.ts"))
         );
         assert_eq!(file_url_to_path("file:///x/q%3Fx.ts"), Some(PathBuf::from("/x/q?x.ts")));
+        // Node.js allows no host but `localhost`; any other leaves a relative path.
+        assert_eq!(file_url_to_path("file://localhost/x/a.ts"), Some(PathBuf::from("/x/a.ts")));
+        assert_eq!(file_url_to_path("file://LOCALHOST/x/a.ts"), Some(PathBuf::from("/x/a.ts")));
+        assert_eq!(file_url_to_path("file://host/x/a.ts"), Some(PathBuf::from("host/x/a.ts")));
         // A raw backslash is a separator to the URL parser; an encoded one
         // is a file-name character.
         assert_eq!(file_url_to_path("file:///x/d\\a.ts"), Some(PathBuf::from("/x/d/a.ts")));
@@ -6450,6 +8000,22 @@ mod tests {
         assert!(code.contains("exports.compute = void 0;"), "{code}");
         assert!(code.contains("exports.compute = compute;"), "{code}");
         assert!(!code.contains("get: function"), "{code}");
+
+        // A comment stays with the code it is in, not with a generated statement.
+        let code = run(
+            "cjs/comment.ts",
+            "export let count = 0;\nexport function add(): void {\n  /* v8 ignore next */\n  count += 1;\n}\n",
+        );
+        assert!(lowered(&code), "{code}");
+        assert!(code.contains("\nfunction add() { /* v8 ignore next */"), "{code}");
+
+        // A comment does not push the code after it off its source line.
+        let code = run(
+            "cjs/lines.ts",
+            "export const o = {\n  // one\n  // two\n  // three\n};\nexport const after = 1;\n",
+        );
+        assert!(lowered(&code), "{code}");
+        assert!(code.lines().nth(5).is_some_and(|line| line.contains("const after")), "{code}");
 
         let code = run(
             "cjs/forms.ts",
@@ -6780,6 +8346,135 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // Node.js runs a CommonJS file as a function body. An ES module cannot use `return` there.
+    #[test]
+    fn return_outside_a_function() {
+        let _lock = watch_lock();
+        let transform = |name: &str, source: &str| {
+            OxcTransformer::new(None, None)
+                .transform(name.to_owned(), Either::A(source.to_owned()))
+                .map(|output| output.code)
+                // Dropping a napi `Error` calls into Node-API, which a test binary lacks.
+                .map_err(|error| mem::ManuallyDrop::new(error).reason.clone())
+        };
+        let script = "exports.a = 1;\nif (new.target) return;\n";
+        assert_eq!(transform("a.js", script).as_deref(), Ok(script));
+        let code =
+            transform("a.ts", "import type { B } from './b';\nlet b: B;\nreturn;\n").unwrap();
+        assert_eq!(code, "\"use strict\";\nlet b;\nreturn;\n");
+        for module in ["import './b';\nreturn;\n", "export {};\nreturn;\n"] {
+            let error = transform("a.js", module).unwrap_err();
+            assert!(error.contains("'return' statement"), "{error}");
+        }
+    }
+
+    // JavaScript allows no line break after `async`, before `=>` or after `return`. TypeScript
+    // does where a type stands between, so a comment there may not outlive the type.
+    #[test]
+    fn comments_beside_erased_arrow_types() {
+        let _lock = watch_lock();
+        for (source, expected) in [
+            ("(a: number) // why\n  : number => a;\n", "(a) => a;"),
+            ("async <T>\n  // why\n  (a: T) => a;\n", "async (a) => a;"),
+            ("() => {\n  return <T,> /* why\n  */ (a: T) => a;\n};\n", "return (a) => a;"),
+            ("(/* none */) => 1;\n", "/* none */"),
+        ] {
+            let source = format!("export const f = {source}");
+            let code = match OxcTransformer::new(None, None)
+                .transform("comments.ts".to_owned(), Either::A(source))
+            {
+                Ok(output) => output.code,
+                // Dropping a napi `Error` calls into Node-API, which a test binary lacks.
+                Err(error) => panic!("{}", mem::ManuallyDrop::new(error).reason),
+            };
+            assert!(code.contains(expected), "{code}");
+        }
+    }
+
+    // Issue #1013: JavaScript with nothing to transform is handed back as it is, and each part
+    // of the transform still runs on the JavaScript that needs it.
+    #[test]
+    fn javascript_that_runs_as_written_is_kept() {
+        // Resolving a tsconfig records it for the watch report.
+        let _lock = watch_lock();
+        let root = env::temp_dir().join(format!("oxc-node-as-written-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (name, options) in [
+            ("none", "{}"),
+            ("set", r#"{ "allowJs": true, "useDefineForClassFields": false }"#),
+            ("legacy", r#"{ "allowJs": true, "experimentalDecorators": true }"#),
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(
+                root.join(name).join("tsconfig.json"),
+                format!(r#"{{ "compilerOptions": {options} }}"#),
+            )
+            .unwrap();
+        }
+        let transformer = OxcTransformer::new(Some(root.to_string_lossy().into_owned()), None);
+        let kept = |name: &str, source: &str| {
+            let path = root.join(name).to_string_lossy().into_owned();
+            match transformer.transform(path, Either::A(source.to_owned())) {
+                Ok(output) => {
+                    let kept = output.code == strip_bom(source);
+                    assert_eq!(kept, output.map.is_none(), "{name}: {}", output.code);
+                    kept
+                }
+                // Dropping a napi `Error` calls into Node-API, which a test binary lacks.
+                Err(error) => panic!("{}", mem::ManuallyDrop::new(error).reason),
+            }
+        };
+
+        let methods = "class A { a( ) {} static b( ) {} }\n";
+        let elements = ["a = 1", "static a = 1", "static { }", "#a( ) {}"];
+        for (name, source) in [
+            (
+                "none/a.js",
+                "#!/usr/bin/env node\n'use strict'  // a\nmodule.exports = (a) => a < 1\n",
+            ),
+            ("none/a.cjs", "\u{feff}exports.a = require( './b' )\r\n"),
+            ("none/a.mjs", "import a from './a.js'\nexport const b = import.meta.url\n"),
+            ("none/a.jsx", "export  default 1\n"),
+            ("none/bin", "console.log( 1 )\n"),
+            ("set/a.js", methods),
+            ("legacy/a.js", methods),
+        ] {
+            assert!(kept(name, source), "{name}: {source}");
+        }
+        for element in elements {
+            let source = format!("class A {{ {element} }}\n");
+            assert!(kept("none/a.js", &source), "{source}");
+            assert!(!kept("set/a.js", &source), "{source}");
+            assert!(!kept("legacy/a.js", &source), "{source}");
+        }
+        for (name, source) in [
+            ("none/a.ts", "module.exports = ( 1 )\n"),
+            ("none/a.jsx", "exports.a = <a />\n"),
+            ("none/a.jsx", "exports.a = <></>\n"),
+            ("none/a.js", "@a class A {}\n"),
+            ("none/a.js", "class A { @a b( ) {} }\n"),
+            ("none/a.js", "class A { accessor a = 1 }\n"),
+            ("none/a.js", "const A = React.createClass({ })\n"),
+            ("none/a.js", "const A = createReactClass({ })\n"),
+            // Lowered unless `detect_runtime_syntax` finds a Node.js that runs it.
+            ("none/a.js", "{ using a = b( ) }\n"),
+            ("none/a.js", "for (using a of b( )) { }\n"),
+            ("none/a.js", "exports.a = ( 1 )\n//# sourceMappingURL=a.js.map\n"),
+            ("none/a.js", "exports.a = ( 1 )\n//# sourceURL=a.ts\n"),
+        ] {
+            assert!(!kept(name, source), "{name}: {source}");
+        }
+        let globs = "export const a = import.meta.glob( './b/*.js' )\n";
+        // Set both ways: `OXC_IMPORT_GLOB` decides until then.
+        set_import_glob(false);
+        assert!(kept("none/a.js", globs));
+        set_import_glob(true);
+        assert!(!kept("none/a.js", globs));
+        assert!(kept("none/a.js", "export const a = import.meta.url  \n"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // `@oxc-node/core/importer`'s transform: which files are ES modules, the form
     // `require()` of one runs, and lines that stay where the source has them.
     #[test]
@@ -6846,6 +8541,21 @@ mod tests {
         let map = SourceMap::from_json_string(output.map.as_deref().unwrap()).unwrap();
         let throw_line = map.get_tokens().find(|token| token.get_dst_line() == 5).unwrap();
         assert_eq!(throw_line.get_src_line(), 5);
+
+        // Comments take no lines of their own, wherever the source has them.
+        for (source, needle, line) in [
+            ("export const o = {\n  // one\n  // two\n  // three\n};\nf();\n", "f();", 5),
+            (
+                "export class K {\n  constructor(\n    /**\n     * one\n     */\n    \
+                 public x: number,\n  ) {\n    f();\n  }\n}\n",
+                "f();",
+                7,
+            ),
+            ("const a = 1;\nf();\nexport {\n  a // why\n    as b,\n};\n", "f();", 1),
+        ] {
+            let output = run("comments.ts", source, false);
+            assert_eq!(lines(&output.code, needle), Some(line), "{}", output.code);
+        }
 
         fs::remove_dir_all(&root).unwrap();
     }

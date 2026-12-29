@@ -8,9 +8,9 @@ import { expect, test } from "vitest";
 const CORE_PATH = fileURLToPath(new URL("../../core", import.meta.url));
 
 // A legacy (`experimentalDecorators`) decorator is emitted through the
-// `_decorate` helper and is called with (target, key, descriptor). Without the
-// option the transform fails with `NO_LEGACY_DECORATORS`, since no Node.js
-// release could run the decorator syntax it would otherwise leave behind.
+// `decorate` helper (`LEGACY_DECORATORS`) and is called with (target, key,
+// descriptor). Without the option it is a standard (TC39) decorator, emitted
+// through `decorateElement` (`STANDARD_DECORATORS`) and called with (value, context).
 const DECORATED = `let seen = "absent";
 function dec(...args: any[]): any {
   seen =
@@ -29,7 +29,7 @@ console.log("DECORATOR:" + seen);
 `;
 
 // Prints what the transformer emits for one file, so a spec can assert on the
-// output rather than on a decorator that may not even be valid JavaScript.
+// helper it uses.
 const DUMP = `import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { OxcTransformer } from "@oxc-node/core";
@@ -38,7 +38,8 @@ const transformer = new OxcTransformer(process.cwd());
 console.log(transformer.transform(file, readFileSync(file, "utf8")).source());
 `;
 
-const NO_LEGACY_DECORATORS = '"experimentalDecorators": true';
+const LEGACY_DECORATORS = '/helpers/decorate"';
+const STANDARD_DECORATORS = '/helpers/decorateElement"';
 
 const DECORATORS_TSCONFIG = JSON.stringify({
   compilerOptions: { experimentalDecorators: true, target: "ES2022" },
@@ -164,7 +165,9 @@ test("a sub-project with no tsconfig inherits the nearest ancestor that claims i
   try {
     const emitted = emit(root, join(root, "sub"), "./entry.ts");
     expect(emitted.stderr, "dump should not fail").toBe("");
-    expect(emitted.stdout, "the root config should apply to sub/entry.ts").toContain("_decorate");
+    expect(emitted.stdout, "the root config should apply to sub/entry.ts").toContain(
+      LEGACY_DECORATORS,
+    );
 
     const ran = runWithHooks(join(root, "sub"), "./entry.ts");
     expect(ran.stdout.trim(), "legacy decorators should be transformed").toBe("DECORATOR:legacy");
@@ -184,13 +187,13 @@ test("an ancestor tsconfig whose include does not cover the file is not applied"
   });
   try {
     const excluded = emit(root, join(root, "sub"), "./entry.ts");
-    expect(excluded.stderr, "sub/ is outside include, so no config applies").toContain(
-      NO_LEGACY_DECORATORS,
+    expect(excluded.stdout, "sub/ is outside include, so no config applies").toContain(
+      STANDARD_DECORATORS,
     );
 
     const covered = emit(root, join(root, "other"), "./covered.ts");
     expect(covered.stdout, "other/ is inside include, so the config applies").toContain(
-      "_decorate",
+      LEGACY_DECORATORS,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -228,8 +231,8 @@ test("an explicit TS_NODE_PROJECT that does not exist disables discovery entirel
     const emitted = emit(root, join(root, "sub"), "./entry.ts", {
       TS_NODE_PROJECT: join(root, "does-not-exist.json"),
     });
-    expect(emitted.stderr, "an explicit missing config must not fall back to discovery").toContain(
-      NO_LEGACY_DECORATORS,
+    expect(emitted.stdout, "an explicit missing config must not fall back to discovery").toContain(
+      STANDARD_DECORATORS,
     );
     expect(emitted.stderr, "the missing config must be reported").toContain(
       `oxc-node: warning: the tsconfig TS_NODE_PROJECT names, ${join(root, "does-not-exist.json")}, does not exist; running without a tsconfig`,
@@ -248,7 +251,7 @@ test("an explicit tsconfig still wins over discovery", () => {
     const emitted = emit(root, join(root, "sub"), "./entry.ts", {
       TS_NODE_PROJECT: join(root, "elsewhere", "tsconfig.json"),
     });
-    expect(emitted.stdout, "the explicitly named config should apply").toContain("_decorate");
+    expect(emitted.stdout, "the explicitly named config should apply").toContain(LEGACY_DECORATORS);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -262,14 +265,16 @@ test("an empty TS_NODE_PROJECT is treated as unset", () => {
   });
   try {
     const discovered = emit(root, join(root, "sub"), "./entry.ts", { TS_NODE_PROJECT: "" });
-    expect(discovered.stdout, "an empty value should not disable discovery").toContain("_decorate");
+    expect(discovered.stdout, "an empty value should not disable discovery").toContain(
+      LEGACY_DECORATORS,
+    );
 
     const explicit = emit(root, join(root, "sub"), "./entry.ts", {
       TS_NODE_PROJECT: "",
       OXC_TSCONFIG_PATH: join(root, "elsewhere", "tsconfig.json"),
     });
     expect(explicit.stdout, "an empty value should not shadow OXC_TSCONFIG_PATH").toContain(
-      "_decorate",
+      LEGACY_DECORATORS,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -307,7 +312,9 @@ test("setTsconfigPath pins a config and wins over the environment variables", ()
       },
     );
     expect(emitted.stderr, "dump should not fail").toBe("");
-    expect(emitted.stdout, "the config passed to the API should apply").toContain("_decorate");
+    expect(emitted.stdout, "the config passed to the API should apply").toContain(
+      LEGACY_DECORATORS,
+    );
     expect(emitted.stdout, "process.env should be left untouched").toContain(
       "ENV:" + join(root, "does-not-exist.json"),
     );
@@ -316,7 +323,7 @@ test("setTsconfigPath pins a config and wins over the environment variables", ()
       OXC_TSCONFIG_PATH: join(root, "elsewhere", "tsconfig.json"),
     });
     expect(cleared.stdout, "an empty path should fall back to the environment").toContain(
-      "_decorate",
+      LEGACY_DECORATORS,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -327,8 +334,8 @@ test("setTsconfigPath applies to the ESM resolve and load hooks", () => {
   const root = createProject({
     "elsewhere/tsconfig.json": DECORATORS_TSCONFIG,
     "sub/entry.ts": DECORATED,
-    // An ES module is transformed on the `module.register()` hook thread below
-    // Node.js 26.2, which under WASI has its own copy of the binding.
+    // Without `module.registerHooks()`, an ES module is transformed on the hook thread,
+    // which under WASI has its own copy of the binding.
     "sub/entry.mts": DECORATED,
     "setup.mjs": `import { fileURLToPath } from "node:url";
 import { setTsconfigPath } from "@oxc-node/core";
@@ -404,7 +411,9 @@ test("a directory named tsconfig.json does not stop the ancestor walk", () => {
   });
   try {
     const emitted = emit(root, join(root, "mid"), "./entry.ts");
-    expect(emitted.stdout, "the walk should continue past the directory").toContain("_decorate");
+    expect(emitted.stdout, "the walk should continue past the directory").toContain(
+      LEGACY_DECORATORS,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -537,8 +546,8 @@ test("tsconfig paths apply to an importer outside the root config's include", ()
 
 // The split the fallback must keep: the same config whose `paths` now reach
 // `scripts/` for resolution must not compile it. Ownership still decides
-// compiler options (`for_path` is unchanged), so a decorator in `scripts/`
-// fails exactly as it did before the fallback existed.
+// compiler options (`for_path` is unchanged), so a decorator in `scripts/` is a
+// standard one, whatever this config's `experimentalDecorators` says.
 test("compiler options still do not reach a directory the config does not include", () => {
   const root = createProject({
     "package.json": JSON.stringify({ type: "module" }),
@@ -561,8 +570,8 @@ test("compiler options still do not reach a directory the config does not includ
     expect(ran.stdout.trim(), "the alias should resolve through the fallback").toBe("ts:from lib");
 
     const emitted = emit(root, join(root, "scripts"), "./decorated.ts");
-    expect(emitted.stderr, "scripts/ is outside include, so no compiler options").toContain(
-      NO_LEGACY_DECORATORS,
+    expect(emitted.stdout, "scripts/ is outside include, so no compiler options").toContain(
+      STANDARD_DECORATORS,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -627,6 +636,30 @@ test("no tsconfig fallback for importers inside node_modules", () => {
     expect(ran.stderr, "a dependency must not see the workspace root's aliases").toContain(
       "ERR_MODULE_NOT_FOUND",
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Issue #957: a dependency's own tsconfig is never applied to it, so its
+// problems (an `extends` package the dependency did not publish) are not ours.
+test("a dependency's tsconfig with a missing extends target is not reported", () => {
+  const root = createProject({
+    "package.json": JSON.stringify({ type: "module" }),
+    "entry.mjs": 'import { x } from "some-dep";\nconsole.log("dep:" + x);\n',
+    "node_modules/some-dep/package.json": JSON.stringify({
+      name: "some-dep",
+      type: "module",
+      exports: "./dist/index.mjs",
+    }),
+    "node_modules/some-dep/tsconfig.json": JSON.stringify({ extends: "@some-dep/tsconfig" }),
+    "node_modules/some-dep/dist/index.mjs": 'export const x = "ok";\n',
+  });
+  try {
+    const ran = runWithHooks(root, "./entry.mjs");
+    expect(ran.status, ran.stderr).toBe(0);
+    expect(ran.stderr, "nothing about the dependency's tsconfig").toBe("");
+    expect(ran.stdout.trim()).toBe("dep:ok");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -866,7 +899,7 @@ import { resolve } from "node:path";
 import { OxcTransformer } from "@oxc-node/core";
 const source = readFileSync("entry.ts", "utf8");
 const transformer = new OxcTransformer(process.cwd());
-const applied = (path) => transformer.transform(path, source).source().includes("_decorate");
+const applied = (path) => transformer.transform(path, source).source().includes(${JSON.stringify(LEGACY_DECORATORS)});
 console.log("relative:" + applied("entry.ts"));
 console.log("absolute:" + applied(resolve("entry.ts")));
 `;
@@ -920,7 +953,7 @@ test("a project directory with a space and non-ASCII characters still resolves",
       expect(ran.stdout.trim(), `${dir}: the paths alias should resolve`).toBe("alias:bar");
 
       const emitted = emit(root, source, "./decorated.ts");
-      expect(emitted.stdout, `${dir}: compiler options should apply`).toContain("_decorate");
+      expect(emitted.stdout, `${dir}: compiler options should apply`).toContain(LEGACY_DECORATORS);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1018,6 +1051,37 @@ test("a tsconfig that extends a missing file is reported", () => {
   }
 });
 
+// Issue #1014: folders share the scan of what is above them, so each folder still has
+// to report the first broken config on its own way up.
+test("sibling folders each report the broken tsconfig that they lead to", () => {
+  const broken = (base: string) => JSON.stringify({ extends: base, include: ["other"] });
+  const root = createProject({
+    "package.json": JSON.stringify({ type: "module" }),
+    "tsconfig.json": broken("./missing-root.json"),
+    "a/tsconfig.json": broken("./missing-a.json"),
+    "a/entry.ts": `import { deep } from "./deep/z.ts";
+import { b } from "../b/x.ts";
+import { c } from "../c/y.ts";
+console.log(deep + b + c);
+`,
+    "a/deep/z.ts": 'export const deep = "deep";\n',
+    "b/tsconfig.json": broken("./missing-b.json"),
+    "b/x.ts": 'export const b = "b";\n',
+    "c/y.ts": 'export const c = "c";\n',
+  });
+  try {
+    const ran = runWithHooks(join(root, "a"), "./entry.ts");
+    const reported = ran.stderr
+      .split("\n")
+      .map((line) => /missing-\w+(?=\.json, .* does not exist; ignoring it$)/.exec(line)?.[0]);
+    expect(reported, "each missing base once").toHaveLength(3);
+    expect(new Set(reported)).toEqual(new Set(["missing-a", "missing-b", "missing-root"]));
+    expect(ran.stdout.trim(), "the run goes on without a config").toBe("deepbc");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // Discovery skips a tsconfig it cannot open and walks on to a grandparent
 // without returning an error, so the skip is reported on its own. Mode bits
 // stop neither root nor Windows from reading the file.
@@ -1071,6 +1135,38 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(ran.stdout.trim(), "discovery walks on to the root config").toBe("from lib");
     } finally {
       chmodSync(join(root, "mid", "tsconfig.json"), 0o644);
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+// Issue #1014: files of one folder share the scan for skipped configs, but only
+// when it ends at the same place. `mid/tsconfig.json` claims `entry.ts`, so nothing
+// above it is reached; nothing claims `plain.js`, so the walk goes on to the root.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "an unreadable tsconfig skipped only for the second file of a folder is reported",
+  () => {
+    const root = createProject({
+      "package.json": JSON.stringify({ type: "module" }),
+      "tsconfig.json": "{}",
+      "mid/tsconfig.json": JSON.stringify({ include: ["src"] }),
+      "mid/src/owned.ts": 'console.log("owned");\n',
+      "mid/src/entry.ts": 'import { x } from "./plain.js";\nconsole.log(x);\n',
+      "mid/src/plain.js": 'export const x = "plain";\n',
+    });
+    chmodSync(join(root, "tsconfig.json"), 0o000);
+    try {
+      const owned = runWithHooks(join(root, "mid", "src"), "./owned.ts");
+      expect(owned.stderr, "the walk stops below the unreadable config").toBe("");
+      expect(owned.stdout.trim()).toBe("owned");
+
+      const ran = runWithHooks(join(root, "mid", "src"), "./entry.ts");
+      expect(ran.stderr, "the unreadable config must be reported once").toMatch(
+        warning(join(root, "tsconfig.json"), "skipping it"),
+      );
+      expect(ran.stdout.trim()).toBe("plain");
+    } finally {
+      chmodSync(join(root, "tsconfig.json"), 0o644);
       rmSync(root, { recursive: true, force: true });
     }
   },

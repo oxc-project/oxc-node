@@ -10,6 +10,12 @@ publish = false
 # `rlib` lets `cargo test` link unit tests against the library; the napi build
 # only consumes the `cdylib` artifact.
 crate-type = ["cdylib", "rlib"]
+# `cargo bench` runs only the `[[bench]]` targets below.
+bench = false
+
+[[bench]]
+name = "loader"
+harness = false
 
 [features]
 default = ["napi"]
@@ -24,8 +30,10 @@ default = ["napi"]
 # `load`, `transform`, `OxcTransformer`, `set_tsconfig_path`,
 # `get_tsconfig_path`, `initialize_loader_js`, `freeze_tsconfig_js`,
 # `set_transform_deps`, `get_transform_deps`,
-# `transforms_dep`, `freeze_transform_deps`, `transform_module_runner`, and for
-# watch mode `enable_watch_report` and `take_watch_dependencies` — compiling this crate against
+# `transforms_dep`, `freeze_transform_deps`, `transform_module_runner`, for
+# watch mode `enable_watch_report`, `take_watch_dependencies` and
+# `take_watch_globs`, and for `import.meta.glob` `set_import_glob`,
+# `get_import_glob` and `GlobMatcher` — compiling this crate against
 # the same napi 3.x version so the `Function`, `PromiseRaw`, `Either` and
 # `FnArgs` types used in those signatures unify with the host's. It also calls
 # `detect_runtime_syntax` from its own `napi(module_exports)` hook (without it
@@ -68,19 +76,24 @@ default_global_allocator = []
 yarn_pnp = ["oxc_resolver/yarn_pnp"]
 
 [dependencies]
+# The matcher of `import.meta.glob`. A minor release may change behavior, so this pins one
+# version: the one in Rolldown's `Cargo.lock`, so that an addon that links both gets one copy.
+# Renovate reads it from there.
+globstar = "=0.2.0"
 memchr = "2"
 napi = { version = "3.12.2", default-features = false, features = ["serde-json", "napi3"] }
 napi-derive = { version = "3.6.3", default-features = false, features = ["type-def"] }
-oxc = { version = "0.160.0", features = [
+oxc = { version = "0.165.0", features = [
   "ast_visit",
   "codegen",
   "transformer",
   "semantic",
   "regular_expression",
 ] }
-oxc_resolver = { version = "11.24.3" }
-oxc_sourcemap = "10"
+oxc_resolver = { version = "11.25.0" }
+oxc_sourcemap = "11"
 phf = { version = "0.14", features = ["macros"] }
+rustc-hash = "2"
 serde_json = "1"
 simdutf8 = "0.1"
 tracing = "0.1"
@@ -93,10 +106,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # `optional` + `dep:` in the `napi` feature keeps embedders
 # (`default-features = false`) from compiling mimalloc for a
 # `#[global_allocator]` that can never be declared under them.
-mimalloc-safe = { version = "0.1", features = ["skip_collect_on_exit"], optional = true }
+mimalloc-safe = { version = "0.2", features = ["skip_collect_on_exit"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-mimalloc-safe = { version = "0.1", features = [
+mimalloc-safe = { version = "0.2", features = [
   "skip_collect_on_exit",
   "local_dynamic_tls",
 ], optional = true }
@@ -108,7 +121,9 @@ mimalloc-safe = { version = "0.1", features = [
 idna = "1.1.0"
 
 [dev-dependencies]
+criterion2 = { version = "3.2.0", default-features = false }
 idna = "1.1.0"
+url = "2"
 
 [build-dependencies]
 napi-build = "2"

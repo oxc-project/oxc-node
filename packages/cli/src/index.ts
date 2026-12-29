@@ -1,16 +1,30 @@
 #!/usr/bin/env node
 
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import process from "node:process";
 
 import { Builtins, Cli, Command, Option, Usage } from "clipanion";
 
 import pkgJson from "../package.json" with { type: "json" };
+import type { WatchGlob } from "../watch.d.ts";
 import { runChild, usesNodeWatch } from "./run.js";
 import { runWatch } from "./watch/command.js";
 
 const [node, app, ...stdArgs] = process.argv;
 const replPath = fileURLToPath(new URL(`./repl.js`, import.meta.url));
+
+/**
+ * Matches the files of a `watch:glob` report, and the folders its walk enters, as
+ * `import.meta.glob` listed them: the binding's matcher has both `matches` and `mayEnter`. The
+ * binding loads here, so a run without globs never loads it.
+ */
+function globMatcher({ include, exclude, dot, nocase }: WatchGlob) {
+  const { GlobMatcher }: typeof import("@oxc-node/core") = createRequire(import.meta.url)(
+    "@oxc-node/core",
+  );
+  return new GlobMatcher(include, exclude, dot, nocase);
+}
 
 class MainCommand extends Command {
   static paths = [[]];
@@ -52,7 +66,7 @@ class MainCommand extends Command {
     const args = this.args.length === 0 && process.stdin.isTTY ? [replPath] : this.args;
     // oxnode exits from `runChild` the way the child did.
     return new Promise<never>(() => {
-      runChild(`node`, [`--enable-source-maps`, `--import`, register, ...args], {
+      runChild(process.execPath, [`--enable-source-maps`, `--import`, register, ...args], {
         nodeWatch: usesNodeWatch(this.args),
       });
     });
@@ -72,7 +86,7 @@ class WatchCommand extends Command {
   args = Option.Proxy();
 
   async execute() {
-    return runWatch(this.args);
+    return runWatch(this.args, { globMatcher });
   }
 }
 

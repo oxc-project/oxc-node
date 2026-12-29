@@ -14,6 +14,13 @@ let __napiLoadedBindingTarget = 'native'
 // this loader loaded from one that code outside it put in its place.
 let __napiRequiredNativeBinding = null
 const loadErrors = []
+const __napiStripBuildMetadata = (version) => {
+  if (typeof version !== 'string') {
+    return version
+  }
+  const plusIndex = version.indexOf('+')
+  return plusIndex > 0 ? version.slice(0, plusIndex) : version
+}
 
 const isMusl = () => {
   let musl = false
@@ -93,9 +100,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-android-arm64')
-        const bindingPackageVersion = require('@oxc-node/core-android-arm64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-android-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -109,9 +118,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-android-arm-eabi')
-        const bindingPackageVersion = require('@oxc-node/core-android-arm-eabi/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-android-arm-eabi/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -130,9 +141,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-win32-x64-gnu')
-          const bindingPackageVersion = require('@oxc-node/core-win32-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-win32-x64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -146,9 +159,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-win32-x64-msvc')
-          const bindingPackageVersion = require('@oxc-node/core-win32-x64-msvc/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-win32-x64-msvc/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -163,9 +178,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-win32-ia32-msvc')
-        const bindingPackageVersion = require('@oxc-node/core-win32-ia32-msvc/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-win32-ia32-msvc/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -179,9 +196,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-win32-arm64-msvc')
-        const bindingPackageVersion = require('@oxc-node/core-win32-arm64-msvc/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-win32-arm64-msvc/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -198,9 +217,11 @@ function requireNative() {
     }
     try {
       const binding = require('@oxc-node/core-darwin-universal')
-      const bindingPackageVersion = require('@oxc-node/core-darwin-universal/package.json').version
-      if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-        throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+      if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        const bindingPackageVersion = require('@oxc-node/core-darwin-universal/package.json').version
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+          throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        }
       }
       return binding
     } catch (e) {
@@ -214,9 +235,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-darwin-x64')
-        const bindingPackageVersion = require('@oxc-node/core-darwin-x64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-darwin-x64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -230,9 +253,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-darwin-arm64')
-        const bindingPackageVersion = require('@oxc-node/core-darwin-arm64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-darwin-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -250,9 +275,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-freebsd-x64')
-        const bindingPackageVersion = require('@oxc-node/core-freebsd-x64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-freebsd-x64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -266,9 +293,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-freebsd-arm64')
-        const bindingPackageVersion = require('@oxc-node/core-freebsd-arm64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-freebsd-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -282,9 +311,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-freebsd-ppc64')
-        const bindingPackageVersion = require('@oxc-node/core-freebsd-ppc64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-freebsd-ppc64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -303,9 +334,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-x64-musl')
-          const bindingPackageVersion = require('@oxc-node/core-linux-x64-musl/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-x64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -319,9 +352,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-x64-gnu')
-          const bindingPackageVersion = require('@oxc-node/core-linux-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-x64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -337,9 +372,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-arm64-musl')
-          const bindingPackageVersion = require('@oxc-node/core-linux-arm64-musl/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-arm64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -353,9 +390,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-arm64-gnu')
-          const bindingPackageVersion = require('@oxc-node/core-linux-arm64-gnu/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-arm64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -371,9 +410,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-arm-musleabihf')
-          const bindingPackageVersion = require('@oxc-node/core-linux-arm-musleabihf/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-arm-musleabihf/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -387,9 +428,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-arm-gnueabihf')
-          const bindingPackageVersion = require('@oxc-node/core-linux-arm-gnueabihf/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-arm-gnueabihf/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -405,9 +448,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-loong64-musl')
-          const bindingPackageVersion = require('@oxc-node/core-linux-loong64-musl/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-loong64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -421,9 +466,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-loong64-gnu')
-          const bindingPackageVersion = require('@oxc-node/core-linux-loong64-gnu/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-loong64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -439,9 +486,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-riscv64-musl')
-          const bindingPackageVersion = require('@oxc-node/core-linux-riscv64-musl/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-riscv64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -455,9 +504,11 @@ function requireNative() {
         }
         try {
           const binding = require('@oxc-node/core-linux-riscv64-gnu')
-          const bindingPackageVersion = require('@oxc-node/core-linux-riscv64-gnu/package.json').version
-          if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@oxc-node/core-linux-riscv64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+              throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -472,9 +523,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-linux-ppc64-gnu')
-        const bindingPackageVersion = require('@oxc-node/core-linux-ppc64-gnu/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-linux-ppc64-gnu/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -488,9 +541,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-linux-s390x-gnu')
-        const bindingPackageVersion = require('@oxc-node/core-linux-s390x-gnu/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-linux-s390x-gnu/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -508,9 +563,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-openharmony-arm64')
-        const bindingPackageVersion = require('@oxc-node/core-openharmony-arm64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-openharmony-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -524,9 +581,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-openharmony-x64')
-        const bindingPackageVersion = require('@oxc-node/core-openharmony-x64/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-openharmony-x64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -540,9 +599,11 @@ function requireNative() {
       }
       try {
         const binding = require('@oxc-node/core-openharmony-arm')
-        const bindingPackageVersion = require('@oxc-node/core-openharmony-arm/package.json').version
-        if (bindingPackageVersion !== '1.0.3' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@oxc-node/core-openharmony-arm/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`Native binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -683,8 +744,8 @@ if (!nativeBinding || forceWasi) {
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@oxc-node/core-wasm32-wasi/package.json').version
-          if (bindingPackageVersion !== '1.0.3') {
-            throw new Error(`WASI binding package version mismatch, expected 1.0.3 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '1.3.0') {
+            throw new Error(`WASI binding package version mismatch, expected 1.3.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         wasiBinding = require('@oxc-node/core-wasm32-wasi')
@@ -835,20 +896,28 @@ function __napiStampBindingTarget(exportsObject, target) {
 // linked import resolves to `undefined`.
 module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)
 module.exports = nativeBinding
+module.exports.GlobMatcher = nativeBinding.GlobMatcher
 module.exports.Output = nativeBinding.Output
 module.exports.OxcTransformer = nativeBinding.OxcTransformer
+module.exports.createLastResolve = nativeBinding.createLastResolve
 module.exports.createResolve = nativeBinding.createResolve
 module.exports.enableWatchReport = nativeBinding.enableWatchReport
 module.exports.freezeTransformDeps = nativeBinding.freezeTransformDeps
 module.exports.freezeTsconfig = nativeBinding.freezeTsconfig
+module.exports.getImportGlob = nativeBinding.getImportGlob
 module.exports.getTransformDeps = nativeBinding.getTransformDeps
 module.exports.getTsconfigPath = nativeBinding.getTsconfigPath
+module.exports.helperTag = nativeBinding.helperTag
 module.exports.initializeLoader = nativeBinding.initializeLoader
 module.exports.initTracing = nativeBinding.initTracing
+module.exports.isFirstPreload = nativeBinding.isFirstPreload
 module.exports.load = nativeBinding.load
+module.exports.resolveForRequire = nativeBinding.resolveForRequire
+module.exports.setImportGlob = nativeBinding.setImportGlob
 module.exports.setTransformDeps = nativeBinding.setTransformDeps
 module.exports.setTsconfigPath = nativeBinding.setTsconfigPath
 module.exports.takeWatchDependencies = nativeBinding.takeWatchDependencies
+module.exports.takeWatchGlobs = nativeBinding.takeWatchGlobs
 module.exports.transform = nativeBinding.transform
 module.exports.transformAsync = nativeBinding.transformAsync
 module.exports.transformModuleRunner = nativeBinding.transformModuleRunner

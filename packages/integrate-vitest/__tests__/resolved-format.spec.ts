@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
 /**
@@ -15,7 +15,8 @@ import { afterAll, describe, expect, test } from "vitest";
  * entirely, so tsconfig `paths` never applied (issue #797).
  */
 
-const CORE = dirname(fileURLToPath(new URL("../../core/register.mjs", import.meta.url)));
+const REGISTER = fileURLToPath(new URL("../../core/register.mjs", import.meta.url));
+const CORE = dirname(REGISTER);
 
 const roots: string[] = [];
 
@@ -43,12 +44,17 @@ function fixture(files: Record<string, string>): string {
   return root;
 }
 
-function run(root: string, entry: string, extraEnv: Record<string, string> = {}): string {
+function run(
+  root: string,
+  entry: string,
+  extraEnv: Record<string, string> = {},
+  register = "@oxc-node/core/register",
+): string {
   const result = spawnSync(
     process.execPath,
     // A bare specifier resolves through the symlinked node_modules on every
     // platform, Windows included — an absolute path would not parse as a URL.
-    ["--import", "@oxc-node/core/register", entry],
+    ["--import", register, entry],
     {
       cwd: root,
       encoding: "utf8",
@@ -398,5 +404,59 @@ describe("tsconfig node* module settings leave the format to the package (issue 
       "entry.ts": `${probe("entry.ts")}\n`,
     });
     expect(run(root, "./entry.ts")).toContain("entry.ts: module undefined undefined");
+  });
+});
+
+describe("a symbolic link to a file of another package", () => {
+  const RUNS_AS = {
+    commonjs: "linked: commonjs function object",
+    module: "linked: module undefined undefined",
+  };
+  const linked = (project: keyof typeof RUNS_AS, target: keyof typeof RUNS_AS, file: string) =>
+    fixture({
+      "package.json": JSON.stringify({ private: true, type: project }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } }),
+      "other/package.json": JSON.stringify({ private: true, type: target }),
+      [`other/src/${file}`]: `${probe("linked")}\n`,
+      "relative.mts": `await import("./${file}");\n`,
+      "directory.mts": `await import("./linked/${file}");\n`,
+      "alias.mts": `await import("@/${file}");\n`,
+    });
+
+  describe.each([
+    ["module", "commonjs"],
+    ["commonjs", "module"],
+  ] as const)("from a type:%s project to a type:%s package", (project, target) => {
+    // Windows needs a privilege to create a link to a file.
+    test
+      .skipIf(process.platform === "win32")
+      .each(["dep.js", "dep.ts", "dep.tsx", "dep.jsx", "dep"])(
+      "%s runs as its own package says",
+      (file) => {
+        const root = linked(project, target, file);
+        symlinkSync(join("other", "src", file), join(root, file));
+        for (const entry of ["./relative.mts", "./alias.mts", `./${file}`]) {
+          expect.soft(run(root, entry), entry).toContain(RUNS_AS[target]);
+        }
+      },
+    );
+
+    test.each(["dep.js", "dep.ts", "dep.tsx"])("%s in a linked directory does too", (file) => {
+      const root = linked(project, target, file);
+      // `junction` is the only link type that Windows allows without a privilege.
+      const type = process.platform === "win32" ? "junction" : "dir";
+      symlinkSync(join(root, "other", "src"), join(root, "linked"), type);
+      expect(run(root, "./directory.mts")).toContain(RUNS_AS[target]);
+    });
+  });
+
+  // It keeps the path of the link, and with it the package.
+  test.skipIf(process.platform === "win32")("`--preserve-symlinks` keeps the package", () => {
+    const root = linked("module", "commonjs", "dep.js");
+    symlinkSync(join("other", "src", "dep.js"), join(root, "dep.js"));
+    const env = { NODE_OPTIONS: "--preserve-symlinks" };
+    // Not through the link of the fixture, from where the WASI binding cannot be found.
+    const register = pathToFileURL(REGISTER).href;
+    expect(run(root, "./relative.mts", env, register)).toContain(RUNS_AS.module);
   });
 });

@@ -29,6 +29,11 @@ const packageJsonExports = {
     require: "./index.js",
     types: "./index.d.ts",
   },
+  "./cjs-resolve": {
+    types: "./cjs-resolve.d.mts",
+    import: "./cjs-resolve.mjs",
+    default: "./cjs-resolve.mjs",
+  },
   "./esm": {
     import: "./esm.mjs",
   },

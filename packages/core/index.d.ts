@@ -9,6 +9,22 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+/**
+ * Whether a file counts for one `watch:glob` entry, and which folders its walk enters, by
+ * the rules the transform listed its files with. For the `globMatcher` of `runWatch`.
+ */
+export declare class GlobMatcher {
+  /** `include`, `exclude`, `dot` and `nocase` of a [`WatchGlob`]. */
+  constructor(include: Array<string>, exclude?: Array<string> | undefined | null, dot?: boolean | undefined | null, nocase?: boolean | undefined | null)
+  /** Whether `file`, an absolute path with `/`, counts. */
+  matches(file: string): boolean
+  /**
+   * Whether the walk enters the folder `dir`, an absolute path with `/`, as the
+   * transform's walk does: a file below it may count.
+   */
+  mayEnter(dir: string): boolean
+}
+
 export declare class Output {
   /**
    * Returns the generated code
@@ -16,7 +32,8 @@ export declare class Output {
    */
   source(): string
   /**
-   * Returns the source map as a JSON string
+   * Returns the source map as a JSON string, or `null` for JavaScript with nothing to
+   * transform, which `source` returns as it is
    * Cache the result of this function if you need to use it multiple times
    */
   sourceMap(): string | null
@@ -26,7 +43,22 @@ export declare class OxcTransformer {
   constructor(cwd?: string | undefined | null, helperModuleName?: string | undefined | null)
   transform(path: string, source: string | Uint8Array): Output
   transformAsync(path: string, source: string | Uint8Array | Buffer): Promise<Output>
+  /**
+   * `transform` for the `require()` hook, with the result in a plain object.
+   *
+   * An `Output` has a finalizer. When a worker thread ends before V8 has collected
+   * its `Output` objects, Node.js can crash with an access violation
+   * (nodejs/node#68402).
+   */
+  transformForRequire(path: string, source: string | Uint8Array): RequireOutput
 }
+
+/**
+ * `createResolve` for the hook that runs last: `nextResolve` is Node.js' own resolution. A file
+ * that the resolver found is then the answer, and Node.js does not resolve it a second time.
+ * The hooks of the first preload run last (`isFirstPreload`).
+ */
+export declare function createLastResolve(options: OxcResolveOptions, specifier: string, context: ResolveContext, nextResolve: (arg0: string, arg1?: ResolveContext | undefined | null) => ResolveFnOutput | Promise<ResolveFnOutput>): ResolveFnOutput | Promise<ResolveFnOutput>
 
 export declare function createResolve(options: OxcResolveOptions, specifier: string, context: ResolveContext, nextResolve: (arg0: string, arg1?: ResolveContext | undefined | null) => ResolveFnOutput | Promise<ResolveFnOutput>): ResolveFnOutput | Promise<ResolveFnOutput>
 
@@ -64,6 +96,13 @@ export interface FrozenTsconfig {
 }
 
 /**
+ * Whether this thread's transforms expand `import.meta.glob` calls: what `setImportGlob`
+ * set, else this thread's `OXC_IMPORT_GLOB`. Absent, empty, `"0"` and `"false"` leave it
+ * off, as for `OXC_TRANSFORM_ALL`.
+ */
+export declare function getImportGlob(): boolean
+
+/**
  * The mode last passed to [`set_transform_deps`] — `"off"`, `"typescript"`
  * or `"all"` — or `null` when there is no override, including after it was
  * cleared. An explicit `"off"` round-trips: returning `null` for it would
@@ -84,6 +123,13 @@ export declare function getTransformDeps(): string | null
 export declare function getTsconfigPath(): string | null
 
 /**
+ * The tag that a copy of the loader puts in the helper imports that it emits, such as `c0123` in
+ * `@oxc-node/core@c0123/helpers/decorate`. It tells the copies in one process apart by their
+ * `directory`, and is the same on each thread.
+ */
+export declare function helperTag(directory: string): string
+
+/**
  * Initialize this loader from a frozen tsconfig selection. A missing or empty path
  * selects discovery without reading environment variables. The optional source
  * preserves the original diagnostic label: `setTsconfigPath()`, `TS_NODE_PROJECT`,
@@ -92,6 +138,16 @@ export declare function getTsconfigPath(): string | null
 export declare function initializeLoader(path?: string | undefined | null, source?: string | undefined | null): void
 
 export declare function initTracing(): void
+
+/**
+ * Whether one of `names` is the first module that Node.js preloads in this process, so that no
+ * other code can have registered module hooks before it. `names` holds every way to name the
+ * module after `--import` or `--require`, such as its URL. The answer is `false` in doubt.
+ *
+ * Only for the main thread: a `Worker` also runs the preloads of the thread that started it,
+ * which its `process` does not always name.
+ */
+export declare function isFirstPreload(names: Array<string>): boolean
 
 export declare function load(url: string, context: LoadContext, nextLoad: (arg0: string, arg1?: LoadContext | undefined | null) => LoadFnOutput | Promise<LoadFnOutput>, helperModuleName?: string | undefined | null): LoadFnOutput | Promise<LoadFnOutput>
 
@@ -138,11 +194,21 @@ export interface OxcResolveOptions {
   getCurrentDirectory?: () => string
 }
 
+/** The code `transformForRequire` hands to the `require()` hook. */
+export interface RequireOutput {
+  code: string
+  /** The source map as a JSON string */
+  map?: string
+}
+
 export interface ResolveContext {
   /** Export conditions of the relevant `package.json` */
   conditions: Array<string>
-  /** An object whose key-value pairs represent the assertions for the module to import */
-  importAttributes: Record<string, string>
+  /**
+   * An object whose key-value pairs represent the assertions for the module to import.
+   * `mock.module()` of `node:test` sends `null` on Node.js 20, 22 and 24 before 24.11.1.
+   */
+  importAttributes: Record<string, string> | null
   parentURL?: string
 }
 
@@ -152,6 +218,24 @@ export interface ResolveFnOutput {
   url: string
   importAttributes?: Record<string, string> | null
 }
+
+/**
+ * The path of the file that `createResolve` finds for an import of `specifier` in the file
+ * `parent`, or `null` when it would leave the import to Node.js. `cwd` is only used by the first
+ * resolution of a thread.
+ *
+ * For `require()`, which needs no URL and no format, so there is less to pass between JavaScript
+ * and Rust.
+ */
+export declare function resolveForRequire(cwd: string, parent: string, specifier: string, conditions: Array<string>): string | null
+
+/**
+ * Turn the expansion of `import.meta.glob` calls on or off for this thread, whatever
+ * `OXC_IMPORT_GLOB` says. A file transformed after the call sees the new value. A
+ * loader passes [`get_import_glob`] to its `module.register()` hook thread, whose
+ * context starts without the override.
+ */
+export declare function setImportGlob(enabled: boolean): void
 
 /**
  * Transform `node_modules` dependencies too, as `OXC_TRANSFORM_ALL` does, but
@@ -200,6 +284,12 @@ export declare function setTsconfigPath(path?: string | undefined | null): void
  */
 export declare function takeWatchDependencies(): Array<string>
 
+/**
+ * The `import.meta.glob` calls expanded since the last call, one entry for each call
+ * with a positive pattern. Always empty while recording is off.
+ */
+export declare function takeWatchGlobs(): Array<WatchGlob>
+
 export declare function transform(path: string, source: string | Uint8Array): Output
 
 export declare function transformAsync(path: string, source: string | Uint8Array | Buffer): Promise<unknown>
@@ -223,7 +313,7 @@ export declare function transformsDep(path: string): boolean
 
 /**
  * The files a tsconfig `paths` alias or `baseUrl` maps a bare `require()` request to,
- * in the order to try them. Not checked on disk: `register.mjs` resolves each one with
+ * in the order to try them. Not checked on disk: `loader.mjs` resolves each one with
  * Node.js' CommonJS resolution, ahead of the request itself.
  *
  * An import resolves through [`create_resolve`], which applies the importer's tsconfig
@@ -232,8 +322,41 @@ export declare function transformsDep(path: string): boolean
  * aliases it resolved as an ES module (#905).
  *
  * The config is the one [`create_resolve`] applies to `parent`
- * ([`TsconfigSource::for_importer`]), and as there, nothing maps a request that is not
- * bare ([`is_bare_specifier`]) or a request from inside `node_modules`. `cwd` is only
- * read when this is the loader context's first resolution.
+ * ([`TsconfigSource::for_importer`]), and as there, nothing maps a relative request or a
+ * request from inside `node_modules`, and `"*"` or `"/*"` also maps an absolute path.
+ * `cwd` is only read when this is the loader context's first resolution.
  */
 export declare function tsconfigPathCandidates(cwd: string, parent: string, specifier: string): Array<string>
+
+/**
+ * An `import.meta.glob` call the transform expanded, as `@oxc-node/core/watch-report`
+ * sends it to the watcher in a `watch:glob` report.
+ */
+export interface WatchGlob {
+  /**
+   * The folder that the positive patterns share, and each link below it that leads back to
+   * a folder it is in and that a pattern names: a walk enters no such link by itself.
+   */
+  roots: Array<WatchGlobRoot>
+  /** The positive patterns: absolute, with `/`, and the literal folder escaped. */
+  include: Array<string>
+  /**
+   * The negative patterns, absolute too and without their `!`. One that matches a folder
+   * excludes everything in it.
+   */
+  exclude?: Array<string>
+  /** `exhaustive`: names that start with `.` and `node_modules` count too. */
+  dot?: boolean
+  /** `caseSensitive: false`. */
+  nocase?: boolean
+  /** The files the call listed, the importer included. */
+  files?: Array<string>
+}
+
+/** A folder the watcher walks for one [`WatchGlob`]. */
+export interface WatchGlobRoot {
+  /** An absolute path with `/`. */
+  base: string
+  /** Levels below `base` to walk: 1 for the files in it, absent for no limit. */
+  depth?: number
+}

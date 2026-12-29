@@ -1,16 +1,19 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -21,7 +24,26 @@ import { fileURLToPath } from "node:url";
 export const CLI = fileURLToPath(new URL("../../../cli/dist/index.js", import.meta.url));
 const CORE = dirname(fileURLToPath(new URL("../../../core/register.mjs", import.meta.url)));
 const CLI_PACKAGE = fileURLToPath(new URL("../../../cli", import.meta.url));
-export const MAJOR = Number(process.versions.node.split(".")[0]);
+const [major, minor, patch] = process.versions.node.split(".", 3).map(Number);
+export const MAJOR = major;
+/**
+ * Whether this release runs the hooks on the thread of the program, with
+ * `module.registerHooks()`. The others run them on a thread of their own, with
+ * `module.register()`.
+ */
+export const SYNC_HOOKS =
+  major >= 26 ||
+  (major === 24 && (minor > 11 || (minor === 11 && patch >= 1))) ||
+  (major === 22 && (minor > 22 || (minor === 22 && patch >= 3)));
+/**
+ * Whether files imported in parallel always load on the thread of `module.register()` when a
+ * compiled one shares an ES module with the others. On other releases it depends on the timing.
+ */
+export const LOADS_ROUTES_ON_HOOK_THREAD =
+  major > 26 || (major === 26 && minor >= 2) || (major === 24 && minor >= 18);
+/** Whether Node.js can `require()` the loader on the thread of `module.register()`. */
+export const REQUIRES_ON_HOOK_THREAD =
+  (major === 24 && minor >= 12) || (major === 25 && minor >= 2) || major > 25;
 export const POSIX = process.platform !== "win32";
 /** These run under QEMU in CI, where file events and timers are too slow to time. */
 export const EMULATED = ["s390x", "ppc64", "arm"].includes(process.arch);
@@ -77,12 +99,30 @@ export function atomicWrite(file: string, contents: string): void {
   renameSync(temp, file);
 }
 
+/**
+ * Writes each of `contents` over the file in turn. They must be as long as what it holds, as it
+ * is not emptied first: `write` does that, and an app that starts before the text follows, on a
+ * CI machine that stalls there, reads an empty file.
+ */
+export function overwrite(file: string, ...contents: string[]): void {
+  const fd = openSync(file, "r+");
+  try {
+    for (const text of contents) writeSync(fd, text, 0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Removes the file first: for `editUntil`, where only a file that appears is a change. */
+export function createAnew(file: string, contents: string): void {
+  rmSync(file, { force: true });
+  write(file, contents);
+}
+
 /** The test runner's environment without anything that changes how oxnode or oxc-node behave. */
 export function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    // Plain runs and `oxnode --watch` run `node` from PATH: make it the one running the tests.
-    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
     NO_COLOR: "1",
   };
   for (const key of [
@@ -91,7 +131,9 @@ export function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     "WATCH_REPORT_DEPENDENCIES",
     "OXC_TSCONFIG_PATH",
     "TS_NODE_PROJECT",
+    "OXC_IMPORT_GLOB",
     "OXNODE_SIGNAL_ACK",
+    "OXNODE_REPORT_FILES",
     "OXNODE_WATCH_DEBUG",
     "FORCE_COLOR",
     "CHOKIDAR_USEPOLLING",
@@ -116,6 +158,8 @@ export interface Oxnode {
   stdout(): string;
   /** OXNODE_WATCH_DEBUG lines and the app's errors. */
   stderr(): string;
+  /** Both, for the message of a failed check. */
+  output(): string;
   /** Where stdout ends now, to look only at what comes after. */
   mark(): number;
   /** The text after `RUN ` of every complete line the app printed, in order. */
@@ -174,6 +218,7 @@ export function startOxnode(
     child.on("exit", (code, signal) => resolve({ code, signal })),
   );
 
+  const output = () => `--- stdout:\n${buffers.stdout}\n--- stderr:\n${buffers.stderr}`;
   const wait = (
     stream: "stdout" | "stderr",
     re: RegExp,
@@ -190,11 +235,7 @@ export function startOxnode(
       };
       const timer = setTimeout(() => {
         waiters.delete(check);
-        reject(
-          new Error(
-            `timed out waiting for ${re} in ${stream}\n--- stdout:\n${buffers.stdout}\n--- stderr:\n${buffers.stderr}`,
-          ),
-        );
+        reject(new Error(`timed out waiting for ${re} in ${stream}\n${output()}`));
       }, ms);
       waiters.add(check);
       check();
@@ -205,6 +246,7 @@ export function startOxnode(
     exited,
     stdout: () => buffers.stdout,
     stderr: () => buffers.stderr,
+    output,
     mark: () => buffers.stdout.length,
     runs: () =>
       buffers.stdout

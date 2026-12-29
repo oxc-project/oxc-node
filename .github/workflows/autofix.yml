@@ -16,13 +16,17 @@ jobs:
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
 
-      - uses: oxc-project/setup-rust@3d6fb132fbe7cdcb66bf8ec193911c2945369d12 # v1.0.17
+      - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
         with:
           restore-cache: false
           tools: cargo-shear@1.13.1
           components: rustfmt
 
-      - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
+      - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        with:
+          # The `prepare` script updates `AGENTS.md`, which would become part of the fix.
+          run-install: |
+            args: ["--ignore-scripts"]
 
       - run: cargo shear --fix --check-test-targets
       - run: node --run fmt

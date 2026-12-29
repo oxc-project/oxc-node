@@ -13,6 +13,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
+import { SYNC_HOOKS } from "./helpers/watch.js";
+
 /**
  * `module.registerHooks()` runs the hooks in-thread and shows them requests that
  * `module.register()` never did, so two things have to hold that the asynchronous hooks
@@ -355,6 +357,89 @@ describe("a TypeScript dependency, OXC_TRANSFORM_ALL=typescript", () => {
     runFailing(root, ["./entry.mts"], "SyntaxError", env);
   });
 });
+
+// Before 24.18 and 26.2, Node.js runs the source of a `load` hook outside its CommonJS loader. It
+// makes an ES module job for each file that the package requires, which takes much longer.
+test.each([
+  ["no `type`", {}],
+  ["`type: commonjs`", { type: "commonjs" }],
+])("the CommonJS loader runs an imported package with %s", (_, type) => {
+  const root = fixture({
+    "package.json": JSON.stringify({ type: "module" }),
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep", ...type }),
+    "node_modules/dep/index.js": 'exports.value = require("./value");\n',
+    "node_modules/dep/value.js": "module.exports = 7;\n",
+    "main.ts": [
+      'import { Module } from "node:module";',
+      "const requests: string[] = [];",
+      "const load = Module._load;",
+      "Module._load = function (request: string, ...rest: unknown[]) {",
+      "  requests.push(request);",
+      "  return Reflect.apply(load, this, [request, ...rest]);",
+      "};",
+      'const { value } = await import("dep");',
+      'console.log(value, requests.includes("./value"));',
+    ].join("\n"),
+  });
+  expect(run(root, ["--no-warnings", "./main.ts"])).toBe("7 true\n");
+});
+
+test("a CommonJS dependency can use `return` outside a function, OXC_TRANSFORM_ALL=1", () => {
+  const root = fixture({
+    "package.json": JSON.stringify({ type: "module" }),
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep" }),
+    "node_modules/dep/index.js": [
+      'exports.value = require("./value");',
+      "if (exports.value) {",
+      "  return;",
+      "}",
+      "exports.value = 0;",
+    ].join("\n"),
+    "node_modules/dep/value.js": "module.exports = 7;\nreturn;\n",
+    "main.ts": 'import { value } from "dep";\nconsole.log(value);\n',
+  });
+  const env = { OXC_TRANSFORM_ALL: "1" };
+  expect(run(root, ["--no-warnings", "./main.ts"], env)).toBe("7\n");
+  const entry = "./node_modules/dep/index.js";
+  expect(run(root, ["--no-warnings", entry], env)).toBe("");
+});
+
+// With the asynchronous hooks of oxc-node, Node.js fails when a `--require` preload registered a
+// synchronous one.
+test.skipIf(!SYNC_HOOKS)(
+  "keeps the lines of a `.cts` file that an earlier `load` hook changed",
+  () => {
+    const root = fixture({
+      "package.json": JSON.stringify({ type: "module" }),
+      "hook.cjs": [
+        'require("node:module").registerHooks({',
+        "  load(url, context, nextLoad) {",
+        "    const result = nextLoad(url, context);",
+        '    return url.endsWith("/lib.cts")',
+        '      ? { ...result, source: `${result.source}\\nmodule.exports.added = "added";` }',
+        "      : result;",
+        "  },",
+        "});",
+      ].join("\n"),
+      "lib.cts": [
+        "interface Options {",
+        "  name: string;",
+        "}",
+        "module.exports.fail = (options: Options) => { throw new Error(options.name); };",
+      ].join("\n"),
+      "main.ts": [
+        'import lib from "./lib.cts";',
+        "console.log(lib.added);",
+        'lib.fail({ name: "failed" });',
+      ].join("\n"),
+    });
+    // Node.js runs `--require` before `--import`.
+    const args = ["--require", "./hook.cjs", "./main.ts"];
+    const { output } = spawn(root, args, { OXC_ASYNC_HOOKS: undefined });
+    expect(output).toContain("added\n");
+    expect(output).toMatch(/lib\.cts:4:53\)/);
+  },
+);
 
 // `setTransformDeps` names the mode without touching `process.env`, so a wrapper's
 // choice does not leak into the script or the processes it spawns (issue #821).

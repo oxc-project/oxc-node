@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire, registerHooks } from "node:module";
 import { join } from "node:path";
@@ -8,12 +8,14 @@ import { afterAll, afterEach, describe, expect, test } from "vitest";
 
 import {
   cleanEnv,
+  createAnew,
   EMULATED,
   POSIX,
   project,
   removeProjects,
   startOxnode,
   stopAll,
+  write,
 } from "./helpers/watch.js";
 
 /**
@@ -159,7 +161,8 @@ describe("the bundle", () => {
         'import { createRequire } from "node:module";\n' +
           'const { watchSink, flush, withFlush, createRelay } = await import("@oxc-node/core/watch-report");\n' +
           'const { installSignalAck } = await import("@oxc-node/core/signal-ack");\n' +
-          "const kinds = [watchSink, flush, withFlush, createRelay, installSignalAck].map((f) => typeof f);\n" +
+          'const { createResolveFilename } = await import("@oxc-node/core/cjs-resolve");\n' +
+          "const kinds = [watchSink, flush, withFlush, createRelay, installSignalAck, createResolveFilename].map((f) => typeof f);\n" +
           "const loaded = Object.keys(createRequire(import.meta.url).cache);\n" +
           'const required = createRequire(import.meta.url)("@oxc-node/core/watch-report");\n' +
           "console.log(kinds.join(), loaded.length, typeof required.withFlush);",
@@ -168,7 +171,9 @@ describe("the bundle", () => {
     );
     expect(r.stderr).toBe("");
     // `require()` works too, for a CommonJS preload.
-    expect(r.stdout.trim()).toBe("function,function,function,function,function 0 function");
+    expect(r.stdout.trim()).toBe(
+      "function,function,function,function,function,function 0 function",
+    );
   });
 
   test("a path into dist still resolves", () => {
@@ -182,7 +187,7 @@ describe("the bundle", () => {
   test("the core exports survive the build's rewrite of package.json", () => {
     const pkg = JSON.parse(readFileSync(join(CORE, "package.json"), "utf8"));
     const rewrite = readFileSync(join(CORE, "reexport-oxc-runtime.mjs"), "utf8");
-    for (const entry of ["./signal-ack", "./watch-report"]) {
+    for (const entry of ["./cjs-resolve", "./signal-ack", "./watch-report"]) {
       expect(pkg.exports[entry]).toBeDefined();
       expect(rewrite).toContain(`"${entry}"`);
     }
@@ -253,6 +258,112 @@ describe.skipIf(EMULATED || !registerHooks)("a run with the tool's loader", () =
     await o.editUntil(join(root, "tsconfig.json"), () => paths("b"), /^RUN v2 b custom /m);
     expect(o.stdout()).toMatch(/\[vpx\] change in \.[\\/]tsconfig\.json, restarting\n/);
     expect(o.stdout()).not.toContain("[oxnode]");
+  });
+});
+
+describe.skipIf(EMULATED)("a glob the app reports", () => {
+  // No loader: the app lists its routes itself and reports the glob, as a loader that expands
+  // `import.meta.glob` does. The tool's matcher logs each file it is asked about.
+  const EMBED_GLOB = `import { runWatch } from "@oxc-node/cli/watch";
+
+process.exitCode = await runWatch(process.argv.slice(2), {
+  name: "vpx watch",
+  loaderArgs: [],
+  globMatcher: ({ include }) => {
+    const dirs = include.map((p) => p.slice(0, p.lastIndexOf("/") + 1));
+    return {
+      matches(file) {
+        console.log("MATCH " + file);
+        return file.endsWith(".mjs") && dirs.some((dir) => file.startsWith(dir));
+      },
+    };
+  },
+});
+`;
+  const MAIN = `import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { watchSink } from "@oxc-node/core/watch-report";
+
+const dir = new URL("./routes/", import.meta.url);
+const names = readdirSync(dir).filter((n) => n.endsWith(".mjs")).sort();
+console.log("RUN " + names.join(","));
+const base = fileURLToPath(dir).replaceAll("\\\\", "/");
+watchSink()?.({
+  "watch:glob": [
+    {
+      roots: [{ base: dir.href, depth: 1 }],
+      include: [base + "*.mjs"],
+      files: names.map((n) => new URL(n, dir).href),
+    },
+  ],
+});
+${KEEP}`;
+
+  test("a matching file that appears or goes restarts the app; an edit or another file does not", async () => {
+    const root = project(
+      {
+        "package.json": JSON.stringify({ private: true, type: "module" }),
+        "embed.mjs": EMBED_GLOB,
+        "main.mjs": MAIN,
+        "routes/a.mjs": "export default 1;\n",
+      },
+      { linkCli: true },
+    );
+    const routes = join(root, "routes");
+    const o = startOxnode(["--no-clear-screen", "main.mjs"], root, {
+      script: join(root, "embed.mjs"),
+    });
+    await o.waitFor(/^RUN a\.mjs\n/m);
+    await o.waitDebug(new RegExp(`^glob ${escape(routes)}$`, "m"));
+    await o.waitDebug(new RegExp(`^ready ${escape(routes)}$`, "m"));
+
+    // Each try creates the file anew: an edit would not restart the app.
+    const b = join(routes, "b.mjs");
+    await o.editUntil(b, () => "export default 2;\n", /^RUN a\.mjs,b\.mjs\n/m, createAnew);
+    expect(o.stdout()).toMatch(/\[vpx\] change in \.[\\/]routes[\\/]b\.mjs, restarting\n/);
+    // The matcher gets absolute paths with `/`.
+    expect(o.stdout()).toContain(`MATCH ${b.replaceAll("\\", "/")}\n`);
+
+    await o.waitDebug(new RegExp(`^glob ${escape(routes)}$(?:[^]*)^glob ${escape(routes)}$`, "m"));
+    write(join(routes, "a.mjs"), "export default 3;\n");
+    write(join(routes, "notes.md"), "notes\n");
+    await new Promise((r) => setTimeout(r, 1000));
+    const from = o.mark();
+    rmSync(b);
+    await o.waitFor(/^RUN a\.mjs\n/m, 20_000, from);
+    expect(o.runs()).toEqual(["a.mjs", "a.mjs,b.mjs", "a.mjs"]);
+  });
+
+  test("--exclude holds for a file the report lists: removing it restarts nothing", async () => {
+    const root = project(
+      {
+        "package.json": JSON.stringify({ private: true, type: "module" }),
+        "embed.mjs": EMBED_GLOB,
+        "main.mjs": MAIN,
+        "routes/a.mjs": "export default 1;\n",
+        "routes/b.mjs": "export default 2;\n",
+        "routes/skip.mjs": "export default 3;\n",
+      },
+      { linkCli: true },
+    );
+    const routes = join(root, "routes");
+    const o = startOxnode(["--no-clear-screen", "--exclude", "routes/skip.mjs", "main.mjs"], root, {
+      script: join(root, "embed.mjs"),
+    });
+    await o.waitFor(/^RUN a\.mjs,b\.mjs,skip\.mjs\n/m);
+    await o.waitDebug(new RegExp(`^glob ${escape(routes)}$`, "m"));
+    await o.waitDebug(new RegExp(`^ready ${escape(routes)}$`, "m"));
+    // The listed file is not even watched.
+    expect(o.stderr()).not.toMatch(new RegExp(`^watch ${escape(join(routes, "skip.mjs"))}$`, "m"));
+
+    rmSync(join(routes, "skip.mjs"));
+    await new Promise((r) => setTimeout(r, 1000));
+    // A removal that counts, to see that the one before did not.
+    const from = o.mark();
+    rmSync(join(routes, "b.mjs"));
+    await o.waitFor(/^RUN a\.mjs\n/m, 20_000, from);
+    expect(o.runs()).toEqual(["a.mjs,b.mjs,skip.mjs", "a.mjs"]);
+    expect(o.stdout()).not.toMatch(/change in \.[\\/]routes[\\/]skip\.mjs/);
   });
 });
 

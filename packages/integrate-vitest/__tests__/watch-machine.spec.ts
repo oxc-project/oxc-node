@@ -122,6 +122,136 @@ describe("step", () => {
     expect(timers.at(-1)).toBe(20); // now = 480
   });
 
+  test("a change undone before the debounce ends does not restart", () => {
+    let there = false;
+    const still = () => !there;
+    const gone: Event = { t: "change", path: "./a.ts", now: 0, still };
+    for (const from of [running(), { k: "idle" }] as State[]) {
+      there = false;
+      const waiting = run([gone, { ...gone, now: 30 }], from);
+      there = true;
+      const r = run([{ t: "debounceFired" }], waiting.state);
+      expect(r).toEqual({ state: from, effects: [] });
+      // The next change starts a wait of its own.
+      there = false;
+      expect(run([{ ...gone, now: 9000 }], r.state).effects).toEqual([
+        { e: "startTimer", id: "debounce", ms: 100 },
+      ]);
+    }
+  });
+
+  test("the debounce drops only what was undone, and names what is left", () => {
+    const change = (path: string, still?: boolean): Event => ({
+      t: "change",
+      path,
+      now: 0,
+      ...(still === undefined ? {} : { still: () => still }),
+    });
+    const restarts = (...events: Event[]) =>
+      run([...events, { t: "debounceFired" }], running()).effects.flatMap((e) =>
+        e.e === "log" ? [e.msg] : [],
+      );
+    expect(restarts(change("./a.ts", false), change("./b.ts", true), change("./c.ts"))).toEqual([
+      "change in ./b.ts (+1 more), restarting",
+    ]);
+    // Two changes can share a path, as one name stands for all links to a file: one that holds is
+    // enough, whichever came first.
+    for (const holds of [
+      [true, false],
+      [false, true],
+    ]) {
+      expect(restarts(...holds.map((still) => change("./a.ts", still)))).toEqual([
+        "change in ./a.ts, restarting",
+      ]);
+    }
+    expect(restarts(change("./a.ts", false), change("./a.ts", false))).toEqual([]);
+    // An edit of a loaded file is not undone by what happens to the file before or after it.
+    for (const events of [
+      [change("./a.ts"), change("./a.ts", false)],
+      [change("./a.ts", false), change("./a.ts")],
+      [change("./a.ts", false), change("./a.ts"), change("./a.ts", false)],
+    ]) {
+      expect(restarts(...events)).toEqual(["change in ./a.ts, restarting"]);
+    }
+  });
+
+  test("a debounce that ends while files still come and go waits on, up to the cap", () => {
+    const still = () => true;
+    const gone = (path: string, now: number, holds = still): Event => ({
+      t: "change",
+      path,
+      now,
+      still: holds,
+    });
+    const timer = (ms: number): Effect => ({ e: "startTimer", id: "debounce", ms });
+    // A look when the debounce ends reports what it finds, which starts the timer again.
+    const look = (now: number): Event[] => [
+      gone(`./${now}.ts`, now),
+      { t: "debounceFired", movedAt: now },
+    ];
+    const r = run([gone("./a.ts", 0), ...look(100), ...look(600), ...look(4920)], running());
+    expect(r.effects).toEqual([timer(100), timer(100), timer(100), timer(80)]);
+    expect(r.state.k).toBe("running");
+    // Quiet at last, or at the cap: what is still wrong restarts.
+    const restarted = { e: "log", msg: "change in ./a.ts (+3 more), restarting" };
+    expect(run([{ t: "debounceFired" }], r.state).effects).toContainEqual(restarted);
+    const cap = run([gone("./100.ts", 5000), { t: "debounceFired", movedAt: 5000 }], r.state);
+    expect(cap.effects).toContainEqual(restarted);
+    expect(cap.effects).toContainEqual({ e: "clearTimer", id: "debounce" });
+
+    // An edit of a loaded file does not wait for them.
+    const edit: Event = { t: "change", path: "./b.ts", now: 0 };
+    expect(run([edit, ...look(100)], running()).state).toEqual(stopping("restart"));
+    // Nor is there anything to wait for once the files are as listed.
+    const undone = [0, 100].map((now) => gone("./a.ts", now, () => false));
+    const none = run([...undone, { t: "debounceFired", movedAt: 100 }]);
+    expect(none.state).toEqual({ k: "idle" });
+    expect(none.effects).toEqual([timer(100), timer(100), { e: "clearTimer", id: "debounce" }]);
+  });
+
+  test("an edit made while files come and go restarts 500 ms later at most", () => {
+    const events: Event[] = [];
+    for (let now = 0; now <= 1480; now += 40) {
+      events.push({ t: "change", path: "./a.ts", now, still: () => true });
+      if (now === 1000) events.push({ t: "change", path: "./b.ts", now });
+    }
+    const timers = run(events, running()).effects.flatMap((e) =>
+      e.e === "startTimer" && e.id === "debounce" ? [e.ms] : [],
+    );
+    // Until 1400 ms there is time for a whole wait. The edit was at 1000 ms.
+    expect(timers.slice(0, -2)).toEqual(timers.slice(0, -2).map(() => 100));
+    expect(timers.slice(-2)).toEqual([60, 20]);
+  });
+
+  test("an edit late in the wait for files that come and go does not extend it past 5 s", () => {
+    const still = () => true;
+    const waiting = run([{ t: "change", path: "./a.ts", now: 0, still }], running());
+    const edit: Event = { t: "change", path: "./b.ts", now: 4950 };
+    expect(run([edit], waiting.state).effects).toEqual([
+      { e: "startTimer", id: "debounce", ms: 50 },
+    ]);
+  });
+
+  test("a change takes no longer the more changes wait already", () => {
+    const still = () => true;
+    const half = 50_000;
+    const start = performance.now();
+    let state = running();
+    for (let i = 0; i < 2 * half; i++) {
+      // Files of a glob, then edits of loaded files.
+      const change: Event = { t: "change", path: `./${i}.ts`, now: 0 };
+      state = step(state, i < half ? { ...change, still } : change, cfg).state;
+    }
+    const { effects } = step(state, { t: "debounceFired" }, cfg);
+    // About 1 s under QEMU and far less elsewhere, but many seconds when each change copies or
+    // scans those before it.
+    expect(performance.now() - start).toBeLessThan(6000);
+    expect(effects).toContainEqual({
+      e: "log",
+      msg: `change in ./0.ts (+${2 * half - 1} more), restarting`,
+    });
+  });
+
   test("a stale debounceFired does nothing", () => {
     expect(run([{ t: "debounceFired" }], running())).toEqual({ state: running(), effects: [] });
   });

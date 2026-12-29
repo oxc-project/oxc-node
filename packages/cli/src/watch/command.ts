@@ -4,10 +4,18 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import type { WatchGlob, WatchOptions } from "../../watch.d.ts";
 import { createSignalAck, FORWARDED, gateSignals, SignalGate, sigintFromTerminal } from "../run.js";
 import { nestedWatcher, parseWatchArgs, tsconfigEnv } from "./args.js";
 import { DirWatcher } from "./dirs.js";
-import { makeMatcher, type Matcher, type Source } from "./glob.js";
+import {
+  defaultGlobMatcher,
+  globWatch,
+  makeMatcher,
+  type GlobTest,
+  type Matcher,
+  type Source,
+} from "./glob.js";
 import { help, namesFor, usage } from "./help.js";
 import {
   killTree,
@@ -18,8 +26,8 @@ import {
   type ProcRow,
 } from "./kill-tree.js";
 import { createLog, debug } from "./log.js";
-import { step, type Effect, type Event, type State } from "./machine.js";
-import { fromOxcNode, parseWatchMessage } from "./messages.js";
+import { mayBeUndone, step, type Effect, type Event, type State } from "./machine.js";
+import { fromOxcNode, parseWatchGlobs, parseWatchMessage } from "./messages.js";
 
 const isBareReturn = (chunk: string) => /[\r\n]/.test(chunk) && chunk.replace(/[\r\n]/g, "") === "";
 /** How soon a rerun looks again for what the app left running: fast first, then every 250 ms. */
@@ -27,26 +35,6 @@ const TREE_POLL_MS = 25;
 const TREE_POLL_MAX_MS = 250;
 /** How long after a force kill oxnode waits for what is left: SIGKILL cannot end a process stuck on a hung mount. */
 const FORCE_WAIT_MS = 1000;
-
-export interface WatchOptions {
-  /**
-   * The Node.js flags that load the app's hooks, put before the user's Node.js options:
-   * `node <loaderArgs> <node options> <entry> <script args>`.
-   * Default: `["--enable-source-maps", "--import", "@oxc-node/core/register" as a URL]`.
-   */
-  loaderArgs?: string[];
-  /**
-   * Folders of the loader's own files, which show up in the module graph but are never
-   * watched. Each folder's real path counts too. Default: the folder of
-   * `@oxc-node/core/register` when `loaderArgs` is not given, else none.
-   */
-  ignoreDirs?: string[];
-  /**
-   * The command as the user types it, in errors, the usage line and `--help`. Its first
-   * word tags the log lines. Default: `"oxnode watch"`.
-   */
-  name?: string;
-}
 
 /**
  * Run the watcher until it stops, and resolve with the exit code. Until then it owns
@@ -124,6 +112,8 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
     const env = {
       ...process.env,
       WATCH_REPORT_DEPENDENCIES: "1",
+      // `parseWatchGlobs` reads a report that comes as a file, and removes it.
+      OXNODE_REPORT_FILES: String(process.pid),
       ...ack.env,
       ...tsconfigEnv(args.tsconfig, cwd),
     };
@@ -175,8 +165,13 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       poll: args.poll,
       platform: process.platform,
       matcher,
-      onChange: (p) =>
-        dispatch({ t: "change", path: display(reported.get(fold(p)) ?? p), now: Date.now() }),
+      onChange: (p, still) =>
+        dispatch({
+          t: "change",
+          path: display(reported.get(fold(p)) ?? p),
+          now: Date.now(),
+          still,
+        }),
       debug,
       warn: log,
     });
@@ -209,8 +204,28 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
         }
       } catch {}
     };
+    const globMatcher = options.globMatcher ?? defaultGlobMatcher;
+    // The globs the current run reported. The files count: a module that listed the same glob
+    // later may have found others.
+    const runGlobs = new Set<string>();
+    const wantGlob = (glob: WatchGlob) => {
+      const { roots, include, exclude = [], dot = false, nocase = false, files } = glob;
+      const key = JSON.stringify([roots, include, exclude, dot, nocase, files]);
+      if (runGlobs.has(key)) return;
+      runGlobs.add(key);
+      let test: GlobTest;
+      try {
+        test = globMatcher(glob);
+      } catch (error) {
+        log(`cannot watch a glob: ${(error as Error).message}`);
+        return;
+      }
+      watcher.addGlob(globWatch(glob, test, matcher, process.platform));
+    };
+
     const newRun = () => {
       runSeen.clear();
+      runGlobs.clear();
       for (const k of runAliases) reported.delete(k);
       runAliases.clear();
       watcher.dropRun();
@@ -236,10 +251,13 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       latest = c;
       c.on("message", (msg) => {
         const paths = parseWatchMessage(msg);
-        if (paths) {
+        const globs = parseWatchGlobs(msg);
+        if (paths || globs) {
           // A late report from the run before must not add back what the new run dropped.
+          if (c !== latest) return;
           const source = fromOxcNode(msg) ? "oxc" : "graph";
-          if (c === latest) for (const p of paths) want(p, source);
+          for (const p of paths ?? []) want(p, source);
+          for (const glob of globs ?? []) wantGlob(glob);
         } else if (process.send && process.connected) {
           // Like Node.js' watcher, pass the app's own messages on.
           process.send(msg as never, () => {});
@@ -288,12 +306,12 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
           break;
         case "startTimer": {
           clearTimeout(timers.get(e.id));
-          const ev: Event = e.id === "debounce" ? { t: "debounceFired" } : { t: "killTimeout" };
+          const fired = e.id === "debounce" ? endDebounce : () => dispatch({ t: "killTimeout" });
           timers.set(
             e.id,
             setTimeout(() => {
               timers.delete(e.id);
-              dispatch(ev);
+              fired();
             }, e.ms),
           );
           break;
@@ -315,6 +333,14 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
       const r = step(state, ev, cfg);
       state = r.state;
       for (const e of r.effects) run(e);
+    }
+
+    // The events may lag behind: with thousands of files they come after the timer.
+    function endDebounce() {
+      if (mayBeUndone(state)) watcher.look();
+      // A change the look reported started the timer again.
+      const movedAt = timers.has("debounce") ? Date.now() : undefined;
+      dispatch({ t: "debounceFired", movedAt });
     }
 
     const onSignal = (sig: NodeJS.Signals) => dispatch({ t: "signal", sig, now: Date.now() });

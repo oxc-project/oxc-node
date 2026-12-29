@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   cpSync,
   mkdirSync,
@@ -14,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { helperTag } from "@oxc-node/core";
 import { afterAll, describe, expect, test } from "vitest";
 
 /**
@@ -282,6 +282,66 @@ describe("global install (no @oxc-node/core in the project)", () => {
   });
 });
 
+// https://github.com/oxc-project/oxc-node/issues/998 — the registry of resolvers is a plain
+// object, so a tag named like a member of `Object.prototype` must not find that member.
+describe("a tag no copy has registered", () => {
+  test.each(["unknown", "constructor", "toString", "hasOwnProperty", "__proto__"])(
+    "`%s` fails as a missing module",
+    (tag) => {
+      const root = fixture({
+        "package.json": JSON.stringify({ name: "fx", private: true, type: "module" }),
+        // `Object("helpers/extends.js")` made `constructor` load this file.
+        "helpers/extends.js": "export {};",
+        "entry.mjs": [
+          'import { createRequire } from "node:module";',
+          `const specifier = "@oxc-node/core@${tag}/helpers/extends.js";`,
+          "const code = (error) => error.code;",
+          "const imported = await import(specifier).catch(code);",
+          "let required;",
+          "try {",
+          "  required = createRequire(import.meta.url)(specifier);",
+          "} catch (error) {",
+          "  required = code(error);",
+          "}",
+          'console.log("codes:", imported, required);',
+        ].join("\n"),
+      });
+      expect(run(root, "./entry.mjs")).toContain("codes: ERR_MODULE_NOT_FOUND MODULE_NOT_FOUND");
+    },
+  );
+});
+
+test("a helper is looked up once, however many files need it", () => {
+  const root = fixture({
+    "package.json": JSON.stringify({ name: "fx", private: true, type: "commonjs" }),
+    "tsconfig.json": tsconfig("CommonJS"),
+    // Loaded before the hooks, so they call this as Node.js' own resolution.
+    "count.cjs": [
+      'const Module = require("node:module");',
+      "const resolveFilename = Module._resolveFilename;",
+      "globalThis.lookups = 0;",
+      "Module._resolveFilename = function (request, ...rest) {",
+      '  if (request === "@oxc-node/core/helpers/defineProperty") globalThis.lookups++;',
+      "  return resolveFilename.call(this, request, ...rest);",
+      "};",
+    ].join("\n"),
+    // In folders of their own: Node.js keeps what a folder's `require()` calls resolved to.
+    "a/dep.cts": NEEDS_HELPER.join("\n"),
+    "b/dep.cts": NEEDS_HELPER.join("\n"),
+    "entry.cts": [
+      ...NEEDS_HELPER,
+      'require("./a/dep.cts");',
+      'require("./b/dep.cts");',
+      "report();",
+      'console.log("lookups:", (globalThis as Record<string, any>).lookups);',
+    ].join("\n"),
+  });
+  const count = pathToFileURL(join(root, "count.cjs")).href;
+  const output = run(root, "./entry.cts", [count, REGISTER_URL.href]);
+  expect(output).toContain("field: 1");
+  expect(output).toContain("lookups: 1");
+});
+
 // Two copies of the loader registered in one process — `NODE_OPTIONS` preloading one
 // while a global `oxnode` adds another — used to resolve every helper from the
 // *first*-registered copy: its `resolve` hook re-claimed the specifier inside
@@ -301,15 +361,10 @@ describe("global install (no @oxc-node/core in the project)", () => {
 // from the workspace store, which a bare copy of this directory does not have.
 const hasNativeBinding = readdirSync(CORE).some((name) => name.endsWith(".node"));
 
-// The tag a copy stamps into its helper specifiers is the hash of its own module URL,
+// The tag a copy stamps into its helper specifiers is the hash of its folder's URL,
 // which Node.js realpaths — `/tmp` is `/private/tmp` on macOS — so the same function
 // derives it here to write tagged specifiers into test files.
-const moduleTag = (file: string) =>
-  "c" +
-  createHash("sha256")
-    .update(pathToFileURL(realpathSync(file)).href)
-    .digest("hex")
-    .slice(0, 12);
+const copyTag = (copy: string) => helperTag(`${pathToFileURL(realpathSync(copy)).href}/`);
 
 describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => {
   // Copies must be real directories, not symlinks to one path: Node.js keys the module
@@ -329,6 +384,23 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
     return copy;
   }
 
+  test("a file compiled to CommonJS keeps its source positions", () => {
+    const root = fixture(
+      {
+        "package.json": JSON.stringify({ name: "fx", private: true, type: "commonjs" }),
+        "tsconfig.json": tsconfig("NodeNext"),
+        "entry.ts":
+          'import { sep } from "node:path";\nexport const own = sep;\ninterface Options {\n  name: string;\n}\n' +
+          "if (own) {\n    console.log(new Error((own as string) || (own as never as Options).name).stack);\n}\n",
+      },
+      { linkCore: false },
+    );
+    const imports = ["copy-a", "copy-b"].map(
+      (name) => pathToFileURL(join(copyOfCore(root, name), "register.mjs")).href,
+    );
+    expect(run(root, "./entry.ts", imports)).toMatch(/entry\.ts:7:1\d\)/);
+  });
+
   test("helpers resolve to the copy whose transformer emitted them", () => {
     const root = fixture(
       {
@@ -344,15 +416,8 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
       pathToFileURL(join(copyB, "register.mjs")).href,
     ];
 
-    // CommonJS specifiers carry the `register.mjs` tag. ESM ones carry the `esm.mjs`
-    // tag under `module.register`, but on Node.js ≥26.2 `register.mjs` serves both
-    // realms through `registerHooks`, so its tag is used there too.
-    const tagA = moduleTag(join(copyA, "register.mjs"));
-    const tagB = moduleTag(join(copyB, "register.mjs"));
-    const [nodeMajor, nodeMinor] = process.versions.node.split(".", 2).map(Number);
-    const syncHooks = nodeMajor > 26 || (nodeMajor === 26 && nodeMinor >= 2);
-    const tagAEsm = moduleTag(join(copyA, syncHooks ? "register.mjs" : "esm.mjs"));
-    const tagBEsm = moduleTag(join(copyB, syncHooks ? "register.mjs" : "esm.mjs"));
+    const tagA = copyTag(copyA);
+    const tagB = copyTag(copyB);
 
     writeFileSync(
       join(root, "entry.cts"),
@@ -373,9 +438,9 @@ describe.skipIf(!hasNativeBinding)("two registered copies of the loader", () => 
       join(root, "entry.mts"),
       [
         'import "./emitted.mts";',
-        `import "@oxc-node/core@${tagAEsm}/helpers/defineProperty";`,
+        `import "@oxc-node/core@${tagA}/helpers/defineProperty";`,
         'import "./report-a.mts";',
-        `import "@oxc-node/core@${tagBEsm}/helpers/defineProperty";`,
+        `import "@oxc-node/core@${tagB}/helpers/defineProperty";`,
         'import "./report-b.mts";',
         'import "@oxc-node/core/helpers/defineProperty";',
         'import "./report-u.mts";',

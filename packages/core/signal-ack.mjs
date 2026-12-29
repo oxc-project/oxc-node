@@ -6,7 +6,11 @@
 //
 // Public as `@oxc-node/core/signal-ack`, for a loader of its own (issue #871).
 // The protocol is in the README, "Embedding the watcher".
-import { connect } from "node:net";
+import { createRequire } from "node:module";
+
+// Not `import`, so that only a process that acks loads `node:net`. Node.js before 20.16 and 22.3
+// has no `getBuiltinModule`, and a copy of this file bundled to CommonJS has no `import.meta.url`.
+const builtin = process.getBuiltinModule?.bind(process) ?? createRequire(import.meta.url);
 
 /**
  * Ack every SIGINT this process gets, for as long as the app listens for SIGINT
@@ -56,7 +60,7 @@ export function installSignalAck() {
     installed = true;
     raise();
     if (!socket) {
-      socket = connect(path);
+      socket = builtin("node:net").connect(path);
       socket.on("error", () => {
         socket = null;
       });
@@ -72,12 +76,12 @@ export function installSignalAck() {
   if (listenerCount("SIGINT") > 0) {
     install();
   }
-  process.on("newListener", (event, listener) => {
+  const onNewListener = (event, listener) => {
     if (event === "SIGINT" && listener !== ack && !installed) {
       install();
     }
-  });
-  process.on("removeListener", (event, listener) => {
+  };
+  const onRemoveListener = (event, listener) => {
     if (event !== "SIGINT") {
       return;
     }
@@ -92,7 +96,22 @@ export function installSignalAck() {
     if (installed && left.length === 1 && left[0] === ack) {
       process.removeListener("SIGINT", ack);
     }
-  });
+  };
+  process.on("newListener", onNewListener);
+  process.on("removeListener", onRemoveListener);
+
+  // It takes these two away as well, and then nothing adds or removes the ack (issue #1001).
+  const removeAllListeners = process.removeAllListeners.bind(process);
+  process.removeAllListeners = (...args) => {
+    removeAllListeners(...args);
+    if (!listeners("newListener").includes(onNewListener)) {
+      process.on("newListener", onNewListener);
+    }
+    if (!listeners("removeListener").includes(onRemoveListener)) {
+      process.on("removeListener", onRemoveListener);
+    }
+    return process;
+  };
 
   // Libraries in the signal-exit style re-raise the signal when theirs are the
   // only listeners, so the ack must not be counted.
@@ -105,13 +124,12 @@ export function installSignalAck() {
     const list = rawListeners(event);
     return event === "SIGINT" ? visible(list) : list;
   };
-  process.listenerCount = (event, ...rest) => {
-    const count = listenerCount(event, ...rest);
-    if (event !== "SIGINT" || !installed || rest.length > 0) {
-      return count;
-    }
-    return count - 1;
-  };
+  // Counted, not `- 1`: while the ack is being added, a `newListener` listener of the app can
+  // ask, and the ack is not there yet.
+  process.listenerCount = (event, ...rest) =>
+    event === "SIGINT" && rest.length === 0
+      ? visible(rawListeners(event)).length
+      : listenerCount(event, ...rest);
   process.getMaxListeners = () => {
     const max = getMaxListeners();
     return raised !== null && max === raised ? max - 1 : max;
