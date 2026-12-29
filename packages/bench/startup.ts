@@ -60,11 +60,12 @@ try {
   const table: Record<string, Record<string, string>> = {};
   for (const type of ["commonjs", "module"] as const) {
     const cwd = write(root, type);
-    const { node, hook, oxnode } = compare(cwd, "main.js", String(MODULES), RUNS);
+    const { node, hook, oxnode, cached } = compare(cwd, "main.js", String(MODULES), RUNS);
     table[type] = {
       "node (ms)": node.toFixed(1),
       "oxc-node (ms)": hook.toFixed(1),
       "oxnode (ms)": oxnode.toFixed(1),
+      "oxnode, cached (ms)": cached.toFixed(1),
     };
   }
   console.table(table);

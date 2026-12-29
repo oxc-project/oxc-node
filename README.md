@@ -22,19 +22,20 @@ type checker, and it does not write build output to disk.
 Node.js can run TypeScript files by itself. `oxc-node` starts the same files
 faster, with the [hook](#nodejs-hook) and with [`oxnode`](#cli):
 
-| TypeScript program          |   `node` |                Hook |            `oxnode` |
-| --------------------------- | -------: | ------------------: | ------------------: |
-| 1 file, ES module           |  54.9 ms |  40.6 ms (26% less) |  44.9 ms (18% less) |
-| 1 file, CommonJS            |  53.2 ms |  41.5 ms (22% less) |  44.9 ms (15% less) |
-| 200 files, ES modules       | 158.6 ms |  99.6 ms (37% less) | 105.1 ms (34% less) |
-| 200 files, CommonJS         | 145.4 ms | 105.5 ms (27% less) | 107.8 ms (26% less) |
-| 1 file that imports Express | 116.2 ms | 104.6 ms (10% less) |  107.0 ms (8% less) |
+| TypeScript program          |   `node` |               Hook |           `oxnode` | `oxnode`, later starts |
+| --------------------------- | -------: | -----------------: | -----------------: | ---------------------: |
+| 1 file, ES module           |  43.1 ms | 32.8 ms (24% less) | 36.4 ms (16% less) |     36.0 ms (16% less) |
+| 1 file, CommonJS            |  41.8 ms | 34.4 ms (18% less) | 35.9 ms (14% less) |     35.6 ms (15% less) |
+| 200 files, ES modules       | 125.9 ms | 79.5 ms (37% less) | 82.3 ms (35% less) |     67.1 ms (47% less) |
+| 200 files, CommonJS         | 119.6 ms | 87.5 ms (27% less) | 89.4 ms (25% less) |     74.2 ms (38% less) |
+| 1 file that imports Express |  93.3 ms | 84.1 ms (10% less) | 84.1 ms (10% less) |     78.3 ms (16% less) |
 
 The time is for the whole process, on Node.js 26.15.1 and a Linux x64 runner of
 GitHub Actions: `node file.ts`, `node --import @oxc-node/core/register file.ts`
-and `oxnode file.ts`. On Node.js 22.24.0 and 24.24.0, `oxnode` saved 20% to 41%,
-and 9% to 14% for the program that imports Express. The numbers change a little
-from run to run.
+and `oxnode file.ts`. The column `oxnode` is without a compile cache, as in CI,
+and "later starts" is with [the one that `oxnode` keeps](#cli). On Node.js
+22.24.0 and 24.24.0, later starts saved 22% to 51%, and 17% to 23% for the
+program that imports Express. The numbers change a little from run to run.
 
 Node.js strips types with a WebAssembly build of SWC, which every process has to
 load first. `oxc-node` is native code.
@@ -119,6 +120,22 @@ starts a second Node.js process, which adds a few dozen milliseconds to each run
 - `oxnode` is process 1 of a container, where Node.js would ignore `SIGTERM`
 
 The [Node.js hook](#nodejs-hook) never needs a second process.
+
+Without a second process, `oxnode` also turns on the
+[compile cache of Node.js](https://nodejs.org/api/module.html#module-compile-cache).
+It keeps the compiled code of your files and packages in
+`node_modules/.cache/oxc-node`, so the second start and later ones are faster.
+The first start is a little slower, because it fills the cache. `oxnode` empties
+it each month. There is no cache:
+
+- with `NODE_DISABLE_COMPILE_CACHE=1`. Set it where each start is the first one,
+  as in a container that starts from an image without the cache
+- in CI (`CI` is set), and while `NODE_V8_COVERAGE` is set
+- for a file with no `node_modules` in its folder or above
+- in the processes and worker threads that your program starts
+
+With `NODE_COMPILE_CACHE=<folder>`, Node.js uses that folder, and `oxnode` does
+not empty it.
 
 Running `oxnode` without arguments starts the Node.js REPL. Use
 `oxnode --node-help` to print Node.js' help; `oxnode --help` prints help for the

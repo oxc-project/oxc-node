@@ -4,6 +4,8 @@
 import type * as util from "node:util";
 import type { WorkerOptions } from "node:worker_threads";
 
+import { useCompileCache } from "./compile-cache.js";
+
 /**
  * Whether Node.js has the complete `module.registerHooks()`. Without it, the hooks run on their own
  * thread, which has to exist before the main module loads. `register.mjs` of `@oxc-node/core`
@@ -98,6 +100,8 @@ export async function runInProcess(file: string): Promise<void> {
   if (process.env.npm_lifecycle_event !== undefined && process.platform !== "win32") {
     dropForwardedInterrupt();
   }
+  // Before `register`, so that the cache has the files of the loader too.
+  useCompileCache(main);
   // `register` updates the exports of the built-in modules that were just changed.
   await import(register);
 
