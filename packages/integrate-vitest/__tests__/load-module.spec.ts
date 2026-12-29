@@ -9,8 +9,8 @@ import { cleanEnv, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.j
 
 /**
  * The `load` hook used to have Node.js read each file, with a call from Rust back into JavaScript.
- * For an ES module it now reads the file first and calls Rust once. That holds only when Node.js
- * would do no more than read the file, and what a program sees has to stay the same.
+ * For an ES module, Rust now reads the file itself, in one call. That holds only when Node.js would
+ * do no more than read the file, and what a program sees has to stay the same.
  */
 afterAll(removeProjects);
 
@@ -34,7 +34,7 @@ describe("loadModule", () => {
       () => ({ format: "module", source: Buffer.from(text) }),
       "helpers",
     );
-    for (const source of [text, Buffer.from(text)]) {
+    for (const source of [null, text, Buffer.from(text)]) {
       expect(loaded).toEqual({
         format: "module",
         source: loadModule(url, source, "helpers"),
@@ -51,13 +51,22 @@ import { createTaggedHelpers, installRequire, registerInThread } from ${JSON.str
 const require = createRequire(${JSON.stringify(new URL("register.mjs", CORE).href)});
 const binding = require("./index.js");
 const calls = [];
-const record = (name) => (url, ...rest) => {
-  if (url.includes("/dep.")) calls.push(name);
-  return binding[name](url, ...rest);
+const record = (call, url) => {
+  if (/\\/dep[.%]/.test(url)) calls.push(call);
 };
 const options = {
   addHook: require("pirates").addHook,
-  binding: { ...binding, load: record("load"), loadModule: record("loadModule") },
+  binding: {
+    ...binding,
+    load(...args) {
+      record("load", args[0]);
+      return binding.load(...args);
+    },
+    loadModule(...args) {
+      record(args[1] == null ? "loadModule" : "loadModule with a source", args[0]);
+      return binding.loadModule(...args);
+    },
+  },
   helpers: createTaggedHelpers(binding),
   hookModule: { specifier: "@oxc-node/core/esm", parentURL: import.meta.url },
   runsLast: true,
@@ -107,7 +116,7 @@ process.on("exit", () => console.log(calls.join()));
       '    specifier === "none" ? { ...found, shortCircuit: true } : nextResolve(specifier, context),\n' +
       "});\n" +
       'await import("none" as string).catch((error) => console.log(error.code));\n';
-    expect(run(main)).toBe("ENOENT\nload\n");
+    expect(run(main)).toBe("ENOENT\nloadModule,load\n");
   });
 
   // A test can replace the function, to import another source than the file has.
@@ -119,7 +128,37 @@ process.on("exit", () => console.log(calls.join()));
       "(fs as any).readFileSync = (path: any, options: any) =>\n" +
       `  String(path).endsWith("/dep.ts") ? ${result} : readFileSync(path, options);\n` +
       'console.log((await import("./dep.ts")).value);\n';
-    expect(run(main)).toBe("mock\nloadModule\n");
+    expect(run(main)).toBe("mock\nloadModule with a source\n");
+  });
+
+  test("is the one that a replaced `fs.openSync` opens", () => {
+    const main =
+      'import fs from "node:fs";\n' +
+      "const { openSync } = fs;\n" +
+      "(fs as any).openSync = (path: any, ...rest: any[]) =>\n" +
+      '  (openSync as any)(String(path).endsWith("dep.ts") ? "./mock.ts" : path, ...rest);\n' +
+      'console.log((await import("./dep.ts")).value);\n';
+    const files = { "mock.ts": 'export const value: string = "mock";\n' };
+    expect(run(main, files)).toBe("mock\nloadModule with a source\n");
+  });
+
+  // `mock-fs` replaces functions below `fs`, which nothing in the program can see, and this one.
+  test("is read by Node.js while `mock-fs` is active", () => {
+    const main =
+      'import fs from "node:fs";\n' +
+      "const { createWriteStream } = fs;\n" +
+      "(fs as any).createWriteStream = () => {};\n" +
+      'await import("./dep.ts");\n' +
+      "fs.createWriteStream = createWriteStream;\n" +
+      'await import("./dep.ts?restored" as string);\n';
+    expect(run(main)).toBe("loadModule with a source,loadModule\n");
+  });
+
+  // Node.js refuses some escapes, such as the one of a slash.
+  test("is read by Node.js when its URL has an escape", () => {
+    const main = 'import { value } from "./dep 1.ts";\nconsole.log(value);\n';
+    const files = { "dep 1.ts": 'export const value: string = "escape";\n' };
+    expect(run(main, files)).toBe("escape\nloadModule with a source\n");
   });
 
   test("goes to Node.js with import attributes", () => {

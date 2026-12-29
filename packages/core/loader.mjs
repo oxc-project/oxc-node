@@ -482,6 +482,29 @@ function isPlainModule(url, context) {
   );
 }
 
+// Node.js reads a module with `fs.readFileSync()`, which calls the next two. `mock-fs` replaces
+// functions below `fs`, and the last one here for as long as its files are in use.
+const { readFileSync, openSync, readSync, createWriteStream } = fs;
+
+/**
+ * Whether Rust finds in the file what `fs.readFileSync()` returns. A program can replace the
+ * functions of `fs`, `--permission` only guards Node.js' own, and Node.js refuses some escapes.
+ *
+ * @param {string} url
+ * @returns {boolean}
+ */
+function canReadInRust(url) {
+  return (
+    fs.readFileSync === readFileSync &&
+    fs.openSync === openSync &&
+    fs.readSync === readSync &&
+    fs.createWriteStream === createWriteStream &&
+    !process.permission &&
+    url.startsWith("file:///") &&
+    !url.includes("%")
+  );
+}
+
 /**
  * The hooks for `module.registerHooks()`.
  *
@@ -510,8 +533,7 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
     }
     if (runsLast && loadModule && isPlainModule(url, context)) {
       try {
-        // Not read in Rust: this is what Node.js calls, and a program can have replaced it.
-        const file = fs.readFileSync(new URL(url));
+        const file = canReadInRust(url) ? null : fs.readFileSync(new URL(url));
         const source = loadModule(url, file, helpers.moduleName);
         return { format: "module", source, responseURL: url, shortCircuit: true };
       } catch {

@@ -6090,14 +6090,25 @@ pub fn load<'env>(
 }
 
 /// The code that `load` returns for an ES module, from the `source` that its `next_load` would
-/// return. With the source in hand, no call goes back to JavaScript.
+/// return, or from the file of `url` without one. So no call goes back to JavaScript.
 #[cfg_attr(feature = "napi", napi)]
 pub fn load_module(
     env: Env,
     url: String,
-    source: Either<String, &[u8]>,
+    source: Option<Either<String, &[u8]>>,
     helper_module_name: Option<String>,
 ) -> Result<String> {
+    let file;
+    let source = match source {
+        Some(source) => source,
+        None => {
+            let path = file_url_to_path(&url).ok_or_else(|| {
+                Error::new(Status::InvalidArg, format!("Not the URL of a file: {url}"))
+            })?;
+            file = fs::read(path)?;
+            Either::B(file.as_slice())
+        }
+    };
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
     settle_maps_with_source(&env);
     let tsconfig = tsconfig_for_url(&url)?;
