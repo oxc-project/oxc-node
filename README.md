@@ -120,6 +120,22 @@ starts a second Node.js process, which adds a few dozen milliseconds to each run
 
 The [Node.js hook](#nodejs-hook) never needs a second process.
 
+Without a second process, `oxnode` also turns on the
+[compile cache of Node.js](https://nodejs.org/api/module.html#module-compile-cache).
+It keeps the compiled code of your files and packages in
+`node_modules/.cache/oxc-node`, so the second start and later ones are faster.
+The first start is a little slower, because it fills the cache. `oxnode` empties
+it each month. There is no cache:
+
+- with `NODE_DISABLE_COMPILE_CACHE=1`. Set it where each start is the first one,
+  as in a container that starts from an image without the cache
+- in CI (`CI` is set), and while `NODE_V8_COVERAGE` is set
+- for a file with no `node_modules` in its folder or above
+- in the processes and worker threads that your program starts
+
+With `NODE_COMPILE_CACHE=<folder>`, Node.js uses that folder, and `oxnode` does
+not empty it.
+
 Running `oxnode` without arguments starts the Node.js REPL. Use
 `oxnode --node-help` to print Node.js' help; `oxnode --help` prints help for the
 wrapper.
