@@ -406,6 +406,28 @@ describe("a CommonJS package", () => {
   });
 
   test.each([
+    ["stays an ES module", "", "format: module"],
+    [
+      "beside `import x = require()` stays CommonJS",
+      'import os = require("node:os");\nos.type();',
+      "format: commonjs",
+    ],
+  ])("a require()d file whose import is erased %s", (_what, line, expected) => {
+    // Without the import, the code has no module syntax left. `import` runs the first file
+    // as an ES module, so `require()` has to as well. The second one needs the wrapper.
+    const root = fixture({
+      "package.json": JSON.stringify({ name: "fx", private: true }),
+      "entry.ts": [
+        'import { type Stats } from "node:fs";',
+        line,
+        'console.log("format:", typeof require === "function" ? "commonjs" : "module");',
+      ].join("\n"),
+      "main.cjs": 'require("./entry.ts");\n',
+    });
+    expect(run(root, "./main.cjs")).toContain(expected);
+  });
+
+  test.each([
     ["beside top-level await runs as an ES module", "await Promise.resolve();", "format: module"],
     ["beside `require` stays CommonJS", 'require("node:os");', "format: commonjs"],
   ])("a type-only file with an `import C = N.C` alias %s", (_what, line, expected) => {

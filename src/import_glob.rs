@@ -2132,7 +2132,7 @@ mod tests {
             code(&main, "import.meta.glob('./a.ts');\nexport const x = 1;"),
             format!("{glob};\nexport const x = 1;\n")
         );
-        assert_eq!(code(&main, "import.meta.url; // glob\n"), "import.meta.url;\n// glob\n");
+        assert_eq!(code(&main, "import.meta.url; // glob\n"), "import.meta.url; // glob\n");
     }
 
     // The whole transform: TypeScript first, then the pass; tokens after a glob call keep

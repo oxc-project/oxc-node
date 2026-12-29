@@ -2653,22 +2653,26 @@ fn target_has_native_class_fields(target: &str) -> bool {
 /// CommonJS — unless it also has top-level await, or redeclares a name the CommonJS
 /// wrapper binds.
 fn parsed_as_esm(program: &Program<'_>, module_record: &ModuleRecord<'_>) -> bool {
-    // `import type X = require()` is erased with the types, so it leaves no `require`, and
-    // an alias such as `import C = N.C` compiles to a plain binding.
-    let ts_cjs_construct = program.body.iter().any(|statement| match statement {
+    has_esm_syntax(program, module_record)
+        || (program.source_type.is_module()
+            && !has_commonjs_construct(program)
+            && (!program.body.iter().any(is_type_only_module_declaration)
+                || has_top_level_await(program)
+                || redeclares_commonjs_binding(program)))
+}
+
+/// Whether the file has an `import x = require()` or `export =`, which compile to `require`
+/// and `module.exports`. `import type X = require()` is erased with the types, so it leaves
+/// no `require`, and an alias such as `import C = N.C` compiles to a plain binding.
+fn has_commonjs_construct(program: &Program<'_>) -> bool {
+    program.body.iter().any(|statement| match statement {
         Statement::TSExportAssignment(_) => true,
         Statement::TSImportEqualsDeclaration(decl) => {
             !decl.import_kind.is_type()
                 && matches!(decl.module_reference, TSModuleReference::ExternalModuleReference(_))
         }
         _ => false,
-    });
-    has_esm_syntax(program, module_record)
-        || (program.source_type.is_module()
-            && !ts_cjs_construct
-            && (!program.body.iter().any(is_type_only_module_declaration)
-                || has_top_level_await(program)
-                || redeclares_commonjs_binding(program)))
+    })
 }
 
 /// Whether the file binds, at its top level and with `let`, `const`, `using` or `class`,
@@ -2763,9 +2767,8 @@ fn is_type_only_declaration(declaration: &Declaration<'_>) -> bool {
 }
 
 /// Whether a `.cts` file has an `import`/`export` declaration that needs compiling to
-/// CommonJS. An empty `export {}` exports nothing and is not one: the TypeScript transform
-/// appends it whenever it erases a file's last `import`/`export`, to keep the file a
-/// module.
+/// CommonJS. An empty `export {}` exports nothing and is not one: `tsc` writes it to keep a
+/// file a module.
 fn has_cts_module_declaration(program: &Program<'_>) -> bool {
     program.body.iter().any(|statement| match statement {
         Statement::ExportNamedDeclaration(decl) => !decl.specifiers.is_empty(),
@@ -3289,6 +3292,15 @@ fn oxc_transform<S: TryAsStr>(
     } else {
         module_target
     };
+    // Erasing a file's last `import`/`export` leaves no module syntax either, and oxc adds an
+    // `export {}` only where the target is not CommonJS. A file that is still a module here has
+    // to stay one, unless it needs the CommonJS wrapper.
+    let keeps_module = module_by_format
+        || (matches!(effective_module, Some(Module::CommonJS))
+            && !lower_to_commonjs
+            && program.source_type.is_module()
+            && program.body.iter().any(has_module_declaration_statement)
+            && !has_commonjs_construct(&program));
     let mut commonjs_runner = ModuleRunner::commonjs();
     let module_runner = if lower_to_commonjs { Some(&mut commonjs_runner) } else { module_runner };
 
@@ -3305,7 +3317,7 @@ fn oxc_transform<S: TryAsStr>(
         module_runner,
         glob_importer(&module_record, src_path, cwd),
     )?;
-    if module_by_format {
+    if keeps_module && !program.body.iter().any(has_module_declaration_statement) {
         output.code.push_str("\nexport {};\n");
     }
     Ok(Transformed { output, flipped_to_module: flip_to_module })
@@ -3617,10 +3629,11 @@ fn transform_program<'a>(
             assumptions: CompilerAssumptions { set_public_class_fields, ..Default::default() },
             decorator: DecoratorOptions {
                 legacy: legacy_decorators,
-                // Read only without `legacy`: lowers standard (TC39) decorators and `accessor`
-                // fields, which no Node.js release parses. `None` would follow `env`, which has
-                // no target here, and leave both as written.
-                lower: Some(true),
+                // Lowers standard (TC39) decorators and `accessor` fields, which no Node.js
+                // release parses. `None` would follow `env`, which has no target here, and leave
+                // both as written. With `legacy` it has to be `None`: oxc ignores the option there
+                // and reports a warning when it is set.
+                lower: (!legacy_decorators).then_some(true),
                 emit_decorator_metadata: compiler_options
                     .and_then(|c| c.emit_decorator_metadata)
                     .unwrap_or(false),
@@ -3739,8 +3752,7 @@ fn transform_program<'a>(
         if has_cts_module_declaration(program) {
             return Err(cts_module_syntax_error(src_path));
         }
-        // The empty `export {}` the transform appends when it erases a file's last
-        // `import`/`export` would make Node.js detect module syntax and run the file as an
+        // An empty `export {}` would make Node.js detect module syntax and run the file as an
         // ES module, without `require` or `module`. It exports nothing, so drop it.
         program.body.retain(|statement| {
             !matches!(statement, Statement::ExportNamedDeclaration(decl) if decl.specifiers.is_empty())

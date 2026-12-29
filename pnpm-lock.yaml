@@ -206,8 +206,8 @@ importers:
         specifier: workspace:*
         version: link:packages/core
       '@oxc-project/runtime':
-        specifier: ^0.164.0
-        version: 0.164.0
+        specifier: ^0.165.0
+        version: 0.165.1
       '@types/node':
         specifier: ^26.6.4
         version: 26.6.4
@@ -273,8 +273,8 @@ importers:
         specifier: 'catalog:'
         version: 3.13.0(@emnapi/core@2.0.0-rc.1)(@emnapi/runtime@2.0.0-rc.1)(@types/node@26.6.4)(emnapi@2.0.0-rc.1)(supports-color@7.2.0)
       '@oxc-project/runtime':
-        specifier: ^0.164.0
-        version: 0.164.0
+        specifier: ^0.165.0
+        version: 0.165.1
 
   packages/integrate-commonjs: {}
 
@@ -346,8 +346,8 @@ importers:
         specifier: workspace:*
         version: link:../cli
       '@oxc-project/runtime':
-        specifier: ^0.164.0
-        version: 0.164.0
+        specifier: ^0.165.0
+        version: 0.165.1
       '@types/express':
         specifier: ^5.0.6
         version: 5.0.6
@@ -1524,8 +1524,8 @@ packages:
     resolution: {integrity: sha512-g96nmZOYk0xnAgk7qApw880sAFKUqWn5ImOK7yBg/26LLBse9Eh1n3O9c/QZMzcRHCYJsyTDYrouFyejzBnmmA==}
     engines: {node: ^20.19.0 || >=22.12.0}
 
-  '@oxc-project/runtime@0.164.0':
-    resolution: {integrity: sha512-tbXwS2+SZ2Wo/TQYjUyP9ZBvudqIWxZikCb6cn6hZuv0PsohESH9OiUE/OwnnRc25ldMvPlfzb1JpfMcazZ9PA==}
+  '@oxc-project/runtime@0.165.1':
+    resolution: {integrity: sha512-lHAUaEiP+RMNJB0evDQzRPTA3CHSZ4b41j17++axZA4g6oVjeXpdJNna6PFFvacNoERxG3oqOD5mUvjdtpDcjA==}
     engines: {node: ^20.19.0 || >=22.12.0}
 
   '@oxc-project/types@0.156.0':
@@ -5492,7 +5492,7 @@ snapshots:
 
   '@oxc-project/runtime@0.163.0': {}
 
-  '@oxc-project/runtime@0.164.0': {}
+  '@oxc-project/runtime@0.165.1': {}
 
   '@oxc-project/types@0.156.0': {}
 

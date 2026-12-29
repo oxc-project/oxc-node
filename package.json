@@ -16,7 +16,7 @@
     "@napi-rs/wasm-runtime": "catalog:",
     "@oxc-node/cli": "workspace:*",
     "@oxc-node/core": "workspace:*",
-    "@oxc-project/runtime": "^0.164.0",
+    "@oxc-project/runtime": "^0.165.0",
     "@types/node": "^26.6.4",
     "emnapi": "catalog:",
     "lerna": "^10.0.1",

@@ -1143,7 +1143,7 @@
   },
   "devDependencies": {
     "@napi-rs/cli": "catalog:",
-    "@oxc-project/runtime": "^0.164.0"
+    "@oxc-project/runtime": "^0.165.0"
   },
   "napi": {
     "binaryName": "oxc-node",
