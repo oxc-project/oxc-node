@@ -86,6 +86,34 @@ ${READY}`,
   setTimeout(() => { console.log("cleaned"); process.exit(7); }, 400);
 });
 ${READY}`,
+  // As `@npmcli/arborist`: takes its listener away, cleans up, and raises the signal again when no
+  // other listener is left.
+  "raise-later.ts": `const left = () => [
+  process.listeners("SIGINT").length,
+  process.rawListeners("SIGINT").length,
+  process.listenerCount("SIGINT"),
+];
+const onSig = () => {
+  process.removeListener("SIGINT", onSig);
+  console.log("GOT SIGINT");
+  setTimeout(() => {
+    console.log("LEFT", ...left());
+    if (process.listeners("SIGINT").length === 0) process.kill(process.pid, "SIGINT");
+  }, 100);
+};
+process.on("SIGINT", onSig);
+${READY}`,
+  // Listens again for a moment while it cleans up.
+  "listen-again.ts": `process.once("SIGINT", () => {
+  const other = () => {};
+  process.on("SIGINT", other);
+  process.removeListener("SIGINT", other);
+  process.on("SIGINT", other);
+  process.removeAllListeners("SIGINT");
+  console.log("GOT SIGINT");
+  setTimeout(() => console.log("cleaned"), 400);
+});
+${READY}`,
   // The second Ctrl+C ends it at once.
   "twice.ts": `let n = 0;
 process.on("SIGINT", () => {
@@ -268,6 +296,27 @@ describe.skipIf(!posix).each([
       expect(run.out()).toContain("cleaned");
     },
   );
+
+  test("npm: an app that raises SIGINT after its cleanup sees no listener left", async () => {
+    const run = oxnode([...flags, "raise-later.ts"], { npm_lifecycle_event: "start" });
+    await run.waitFor(/READY/);
+    process.kill(-run.child.pid!, "SIGINT");
+    await run.waitFor(/GOT SIGINT/);
+    process.kill(run.child.pid!, "SIGINT");
+    expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
+    expect(run.out()).toContain("LEFT 0 0 0");
+  });
+
+  test("npm: listeners that come and go in the cleanup change nothing", async () => {
+    const run = oxnode([...flags, "listen-again.ts"], { npm_lifecycle_event: "start" });
+    await run.waitFor(/READY/);
+    process.kill(-run.child.pid!, "SIGINT");
+    await run.waitFor(/GOT SIGINT/);
+    process.kill(run.child.pid!, "SIGINT");
+    await run.waitFor(/cleaned/);
+    process.kill(-run.child.pid!, "SIGINT");
+    expect(await run.exited).toEqual({ code: null, signal: "SIGINT" });
+  });
 
   test("npm: a second Ctrl+C a little later reaches the app", async () => {
     const run = oxnode([...flags, "twice.ts"], { npm_lifecycle_event: "start" });

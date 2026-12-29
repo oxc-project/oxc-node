@@ -111,21 +111,89 @@ interface ModuleInternals {
   _findPath(request: string, paths: string[] | null, isMain: boolean): string | false;
 }
 
+/** The variables that hold options of Node.js, which it reads again for a worker with `execArgv`. */
+const OPTION_VARIABLES = [
+  "NODE_OPTIONS",
+  "NODE_PENDING_DEPRECATION",
+  "NODE_PRESERVE_SYMLINKS",
+  "NODE_PRESERVE_SYMLINKS_MAIN",
+  "NODE_REDIRECT_WARNINGS",
+];
+
+type Variables = [name: string, value: string | undefined][];
+
+const optionVariables = (): Variables => OPTION_VARIABLES.map((name) => [name, process.env[name]]);
+
+function setVariables(variables: Variables) {
+  for (const [name, value] of variables) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+}
+
 /**
  * Makes a worker load the hooks. It inherits the options of the command line, `--import` among
- * them, and this process has none.
+ * them, and this process has none. So it gets them as its `execArgv`.
+ *
+ * A worker without `execArgv` and `env` has the options that this process started with. With
+ * `execArgv`, Node.js reads them from the environment as it is now. So if the app has changed it,
+ * the variables of the start are back while Node.js reads them, and the worker corrects its copy
+ * before the code of the app runs.
  */
 function passHooksToWorkers(execArgv: string[]) {
   const workerThreads = process.getBuiltinModule("node:worker_threads");
-  const { Worker } = workerThreads;
+  const { SHARE_ENV, Worker } = workerThreads;
+  const atStart = optionVariables();
   workerThreads.Worker = class extends Worker {
     static {
       Object.defineProperty(this, "name", { value: "Worker" });
     }
     constructor(filename: string | URL, options: WorkerOptions = {}) {
-      super(filename, options?.execArgv == null ? { ...options, execArgv } : options);
+      const env = options?.env;
+      const now = optionVariables();
+      const hasChanged =
+        options?.execArgv == null &&
+        (env == null || env === SHARE_ENV) &&
+        now.some(([, value], index) => value !== atStart[index][1]);
+      // With `SHARE_ENV`, there is no copy.
+      const first = hasChanged && env !== SHARE_ENV ? ["--import", restoreInWorker(now)] : [];
+      if (hasChanged) {
+        setVariables(atStart);
+      }
+      try {
+        super(
+          filename,
+          options?.execArgv == null ? { ...options, execArgv: [...first, ...execArgv] } : options,
+        );
+      } finally {
+        if (hasChanged) {
+          setVariables(now);
+        }
+      }
     }
   };
+}
+
+/**
+ * A module that sets `variables` in the worker that imports it, and takes itself off its
+ * `process.execArgv`. A worker of that worker inherits the `--import`. By then its parent can have
+ * changed the variables again, so only the first one sets them.
+ */
+function restoreInWorker(variables: Variables): string {
+  const set = Object.fromEntries(variables.map(([name, value]) => [name, value ?? null]));
+  const source = `import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
+process.execArgv = process.execArgv.slice(2);
+if (!getEnvironmentData(import.meta.url)) {
+  setEnvironmentData(import.meta.url, true);
+  for (const [name, value] of Object.entries(${JSON.stringify(set)})) {
+    if (value === null) delete process.env[name];
+    else process.env[name] = value;
+  }
+}`;
+  return `data:text/javascript,${encodeURIComponent(source)}`;
 }
 
 /** `util.getCallSites()` maps positions by default only with `--enable-source-maps`. */
@@ -158,7 +226,8 @@ function dropForwardedInterrupt() {
   const emit = process.emit.bind(process) as (...args: any[]) => boolean;
   const kill = process.kill.bind(process);
   let timer: NodeJS.Timeout | undefined;
-  // Without a listener, Node.js lets the next SIGINT end the process.
+  // Without a listener, Node.js lets the next SIGINT end the process. So this one takes the place
+  // of the last listener of the app.
   const hold = () => {};
   const release = () => {
     clearTimeout(timer);
@@ -174,12 +243,32 @@ function dropForwardedInterrupt() {
     }
     return emit(...args);
   };
-  // Only once the last listener of the app is gone: libraries count the listeners in theirs.
-  process.on("removeListener", (event) => {
-    if (timer && event === "SIGINT" && process.listenerCount("SIGINT") === 0) {
+
+  // The app does not see `hold`: libraries in the signal-exit style raise the signal again when
+  // theirs is the only listener, or when none is left.
+  const listeners = process.listeners.bind(process);
+  const rawListeners = process.rawListeners.bind(process);
+  const listenerCount = process.listenerCount.bind(process);
+  const visible = (list: Function[]) => list.filter((listener) => listener !== hold);
+  process.listeners = ((event: "SIGINT") => visible(listeners(event))) as typeof listeners;
+  process.rawListeners = ((event: "SIGINT") => visible(rawListeners(event))) as typeof listeners;
+  // Node.js counts them too when one is removed, and stops listening for the signal at none. Its
+  // `removeListener` listener is between these two, and has to count `hold`.
+  let isRemoving = false;
+  process.prependListener("removeListener", (event) => {
+    isRemoving = event === "SIGINT";
+    if (isRemoving && timer && listenerCount("SIGINT") === 0) {
       process.on("SIGINT", hold);
     }
   });
+  process.on("removeListener", () => {
+    isRemoving = false;
+  });
+  process.listenerCount = (event: string | symbol, ...rest: any[]) =>
+    event === "SIGINT" && rest.length === 0 && !isRemoving
+      ? visible(rawListeners(event)).length
+      : listenerCount(event, ...rest);
+
   // An app that has cleaned up ends itself with the signal it got.
   process.kill = (pid, signal) => {
     if (timer && pid === process.pid) {

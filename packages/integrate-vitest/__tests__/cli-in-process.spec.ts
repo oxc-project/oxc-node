@@ -174,6 +174,57 @@ test("fails", () => { throw new Error("it failed"); });
     expect(stdout).toContain("fails.spec.ts:5:1");
   });
 
+  test.each(["", "--conditions=other"])(
+    "a worker has the options of the start after NODE_OPTIONS becomes %j",
+    (changed) => {
+      const dir = join(root, "module", "node_modules", "with-conditions");
+      mkdirSync(dir, { recursive: true });
+      const exports = {
+        development: "./development.js",
+        other: "./other.js",
+        default: "./main.js",
+      };
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module", exports }));
+      for (const [name, file] of Object.entries(exports)) {
+        writeFileSync(join(dir, file), `export default "${name}";\n`);
+      }
+      writeFileSync(
+        join(root, "module", "conditions.ts"),
+        `import { isMainThread, SHARE_ENV, Worker, workerData } from "node:worker_threads";
+import condition from "with-conditions";
+enum Depth { Last = 2 }
+const change = (value: string) => {
+  if (value) process.env.NODE_OPTIONS = value;
+  else delete process.env.NODE_OPTIONS;
+};
+const start = (options: object) =>
+  new Promise((resolve) => new Worker(new URL(import.meta.url), options).once("exit", resolve));
+if (isMainThread) {
+  change(process.argv[2]);
+  await start({});
+  await start({ workerData: { depth: 1 } });
+  await start({ env: SHARE_ENV, workerData: { depth: 1 } });
+  // This one has the options in its own variables.
+  if (process.argv[2]) await start({ env: process.env, workerData: "env" });
+  console.log(condition, process.env.NODE_OPTIONS);
+} else {
+  const leaked = process.execArgv.some((option) => option.startsWith("data:"));
+  console.log(condition, process.env.NODE_OPTIONS, workerData, leaked);
+  if (workerData && workerData.depth < Depth.Last) {
+    change("--no-warnings");
+    await start({ workerData: { depth: workerData.depth + 1 } });
+  }
+}
+`,
+      );
+      const NODE_OPTIONS = "--conditions=development";
+      const one = oxnode("module", ["conditions.ts", changed], { NODE_OPTIONS });
+      const two = oxnode("module", [SECOND_PROCESS, "conditions.ts", changed], { NODE_OPTIONS });
+      expect(one.stdout, one.stderr).toBe(two.stdout);
+      expect(one.stdout.match(/^development .*$/gm)).toHaveLength(6);
+    },
+  );
+
   test("a preload in NODE_OPTIONS still runs before the file", () => {
     writeFileSync(join(root, "preload.cjs"), `console.log("preload", process.argv.length);\n`);
     const NODE_OPTIONS = `--require ${JSON.stringify(join(root, "preload.cjs"))}`;
