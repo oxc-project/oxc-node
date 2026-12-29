@@ -153,8 +153,9 @@ describe.skipIf(!SYNC_HOOKS)("the compile cache of oxnode", () => {
   });
 
   describe("with --permission", () => {
+    // With `--allow-child-process`, there would be a second process and no cache.
     const NODE_OPTIONS = (...folders: string[]) =>
-      ["--permission", "--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker"]
+      ["--permission", "--allow-addons", "--allow-wasi", "--allow-worker"]
         .concat([REPOSITORY, ...folders].map((dir) => `"--allow-fs-read=${escaped(dir)}"`))
         .join(" ");
 
