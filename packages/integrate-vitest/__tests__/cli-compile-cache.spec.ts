@@ -60,7 +60,8 @@ beforeEach(() => {
     "src/app.ts": `import { value } from "./dep";\nconsole.log(value);\n`,
     "src/dep.ts": value("first"),
     "src/throws.ts": `interface Removed {\n  lines: true;\n}\nthrow new Error("it failed");\n`,
-    "src/server.ts": `console.log("READY");\nsetInterval(() => {}, 1000);\n`,
+    // It ends when its stdin does: Ctrl+C can end the test runner before `afterEach`.
+    "src/server.ts": `console.log("READY");\nprocess.stdin.resume();\n`,
     "node_modules/tool/package.json": JSON.stringify({ name: "tool", type: "module" }),
     "node_modules/tool/cli.js": `console.log("tool");\n`,
   };
