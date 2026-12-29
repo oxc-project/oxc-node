@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { killGroup, trackGroup } from "./process-group.js";
+
 /**
  * Shared by the end-to-end watch specs: they run the built CLI against a
  * project in a temp folder, edit its files and wait for the app to run again.
@@ -203,6 +205,7 @@ export function startOxnode(
     detached: POSIX,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  if (POSIX && child.pid !== undefined) trackGroup(child.pid);
   // The app may exit before a test writes to its stdin.
   child.stdin!.on("error", () => {});
   const buffers = { stdout: "", stderr: "" };
@@ -302,9 +305,7 @@ export async function stop(o: Oxnode): Promise<void> {
       } catch {}
       await Promise.race([o.exited, new Promise((resolve) => setTimeout(resolve, 5000))]);
     }
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {}
+    killGroup(pid);
   } else if (!done(o)) {
     spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
       stdio: "ignore",
