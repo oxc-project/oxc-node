@@ -191,7 +191,9 @@ export class SignalGate {
     this.#platform = o.platform;
     const terminal = o.terminal ?? false;
     this.#terminal = typeof terminal === "function" ? terminal : () => terminal;
-    this.#waitMs = o.waitMs ?? 50;
+    // An app answers late when it is busy. A supervisor that signals only oxnode, such as PM2, may
+    // kill it 1.6 s later, so the app must not lose much of that time.
+    this.#waitMs = o.waitMs ?? 250;
     this.#recentMs = o.recentMs ?? 100;
     this.#coalesceMs = o.coalesceMs ?? 500;
   }
