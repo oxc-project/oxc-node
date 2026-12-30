@@ -166,6 +166,13 @@ export type GateAction =
   | { action: "forward"; as: NodeJS.Signals }
   | { action: "wait"; ms: number };
 
+/**
+ * How long the app has to say that it got the SIGINT too. It answers late when it is busy. A
+ * supervisor that signals only oxnode, such as PM2, may kill it 1.6 s later, so the app must not
+ * lose much of that time.
+ */
+export const SIGINT_WAIT_MS = 250;
+
 /** Decides whether a signal oxnode got goes on to the child. Pure: the caller owns the timers. */
 export class SignalGate {
   #nodeWatch: boolean;
@@ -191,9 +198,7 @@ export class SignalGate {
     this.#platform = o.platform;
     const terminal = o.terminal ?? false;
     this.#terminal = typeof terminal === "function" ? terminal : () => terminal;
-    // An app answers late when it is busy. A supervisor that signals only oxnode, such as PM2, may
-    // kill it 1.6 s later, so the app must not lose much of that time.
-    this.#waitMs = o.waitMs ?? 250;
+    this.#waitMs = o.waitMs ?? SIGINT_WAIT_MS;
     this.#recentMs = o.recentMs ?? 100;
     this.#coalesceMs = o.coalesceMs ?? 500;
   }

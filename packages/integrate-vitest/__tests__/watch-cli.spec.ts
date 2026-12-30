@@ -1355,6 +1355,23 @@ ${KEEP}`,
     expect(await isGone(o.child.pid!), "oxnode").toBe(true);
   });
 
+  test("SIGINT to oxnode reaches the app before --kill-timeout ends", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `process.on("SIGINT", () => { console.log("GOT SIGINT"); process.exit(7); });
+console.log("RUN", "up", process.pid);
+${KEEP}`,
+    });
+    // Shorter than oxnode waits by default for the app to say that it got the signal too.
+    const o = startOxnode(["watch", "--kill-timeout=240", "main.ts"], root);
+    const [, app] = await o.waitFor(/^RUN up (\d+)\n/m);
+    process.kill(o.child.pid!, "SIGINT");
+    expect(await o.exited).toEqual({ code: 7, signal: null });
+    expect(count(o.stdout(), /GOT SIGINT/)).toBe(1);
+    expect(o.stdout()).not.toContain("force killing");
+    expect(await isGone(Number(app)), "the app").toBe(true);
+  });
+
   test("Ctrl+C: the app gets one SIGINT, and oxnode exits 0", async () => {
     const root = project({
       "package.json": ESM,

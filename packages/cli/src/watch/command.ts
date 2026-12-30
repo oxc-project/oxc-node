@@ -5,7 +5,14 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import type { WatchGlob, WatchOptions } from "../../watch.d.ts";
-import { createSignalAck, FORWARDED, gateSignals, SignalGate, sigintFromTerminal } from "../run.js";
+import {
+  createSignalAck,
+  FORWARDED,
+  gateSignals,
+  SIGINT_WAIT_MS,
+  SignalGate,
+  sigintFromTerminal,
+} from "../run.js";
 import { nestedWatcher, parseWatchArgs, tsconfigEnv } from "./args.js";
 import { DirWatcher } from "./dirs.js";
 import {
@@ -96,6 +103,8 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
         nodeWatch: false,
         platform: process.platform,
         terminal: sigintFromTerminal,
+        // The force kill timer starts with the signal: leave the app most of that time.
+        waitMs: Math.min(SIGINT_WAIT_MS, args.killTimeout / 4),
       }),
       ack,
       (sig) => child?.kill(sig),
