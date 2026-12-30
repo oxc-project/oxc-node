@@ -5441,11 +5441,36 @@ pub fn resolve_for_require(
     specifier: String,
     conditions: Vec<String>,
 ) -> Result<Option<String>> {
-    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    let found = path_for_require(&env, cwd, &parent, &specifier, &conditions)?;
+    Ok(found.map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// As [`resolve_for_require`], but `null` when the file is not there anymore. The resolver
+/// remembers what it found, so a caller of that function has to look at the file again.
+#[cfg_attr(feature = "napi", napi)]
+pub fn find_for_require(
+    env: Env,
+    cwd: String,
+    parent: String,
+    specifier: String,
+    conditions: Vec<String>,
+) -> Result<Option<String>> {
+    let found = path_for_require(&env, cwd, &parent, &specifier, &conditions)?;
+    Ok(found.filter(|path| path.is_file()).map(|path| path.to_string_lossy().into_owned()))
+}
+
+fn path_for_require(
+    env: &Env,
+    cwd: String,
+    parent: &str,
+    specifier: &str,
+    conditions: &[String],
+) -> Result<Option<PathBuf>> {
+    let _environment = LoaderEnvironmentGuard::from_env(env)?;
     if specifier.starts_with("node:")
         || specifier.starts_with("nodejs:")
         || specifier.starts_with("data:")
-        || BUILTIN_MODULES.contains(specifier.as_str())
+        || BUILTIN_MODULES.contains(specifier)
     {
         return Ok(None);
     }
@@ -5456,17 +5481,17 @@ pub fn resolve_for_require(
         resolver,
         tsconfig_source,
         FileRequest {
-            specifier: &specifier,
-            file_specifier: &specifier,
-            is_file_url: is_file_url(&specifier),
-            parent: Some(Path::new(&parent)),
+            specifier,
+            file_specifier: specifier,
+            is_file_url: is_file_url(specifier),
+            parent: Some(Path::new(parent)),
             parent_is_directory: false,
-            conditions: &conditions,
-            preserve: preserve_symlinks(&env),
+            conditions,
+            preserve: preserve_symlinks(env),
             cwd: None,
         },
     )?;
-    Ok(found.resolution.ok().map(|resolution| resolution.path().to_string_lossy().into_owned()))
+    Ok(found.resolution.ok().map(|resolution| resolution.path().to_path_buf()))
 }
 
 /// Whether an import names a file by its URL.

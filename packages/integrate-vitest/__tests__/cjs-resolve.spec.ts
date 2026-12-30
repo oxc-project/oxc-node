@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
-import { createResolve, resolveForRequire } from "@oxc-node/core";
+import { createResolve, findForRequire, resolveForRequire } from "@oxc-node/core";
 
 import { cleanEnv, project, removeProjects } from "./helpers/watch.js";
 
@@ -30,10 +31,10 @@ Module._extensions[".ts"] = (module, filename) =>
 Module._resolveFilename = createResolveFilename(Module._resolveFilename, binding);
 `;
 const WRAPS_NODE = LOADER.replace(", binding);", ", { ...binding, wrapsNode: true });");
-// A binding older than `resolveForRequire`.
+// A binding older than `resolveForRequire` and `findForRequire`.
 const OLDER_BINDING = LOADER.replace(
   ", binding);",
-  ", { ...binding, resolveForRequire: undefined, wrapsNode: true });",
+  ", { ...binding, findForRequire: undefined, resolveForRequire: undefined, wrapsNode: true });",
 );
 
 test.skipIf(!LOWERS).each([
@@ -193,6 +194,7 @@ describe("resolveForRequire", () => {
     "main.ts": "",
     "a.ts": "",
     "a b.ts": "",
+    "removed.ts": "",
     "folder/index.ts": "",
     "src/b.ts": "",
     "node_modules/dual/package.json": JSON.stringify({
@@ -236,5 +238,101 @@ describe("resolveForRequire", () => {
     const path = resolveForRequire(root, parent, specifier, conditions);
     expect(path).toBe(file && join(root, file));
     expect(path).toBe(url?.startsWith("file:") ? fileURLToPath(url) : null);
+    expect(findForRequire(root, parent, specifier, conditions)).toBe(path);
   });
+
+  test("only `findForRequire` sees that a file is gone", () => {
+    const conditions = ["node", "require"];
+    const file = join(root, "removed.ts");
+    expect(findForRequire(root, parent, "./removed", conditions)).toBe(file);
+    rmSync(file);
+    expect(resolveForRequire(root, parent, "./removed", conditions)).toBe(file);
+    expect(findForRequire(root, parent, "./removed", conditions)).toBeNull();
+  });
+});
+
+describe("the request of a TypeScript file with `wrapsNode`", () => {
+  const files = {
+    "package.json": JSON.stringify({ private: true, type: "commonjs" }),
+    "src/main.ts": "",
+    "src/main.js": "",
+    "src/lib.ts": "",
+    "src/lib.js": "",
+    "src/a#b.ts": "",
+    "src/data.json": "",
+    "lib.ts": "",
+    "node_modules/pkg/main.ts": "",
+    "node_modules/pkg/lib.ts": "",
+    "node_modules/pkg/lib.js": "",
+  };
+  const PROBE = `import fs from "node:fs";
+import { Module } from "node:module";
+import { join, relative, sep } from "node:path";
+import * as binding from "@oxc-node/core";
+import { createResolveFilename } from "@oxc-node/core/cjs-resolve";
+
+const [parent, request, change] = process.argv.slice(2);
+const calls = [];
+const record = (name) => (...args) => {
+  calls.push(name);
+  return binding[name](...args);
+};
+const resolve = createResolveFilename(
+  function (...args) {
+    calls.push("Node.js");
+    return Reflect.apply(Module._resolveFilename, this, args);
+  },
+  {
+    ...binding,
+    findForRequire: record("findForRequire"),
+    resolveForRequire: record("resolveForRequire"),
+    wrapsNode: true,
+  },
+);
+const filename = join(process.cwd(), parent);
+const find = (options) => {
+  calls.length = 0;
+  const path = resolve(request, { filename, id: filename, paths: [] }, false, options);
+  console.log(relative(process.cwd(), path).split(sep).join("/"), calls.join());
+};
+if (change === "remove") {
+  find();
+  fs.rmSync(join(process.cwd(), "src/lib.ts"));
+}
+if (change === "mock-fs") fs.createWriteStream = () => {};
+find(change === "paths" ? { paths: [process.cwd()] } : undefined);
+`;
+
+  test.each([
+    ["src/main.ts", "./lib", "", "src/lib.ts findForRequire"],
+    ["src/main.ts", "./lib.js", "", "src/lib.ts findForRequire"],
+    ["src/main.ts", "../lib.ts", "", "lib.ts findForRequire"],
+    // A `#` starts a fragment for the resolver of ES modules.
+    ["src/main.ts", "./a#b.ts", "", "src/a#b.ts Node.js"],
+    // JavaScript and packages get what they name first.
+    ["src/main.js", "./lib", "", "src/lib.js Node.js"],
+    ["node_modules/pkg/main.ts", "./lib", "", "node_modules/pkg/lib.js Node.js"],
+    ["src/main.ts", "./lib.ts", "paths", "lib.ts Node.js"],
+    // `mock-fs` has files that the binding does not see.
+    ["src/main.ts", "./data.json", "mock-fs", "src/data.json resolveForRequire"],
+  ])("%s requires %s %s", (parent, request, change, expected) => {
+    expect(probe(parent, request, change)).toBe(expected);
+  });
+
+  test("finds another file when the one that it found is gone", () => {
+    expect(probe("src/main.ts", "./lib", "remove")).toBe(
+      "src/lib.ts findForRequire\nsrc/lib.js findForRequire,resolveForRequire,Node.js,resolveForRequire",
+    );
+  });
+
+  function probe(...args: string[]): string {
+    const root = project({ ...files, "probe.mjs": PROBE });
+    const r = spawnSync(process.execPath, ["probe.mjs", ...args], {
+      cwd: root,
+      env: cleanEnv(),
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    return r.stdout.trim().replaceAll("\r\n", "\n");
+  }
 });

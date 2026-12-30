@@ -72,6 +72,12 @@ export declare function createResolve(options: OxcResolveOptions, specifier: str
 export declare function enableWatchReport(): void
 
 /**
+ * As [`resolve_for_require`], but `null` when the file is not there anymore. The resolver
+ * remembers what it found, so a caller of that function has to look at the file again.
+ */
+export declare function findForRequire(cwd: string, parent: string, specifier: string, conditions: Array<string>): string | null
+
+/**
  * Freeze this thread's dependency policy and return `"off"`, `"typescript"`, or
  * `"all"`. Asynchronous loader registration sends this value to its hook thread so
  * ESM and CommonJS use the same policy. Later calls to `setTransformDeps` cannot
