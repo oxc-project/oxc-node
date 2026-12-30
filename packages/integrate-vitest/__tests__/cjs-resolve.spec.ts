@@ -194,6 +194,7 @@ describe("resolveForRequire", () => {
     "main.ts": "",
     "a.ts": "",
     "a b.ts": "",
+    "removed.ts": "",
     "folder/index.ts": "",
     "src/b.ts": "",
     "node_modules/dual/package.json": JSON.stringify({
@@ -242,11 +243,11 @@ describe("resolveForRequire", () => {
 
   test("only `findForRequire` sees that a file is gone", () => {
     const conditions = ["node", "require"];
-    const file = join(root, "a.ts");
-    expect(findForRequire(root, parent, "./a", conditions)).toBe(file);
+    const file = join(root, "removed.ts");
+    expect(findForRequire(root, parent, "./removed", conditions)).toBe(file);
     rmSync(file);
-    expect(resolveForRequire(root, parent, "./a", conditions)).toBe(file);
-    expect(findForRequire(root, parent, "./a", conditions)).toBeNull();
+    expect(resolveForRequire(root, parent, "./removed", conditions)).toBe(file);
+    expect(findForRequire(root, parent, "./removed", conditions)).toBeNull();
   });
 });
 
