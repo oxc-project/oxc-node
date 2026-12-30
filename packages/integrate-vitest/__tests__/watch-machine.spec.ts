@@ -335,6 +335,15 @@ describe("step", () => {
     expect(r.effects).toEqual([{ e: "forwardSignal", sig: "SIGTERM" }]);
   });
 
+  test("running + signal with killTimeout 0 kills the tree at once", () => {
+    const r = run([{ t: "signal", sig: "SIGINT", now: 1000 }], running(), {
+      ...cfg,
+      killTimeout: 0,
+    });
+    expect(r.state).toMatchObject({ k: "stopping", after: "exit" });
+    expect(r.effects).toEqual([{ e: "clearTimer", id: "debounce" }, { e: "killTree" }]);
+  });
+
   test("npm's duplicate SIGINT within 500 ms is ignored", () => {
     const r = run(
       [

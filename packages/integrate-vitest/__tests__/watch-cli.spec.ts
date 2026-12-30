@@ -1355,6 +1355,41 @@ ${KEEP}`,
     expect(await isGone(o.child.pid!), "oxnode").toBe(true);
   });
 
+  test("SIGINT to oxnode reaches the app before --kill-timeout ends", async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `process.on("SIGINT", () => { console.log("GOT SIGINT"); process.exit(7); });
+console.log("RUN", "up", process.pid);
+${KEEP}`,
+    });
+    // Shorter than oxnode waits by default for the app to say that it got the signal too.
+    const o = startOxnode(["watch", "--kill-timeout=240", "main.ts"], root);
+    const [, app] = await o.waitFor(/^RUN up (\d+)\n/m);
+    process.kill(o.child.pid!, "SIGINT");
+    expect(await o.exited).toEqual({ code: 7, signal: null });
+    expect(count(o.stdout(), /GOT SIGINT/)).toBe(1);
+    expect(o.stdout()).not.toContain("force killing");
+    expect(await isGone(Number(app)), "the app").toBe(true);
+  });
+
+  // The app has no SIGINT handler: if it got the signal first, its server would lose its parent
+  // before oxnode looks for what the app started.
+  test.each([
+    [0, "SIGINT"],
+    [0, "SIGTERM"],
+    [20, "SIGINT"],
+  ] as const)(
+    "--kill-timeout=%i: %s to oxnode also ends what the app started",
+    async (timeout, signal) => {
+      const root = project(serverApp(await freePort(), "ignore"));
+      const o = startOxnode(["watch", `--kill-timeout=${timeout}`, "main.ts"], root);
+      const [, gc] = await o.waitFor(/^GC listening v1 (\d+)\n/m);
+      process.kill(o.child.pid!, signal);
+      expect(await o.exited).toEqual({ code: 0, signal: null });
+      expect(await isGone(Number(gc)), "the app's server").toBe(true);
+    },
+  );
+
   test("Ctrl+C: the app gets one SIGINT, and oxnode exits 0", async () => {
     const root = project({
       "package.json": ESM,
@@ -1368,6 +1403,31 @@ ${KEEP}`,
     expect(await o.exited).toEqual({ code: 0, signal: null });
     expect(count(o.stdout(), /GOT SIGINT/)).toBe(1);
     expect(await isGone(Number(app)), "the app").toBe(true);
+  });
+
+  // The app signals the group itself, so that it is busy for a known time after the signal. The
+  // retry is for a slow machine, where the app answers after the 50 ms that oxnode waits. It hides
+  // no regression: a shorter wait fails each time.
+  test("Ctrl+C: a busy app gets one SIGINT with a short --kill-timeout", { retry: 3 }, async () => {
+    const root = project({
+      "package.json": ESM,
+      "main.ts": `let n = 0;
+process.on("SIGINT", () => {
+  console.log("GOT SIGINT", ++n);
+  setTimeout(() => { console.log("total", n); process.exit(7); }, 20);
+});
+${KEEP}
+setTimeout(() => {
+  process.kill(-process.ppid, "SIGINT");
+  const end = performance.now() + 38;
+  while (performance.now() < end) {}
+}, 100);
+`,
+    });
+    const o = startOxnode(["watch", "--kill-timeout=100", "main.ts"], root);
+    expect(await o.exited).toEqual({ code: 7, signal: null });
+    expect(o.stdout()).toContain("total 1");
+    expect(o.stdout()).not.toContain("force killing");
   });
 });
 

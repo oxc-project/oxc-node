@@ -468,8 +468,8 @@ describe.skipIf(!HAS_PTY)("in a terminal", () => {
       { wait: "LOOPING", delay: 100, send: "\x03" },
       // Node.js 24 puts the signal name in backticks.
       { wait: "interrupted by `?SIGINT", send: "" },
-      // Long enough for a SIGINT oxnode would forward after its 50 ms wait.
-      { wait: "> ", delay: 300, send: 'console.log("ALIVE" + 1)\r' },
+      // Long enough for a SIGINT oxnode would forward after its 250 ms wait.
+      { wait: "> ", delay: 500, send: 'console.log("ALIVE" + 1)\r' },
       { wait: "ALIVE1", send: ".exit\r" },
     ];
     const node = await inPty(["--no-warnings"], steps);
