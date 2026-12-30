@@ -189,16 +189,21 @@ export function step(s: State, ev: Event, cfg: MachineConfig): { state: State; e
             effects: [{ e: "log", msg: `${lastExit} — waiting for changes${hint}` }],
           };
         }
-        case "signal":
+        case "signal": {
           if (s.k === "idle") return { state: { k: "done" }, effects: [{ e: "exit", code: 0 }] };
+          // An app that gets the signal first can exit before `killTree` finds what it started.
+          const stop: Effect[] =
+            cfg.killTimeout === 0
+              ? [{ e: "killTree" }]
+              : [
+                  { e: "forwardSignal", sig: ev.sig },
+                  { e: "startTimer", id: "kill", ms: cfg.killTimeout },
+                ];
           return {
             state: { k: "stopping", after: "exit", firstSig: ev.sig, firstSigAt: ev.now },
-            effects: [
-              { e: "clearTimer", id: "debounce" },
-              { e: "forwardSignal", sig: ev.sig },
-              { e: "startTimer", id: "kill", ms: cfg.killTimeout },
-            ],
+            effects: [{ e: "clearTimer", id: "debounce" }, ...stop],
           };
+        }
         default:
           return same;
       }

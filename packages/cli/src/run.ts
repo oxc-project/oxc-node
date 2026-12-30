@@ -166,6 +166,21 @@ export type GateAction =
   | { action: "forward"; as: NodeJS.Signals }
   | { action: "wait"; ms: number };
 
+/**
+ * How long the app has to say that it got the SIGINT too. It answers late when it is busy. A
+ * supervisor that signals only oxnode, such as PM2, may kill it 1.6 s later, so the app must not
+ * lose much of that time.
+ */
+const SIGINT_WAIT_MS = 250;
+
+/**
+ * The same for `oxnode watch`, whose force kill timer starts with the signal: leave the app most of
+ * that time. But not under 50 ms, or a busy app gets a second SIGINT from one Ctrl+C. A timeout
+ * shorter than that ends before the wait, and the app is killed without the signal.
+ */
+export const watchSigintWait = (killTimeout: number) =>
+  Math.max(50, Math.min(SIGINT_WAIT_MS, killTimeout / 4));
+
 /** Decides whether a signal oxnode got goes on to the child. Pure: the caller owns the timers. */
 export class SignalGate {
   #nodeWatch: boolean;
@@ -191,7 +206,7 @@ export class SignalGate {
     this.#platform = o.platform;
     const terminal = o.terminal ?? false;
     this.#terminal = typeof terminal === "function" ? terminal : () => terminal;
-    this.#waitMs = o.waitMs ?? 50;
+    this.#waitMs = o.waitMs ?? SIGINT_WAIT_MS;
     this.#recentMs = o.recentMs ?? 100;
     this.#coalesceMs = o.coalesceMs ?? 500;
   }

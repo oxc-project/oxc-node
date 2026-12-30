@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 
 import { descendants, processTable } from "../../cli/src/watch/kill-tree.js";
+import { killGroup, trackGroup } from "./helpers/process-group.js";
 import { HAS_PTY, runInPty, type PtyStep } from "./helpers/pty.js";
 
 /**
@@ -156,6 +157,7 @@ function oxnode(args: string[], extraEnv: NodeJS.ProcessEnv = {}): Run {
     detached: posix,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  if (posix) trackGroup(child.pid!);
   let out = "";
   const waiters = new Set<() => void>();
   const onData = (chunk: Buffer) => {
@@ -196,7 +198,7 @@ afterEach(async () => {
   for (const run of started.splice(0)) {
     try {
       // The group even after oxnode exited: a failed test can leave the app running.
-      if (posix) process.kill(-run.child.pid!, "SIGKILL");
+      if (posix) killGroup(run.child.pid!);
       else if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill();
     } catch {}
     await run.exited;
@@ -466,8 +468,8 @@ describe.skipIf(!HAS_PTY)("in a terminal", () => {
       { wait: "LOOPING", delay: 100, send: "\x03" },
       // Node.js 24 puts the signal name in backticks.
       { wait: "interrupted by `?SIGINT", send: "" },
-      // Long enough for a SIGINT oxnode would forward after its 50 ms wait.
-      { wait: "> ", delay: 300, send: 'console.log("ALIVE" + 1)\r' },
+      // Long enough for a SIGINT oxnode would forward after its 250 ms wait.
+      { wait: "> ", delay: 500, send: 'console.log("ALIVE" + 1)\r' },
       { wait: "ALIVE1", send: ".exit\r" },
     ];
     const node = await inPty(["--no-warnings"], steps);

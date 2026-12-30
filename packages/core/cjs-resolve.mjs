@@ -7,7 +7,8 @@ import { flush } from "./watch-report.mjs";
 // Faster than `import`: see `watch-report.mjs`.
 const builtin =
   process.getBuiltinModule?.bind(process) ?? NodeModule.createRequire(import.meta.url);
-const { readFileSync, realpathSync, statSync } = builtin("node:fs");
+const fs = builtin("node:fs");
+const { createWriteStream, readFileSync, realpathSync, statSync } = fs;
 const {
   basename,
   dirname,
@@ -44,7 +45,12 @@ export function createResolveFilename(resolveFilename, binding) {
     wrapsNode,
   } = binding;
   const startConditions = requireConditions();
+  const findLocal = wrapsNode && !watch ? createLocalFinder(binding, startConditions) : undefined;
   return function oxcResolveFilename(request, parent, isMain, options) {
+    const local = findLocal?.(request, parent, options);
+    if (local !== undefined) {
+      return local;
+    }
     const helper = resolveHelper?.call(this, request, parent, isMain, options);
     if (helper !== undefined) {
       return helper;
@@ -302,6 +308,57 @@ export function createResolveFilename(resolveFilename, binding) {
   }
 }
 
+// A relative path that names the same file for the ES module resolver: see `resolveNative`.
+const LOCAL_REQUEST = /^\.\.?\/[^#?%\\]*$/;
+
+/**
+ * Finds the file that a TypeScript file of the program requires by a relative path, in one call of
+ * the binding. Most requests are of this kind, and `resolveFile` returns the same file for them,
+ * after more steps. The function returns `undefined` when `resolveFile` has to look.
+ *
+ * @param {import("./cjs-resolve.mjs").CjsResolveBinding} binding
+ * @param {Set<string>} startConditions
+ * @returns {((request: string, parent: any, options?: any) => string | undefined) | undefined}
+ */
+function createLocalFinder({ findForRequire }, startConditions) {
+  if (!findForRequire) {
+    return undefined;
+  }
+  // Of the file that required last, as a file mostly requires several others.
+  /** @type {string | undefined} */
+  let filename;
+  /** @type {string | undefined} */
+  let importer;
+  return (request, parent, options) => {
+    if (
+      !LOCAL_REQUEST.test(request) ||
+      typeof parent?.filename !== "string" ||
+      Array.isArray(options?.paths) ||
+      // `mock-fs` puts its files below `fs`, where the binding does not see them. The sign is this
+      // function. The binding is not bound by `--permission` either.
+      fs.createWriteStream !== createWriteStream ||
+      process.permission
+    ) {
+      return undefined;
+    }
+    if (parent.filename !== filename) {
+      filename = parent.filename;
+      importer =
+        SOURCE_FILE.test(filename) && !inNodeModules(filename) ? resolvePath(filename) : undefined;
+    }
+    if (importer === undefined) {
+      return undefined;
+    }
+    const conditions = [...(options?.conditions ?? startConditions)];
+    try {
+      const found = findForRequire(process.cwd(), importer, request, conditions);
+      return found === null ? undefined : resolvePath(found);
+    } catch {
+      return undefined;
+    }
+  };
+}
+
 /**
  * Calls `find`, which looks for the file that a request for compiled output (`./lib.js`) names, and
  * holds back what Node.js tells a watcher meanwhile. Without a `lib.js`, that is a message of about
@@ -381,6 +438,9 @@ const SOURCE_EXTENSIONS = [
   ".json",
   ".node",
 ];
+
+// The importers that resolve TypeScript first.
+const SOURCE_FILE = /\.(?:[cm]?ts|tsx|jsx)$/;
 
 // `.` and `..` themselves are relative too: `require("..")` names the parent directory.
 const PATH_REQUEST = /^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-zA-Z]:[\\/])/;
@@ -567,7 +627,7 @@ function resolvesSourceFirst(request, parent, transformsDep) {
   const filename = parent?.filename;
   return (
     typeof filename === "string" &&
-    /\.(?:[cm]?ts|tsx|jsx)$/.test(filename) &&
+    SOURCE_FILE.test(filename) &&
     (!inNodeModules(filename) || compiledDependency(parent, transformsDep)) &&
     PATH_REQUEST.test(request)
   );
@@ -832,7 +892,7 @@ function mapsToProjectFile(request, parent, resolved, transformsDep) {
   const filename = parent?.filename;
   return (
     typeof filename === "string" &&
-    (/\.(?:[cm]?ts|tsx|jsx)$/.test(filename) ||
+    (SOURCE_FILE.test(filename) ||
       ((filename.endsWith(".js") || extname(filename) === "") &&
         /** @type {{ __esModule?: unknown } | undefined} */ (parent?.exports)?.__esModule ===
           true)) &&

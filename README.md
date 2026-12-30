@@ -42,13 +42,19 @@ load first. `oxc-node` is native code.
 
 The [benchmark][bench-url] runs on Node.js 22, 24, 26 and 27 (alpha) for every
 change to `oxc-node`. It fails if the hook or `oxnode` is not faster for each of
-these programs. To run it yourself, build the native binding and the CLI first:
+these programs. To run it yourself, build the native binding and the CLI, and
+bundle the loader as the published package has it:
 
 ```bash
 pnpm install
 pnpm --filter=@oxc-node/core --filter=@oxc-node/cli build
+pnpm --filter=@oxc-node/core bundle
 pnpm --filter=bench bench:typescript
 ```
+
+`bundle` overwrites `packages/core/register.mjs`, which Git tracks. Use a separate
+worktree, for example `git worktree add --detach ../oxc-node-bench`, to keep the
+bundled file out of your commits.
 
 `oxc-node` also runs what Node.js' type stripping rejects, such as enums,
 parameter properties, legacy decorators, TSX and `tsconfig.json` path aliases.

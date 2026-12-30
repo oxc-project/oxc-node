@@ -686,9 +686,9 @@ fn scheme_len(text: &str) -> Option<usize> {
 /// with a working directory, and the repository's own tests call
 /// `transformAsync("foo.ts", ...)`.
 ///
-/// Only the tsconfig lookup uses this. The caller's original path still reaches
-/// the parser, `SourceType` detection and the source map, so nothing else the
-/// caller can observe changes.
+/// Only the tsconfig lookup and `load_for_require`, which reads the file, use this.
+/// The caller's original path still reaches the parser, `SourceType` detection and
+/// the source map, so nothing else the caller can observe changes.
 fn tsconfig_lookup_path<'a>(cwd: &Path, path: &'a Path) -> Cow<'a, Path> {
     if path.is_absolute() { Cow::Borrowed(path) } else { Cow::Owned(cwd.join(path)) }
 }
@@ -2586,6 +2586,26 @@ impl OxcTransformer {
         let output = self.transform(path, source)?;
         let map = output.map.map(|map| loader_map(map).to_json_string());
         Ok(RequireOutput { code: output.code, map })
+    }
+
+    /// The code of `transform_for_require` for the file at `path`, with its source map appended.
+    /// The source never goes to JavaScript and back, as this reads the file. A relative path is
+    /// one from the working directory of this transformer. `null` if it cannot read the file:
+    /// Node.js then has to report why.
+    #[cfg_attr(feature = "napi", napi)]
+    pub fn load_for_require(&self, env: Env, path: String) -> Result<Option<String>> {
+        let Ok(file) = fs::read(tsconfig_lookup_path(Path::new(&self.cwd), Path::new(&path)))
+        else {
+            return Ok(None);
+        };
+        let source = decode_source(&file);
+        if compiled_by_load_hook(&source) {
+            return Ok(Some(source.into_owned()));
+        }
+        settle_maps_with_source(&env);
+        let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+        let output = self.transform(path, Either::B(&file))?;
+        Ok(Some(code_with_inline_map(output, "")))
     }
 }
 
@@ -5441,11 +5461,36 @@ pub fn resolve_for_require(
     specifier: String,
     conditions: Vec<String>,
 ) -> Result<Option<String>> {
-    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    let found = path_for_require(&env, cwd, &parent, &specifier, &conditions)?;
+    Ok(found.map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// As [`resolve_for_require`], but `null` when the file is not there anymore. The resolver
+/// remembers what it found, so a caller of that function has to look at the file again.
+#[cfg_attr(feature = "napi", napi)]
+pub fn find_for_require(
+    env: Env,
+    cwd: String,
+    parent: String,
+    specifier: String,
+    conditions: Vec<String>,
+) -> Result<Option<String>> {
+    let found = path_for_require(&env, cwd, &parent, &specifier, &conditions)?;
+    Ok(found.filter(|path| path.is_file()).map(|path| path.to_string_lossy().into_owned()))
+}
+
+fn path_for_require(
+    env: &Env,
+    cwd: String,
+    parent: &str,
+    specifier: &str,
+    conditions: &[String],
+) -> Result<Option<PathBuf>> {
+    let _environment = LoaderEnvironmentGuard::from_env(env)?;
     if specifier.starts_with("node:")
         || specifier.starts_with("nodejs:")
         || specifier.starts_with("data:")
-        || BUILTIN_MODULES.contains(specifier.as_str())
+        || BUILTIN_MODULES.contains(specifier)
     {
         return Ok(None);
     }
@@ -5456,17 +5501,17 @@ pub fn resolve_for_require(
         resolver,
         tsconfig_source,
         FileRequest {
-            specifier: &specifier,
-            file_specifier: &specifier,
-            is_file_url: is_file_url(&specifier),
-            parent: Some(Path::new(&parent)),
+            specifier,
+            file_specifier: specifier,
+            is_file_url: is_file_url(specifier),
+            parent: Some(Path::new(parent)),
             parent_is_directory: false,
-            conditions: &conditions,
-            preserve: preserve_symlinks(&env),
+            conditions,
+            preserve: preserve_symlinks(env),
             cwd: None,
         },
     )?;
-    Ok(found.resolution.ok().map(|resolution| resolution.path().to_string_lossy().into_owned()))
+    Ok(found.resolution.ok().map(|resolution| resolution.path().to_path_buf()))
 }
 
 /// Whether an import names a file by its URL.
@@ -6064,21 +6109,7 @@ pub fn load<'env>(
 
     let loaded = next_load.call((url.clone(), Some(context)).into())?;
     // A hook of the program can resolve the first file that this loads.
-    let context_state = loader_context();
-    let (resolver, tsconfig_source) = match context_state.resolver_and_tsconfig.get() {
-        Some(initialized) => initialized,
-        None => {
-            let cwd = env::current_dir()?;
-            context_state.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd))
-        }
-    };
-
-    // `url` is a `file://` URL here. Auto discovery needs the plain absolute
-    // path: `find_tsconfig` bails out on anything that is not absolute, so
-    // handing it the URL would silently yield no config for every file.
-    let source_path = file_url_to_path(&url);
-    let tsconfig = tsconfig_source
-        .for_path(resolver, source_path.as_deref().unwrap_or_else(|| Path::new(url.as_str())));
+    let tsconfig = tsconfig_for_url(&url)?;
 
     match loaded {
         Either::A(output) => Ok(Either::A(transform_output(
@@ -6101,6 +6132,56 @@ pub fn load<'env>(
             })
             .map(Either::B),
     }
+}
+
+/// The code that `load` returns for the ES module in the file of `url`. No call goes back to
+/// JavaScript, as this reads the file. `null` if it cannot: Node.js then has to report why.
+#[cfg_attr(feature = "napi", napi)]
+pub fn load_module(
+    env: Env,
+    url: String,
+    helper_module_name: Option<String>,
+) -> Result<Option<String>> {
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    let Some(file) = file_url_to_path(&url).and_then(|path| fs::read(path).ok()) else {
+        return Ok(None);
+    };
+    let source = Either::<String, &[u8]>::B(&file);
+    settle_maps_with_source(&env);
+    let tsconfig = tsconfig_for_url(&url)?;
+    let src_path = Path::new(url_path(&url));
+    if src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        return json_module(&source.to_source()?).map(Some);
+    }
+    let Transformed { output, .. } = oxc_transform(
+        src_path,
+        None,
+        &source,
+        tsconfig.as_ref().map(|tsconfig| &tsconfig.compiler_options),
+        Some(Module::Preserve),
+        false,
+        true,
+        helper_module_name.as_deref(),
+        None,
+    )?;
+    tracing::debug!("loaded {} format: module", url);
+    Ok(Some(code_with_inline_map(output, "")))
+}
+
+/// The `tsconfig.json` that governs the file of a `load` hook.
+fn tsconfig_for_url(url: &str) -> Result<Option<Arc<TsConfig>>> {
+    let context = loader_context();
+    let (resolver, tsconfig_source) = match context.resolver_and_tsconfig.get() {
+        Some(initialized) => initialized,
+        None => {
+            let cwd = env::current_dir()?;
+            context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd))
+        }
+    };
+    // Auto discovery needs the plain absolute path: `find_tsconfig` bails out on anything that is
+    // not absolute, so handing it the URL would silently yield no config for every file.
+    let source_path = file_url_to_path(url);
+    Ok(tsconfig_source.for_path(resolver, source_path.as_deref().unwrap_or_else(|| Path::new(url))))
 }
 
 /// Node.js does not read CommonJS modules for the `load` hook: its default load returns

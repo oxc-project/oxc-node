@@ -33,7 +33,9 @@ export { isCompiledToCommonJs, runWithCommonJsLoader } from "./compiled-file.mjs
 // `getBuiltinModule`, and a copy of this file bundled to CommonJS has no `import.meta.url`.
 const builtin =
   process.getBuiltinModule?.bind(process) ?? NodeModule.createRequire(import.meta.url);
-const { pathToFileURL } = builtin("node:url");
+const fs = builtin("node:fs");
+const { fileURLToPath, pathToFileURL } = builtin("node:url");
+const { extname } = builtin("node:path");
 const util = builtin("node:util");
 const workerThreads = builtin("node:worker_threads");
 
@@ -265,6 +267,14 @@ export function withRequireAsyncModuleCode(error) {
 }
 
 /**
+ * Returns the compiled code of a file that `require()` loads, or `undefined` for one that Node.js
+ * has to read. `installRequire()` sets it, for the `load` hook of `registerInThread()`.
+ *
+ * @type {((url: string, context: { format?: string | null }) => string | undefined) | undefined}
+ */
+let loadRequired;
+
+/**
  * @type {typeof import("./loader.mjs").installRequire}
  */
 export function installRequire({ addHook, binding, helpers, runsLast = false }) {
@@ -284,6 +294,7 @@ export function installRequire({ addHook, binding, helpers, runsLast = false }) 
   const resolveFilename = Module._resolveFilename;
   Module._resolveFilename = createResolveFilename(resolveFilename, {
     createResolve: binding.createResolve,
+    findForRequire: binding.findForRequire,
     resolveForRequire: binding.resolveForRequire,
     resolveHelper: helpers.createRequireResolver(resolveFilename),
     takeWatchDependencies,
@@ -302,8 +313,27 @@ export function installRequire({ addHook, binding, helpers, runsLast = false }) 
   const transformer = new binding.OxcTransformer(process.cwd(), helpers.moduleName);
   const earlierCjsHandler = Module._extensions[".cjs"];
 
+  // What `loadRequired` returned last. Node.js gives it to the hook here next.
+  /** @type {string | undefined} */
+  let compiled;
+  // Why that file does not compile.
+  /** @type {Error | undefined} */
+  let failure;
+
   addHook(
     (code, filename) => {
+      if (code === compiled) {
+        compiled = undefined;
+        if (failure) {
+          const error = failure;
+          failure = undefined;
+          // Between the `load` hook and the `require()` call are more frames than a stack has by
+          // default. From here, the stack has the call.
+          Error.captureStackTrace(error);
+          throw error;
+        }
+        return code;
+      }
       if (isComplete(code)) {
         return code;
       }
@@ -341,6 +371,30 @@ export function installRequire({ addHook, binding, helpers, runsLast = false }) 
       matcher: (filename) => !NODE_MODULES_REGEX.test(filename) || transformsDep(filename),
     },
   );
+
+  if (runsLast && transformer.loadForRequire) {
+    const handlers = { ...Module._extensions };
+    loadRequired = (url, { format }) => {
+      if (!isPlainRequire(url, format) || !canReadInRust(url)) {
+        return undefined;
+      }
+      const filename = fileURLToPath(url);
+      const extension = extname(filename);
+      // A program can replace or remove the handler that calls the hook above.
+      if (Module._extensions[extension] !== handlers[extension]) {
+        return undefined;
+      }
+      failure = undefined;
+      try {
+        compiled = transformer.loadForRequire(filename) ?? undefined;
+      } catch (error) {
+        // The hook above throws it, in place of this code.
+        failure = withRequireAsyncModuleCode(error);
+        compiled = `throw new Error(${JSON.stringify(failure.message)});`;
+      }
+      return compiled;
+    };
+  }
 
   hideCjsHandler(Module, earlierCjsHandler);
 
@@ -433,6 +487,25 @@ function isCommonJsRequire(context) {
   return context?.importAttributes === undefined;
 }
 
+const REQUIRED_SOURCE = /\.(?:[cm]?ts|tsx|jsx)$/;
+
+/**
+ * Whether Node.js would only read this file for `require()`, and the hook of `installRequire()`
+ * always compiles it. `format` is what Node.js knows from the extension and the `package.json`.
+ * With `commonjs`, Node.js can also look for the names that the source exports.
+ *
+ * @param {string} url
+ * @param {string | null | undefined} format
+ * @returns {boolean}
+ */
+function isPlainRequire(url, format) {
+  return (
+    (format == null || format === "commonjs-typescript" || format === "typescript") &&
+    REQUIRED_SOURCE.test(url) &&
+    !url.includes("/node_modules/")
+  );
+}
+
 /**
  * Calls the binding with a hook that it can call, and throws what the hook threw. The binding
  * throws a new error with only the message, under WASI always, and elsewhere for an error that
@@ -464,13 +537,57 @@ function callBinding(next, call) {
 }
 
 /**
+ * Whether Node.js' default load would do no more than read the file of this ES module. It also
+ * checks import attributes. A file of a package mostly stays as it is, which `load` decides.
+ *
+ * @param {string} url
+ * @param {{ format?: string | null, importAttributes: object, source?: unknown }} context
+ * @returns {boolean}
+ */
+function isPlainModule(url, context) {
+  return (
+    context.format === "module" &&
+    context.source == null &&
+    url.startsWith("file:") &&
+    !url.includes("/node_modules/") &&
+    Object.keys(context.importAttributes ?? {}).length === 0
+  );
+}
+
+// Node.js reads a module with `fs.readFileSync()`, which calls the next two. `mock-fs` replaces
+// functions below `fs`, and the last one here for as long as its files are in use. With `runsLast`,
+// these are Node.js' own functions: no other preload has run yet.
+const { readFileSync, openSync, readSync, createWriteStream } = fs;
+// An escaped slash or backslash, and a `%` that starts no escape.
+const REFUSED_ESCAPE = /%(?:2f|5c|(?![\da-f]{2}))/i;
+
+/**
+ * Whether Rust finds in the file what `fs.readFileSync()` returns. A program can replace the
+ * functions of `fs`, `--permission` only guards Node.js' own, and Node.js refuses some escapes.
+ *
+ * @param {string} url
+ * @returns {boolean}
+ */
+function canReadInRust(url) {
+  return (
+    fs.readFileSync === readFileSync &&
+    fs.openSync === openSync &&
+    fs.readSync === readSync &&
+    fs.createWriteStream === createWriteStream &&
+    !process.permission &&
+    url.startsWith("file:///") &&
+    !REFUSED_ESCAPE.test(url)
+  );
+}
+
+/**
  * The hooks for `module.registerHooks()`.
  *
  * @param {import("./loader.mjs").LoaderOptions} options
  * @returns {{ load: import("node:module").LoadHookSync, resolve: import("node:module").ResolveHookSync }}
  */
 function createSyncHooks({ binding, helpers, runsLast = false }) {
-  const { load: oxcLoad } = binding;
+  const { load: oxcLoad, loadModule } = binding;
   const oxcResolve = runsLast ? binding.createLastResolve : binding.createResolve;
 
   function resolve(specifier, context, nextResolve) {
@@ -487,7 +604,16 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
 
   function load(url, context, nextLoad) {
     if (isCommonJsRequire(context)) {
-      return nextLoad(url, context);
+      const source = loadRequired?.(url, context);
+      return source === undefined
+        ? nextLoad(url, context)
+        : { format: context.format, source, shortCircuit: true };
+    }
+    if (runsLast && loadModule && isPlainModule(url, context) && canReadInRust(url)) {
+      const source = loadModule(url, helpers.moduleName);
+      if (source !== null) {
+        return { format: "module", source, responseURL: url, shortCircuit: true };
+      }
     }
     // `module.registerHooks()`'s synchronous default load reads every file it is asked
     // about — CommonJS included, where `module.register()`'s asynchronous one returns a
@@ -583,11 +709,22 @@ export function registerInThread(options) {
       : { load, resolve },
   );
   if (workerThreads.isInternalThread) {
+    loadRequired = undefined;
     if (usesLoader) {
       adaptProgram();
     }
     // A hook module of the program that registers more hooks is on their thread already.
     return;
+  }
+  if (loadRequired) {
+    // A `load` hook of the program gets the source of a file that `require()` loads.
+    const { registerHooks: registerProgramHooks } = Module;
+    Module.registerHooks = (programHooks) => {
+      if (programHooks?.load) {
+        loadRequired = undefined;
+      }
+      return registerProgramHooks(programHooks);
+    };
   }
   // Node.js runs these hooks before all hooks of `module.register()`. One that the program
   // registers there would get the URL that `resolve` found in place of the specifier, and
@@ -605,8 +742,8 @@ export function registerInThread(options) {
       }
       return registerHook(...args);
     };
-    syncBuiltinESMExports();
   }
+  syncBuiltinESMExports();
 }
 
 /**

@@ -51,6 +51,13 @@ export declare class OxcTransformer {
    * (nodejs/node#68402).
    */
   transformForRequire(path: string, source: string | Uint8Array): RequireOutput
+  /**
+   * The code of `transform_for_require` for the file at `path`, with its source map appended.
+   * The source never goes to JavaScript and back, as this reads the file. A relative path is
+   * one from the working directory of this transformer. `null` if it cannot read the file:
+   * Node.js then has to report why.
+   */
+  loadForRequire(path: string): string | null
 }
 
 /**
@@ -70,6 +77,12 @@ export declare function createResolve(options: OxcResolveOptions, specifier: str
  * never recorded.
  */
 export declare function enableWatchReport(): void
+
+/**
+ * As [`resolve_for_require`], but `null` when the file is not there anymore. The resolver
+ * remembers what it found, so a caller of that function has to look at the file again.
+ */
+export declare function findForRequire(cwd: string, parent: string, specifier: string, conditions: Array<string>): string | null
 
 /**
  * Freeze this thread's dependency policy and return `"off"`, `"typescript"`, or
@@ -171,6 +184,12 @@ export interface LoadFnOutput {
   source?: string | Uint8Array | Buffer | null
   responseURL?: string
 }
+
+/**
+ * The code that `load` returns for the ES module in the file of `url`. No call goes back to
+ * JavaScript, as this reads the file. `null` if it cannot: Node.js then has to report why.
+ */
+export declare function loadModule(url: string, helperModuleName?: string | undefined | null): string | null
 
 /** The code `transformModuleRunner` hands to `@oxc-node/core/importer`. */
 export interface ModuleRunnerOutput {

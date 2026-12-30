@@ -19,6 +19,16 @@ export interface CjsResolveBinding {
     specifier: string,
     conditions: string[],
   ) => string | null;
+  /**
+   * As `resolveForRequire`, but `null` for a file that is not there anymore. With it and
+   * `wrapsNode`, one call finds a file that is required by a relative path.
+   */
+  findForRequire?: (
+    cwd: string,
+    parent: string,
+    specifier: string,
+    conditions: string[],
+  ) => string | null;
   /** Resolves a runtime helper the compiled code requires, and returns `undefined` for others. */
   resolveHelper?: (...args: Parameters<ResolveFilename>) => string | undefined;
   takeWatchDependencies: TakeWatchDependencies;

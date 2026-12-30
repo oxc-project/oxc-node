@@ -1,7 +1,14 @@
 import { constants } from "node:os";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { createSignalAck, exitPlan, SignalGate, usesNodeWatch } from "../../cli/src/run.js";
+import {
+  createSignalAck,
+  exitPlan,
+  gateSignals,
+  SignalGate,
+  usesNodeWatch,
+  watchSigintWait,
+} from "../../cli/src/run.js";
 
 const gate = (o: { nodeWatch?: boolean; platform?: NodeJS.Platform; terminal?: boolean } = {}) =>
   new SignalGate({
@@ -11,17 +18,26 @@ const gate = (o: { nodeWatch?: boolean; platform?: NodeJS.Platform; terminal?: b
   });
 
 describe("SignalGate", () => {
-  test("SIGINT waits 50 ms, then forwards when no ack came (kill -INT to oxnode alone)", () => {
+  test("SIGINT waits 250 ms, then forwards when no ack came (kill -INT to oxnode alone)", () => {
     const g = gate();
-    expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 50 });
+    expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 250 });
     expect(g.onWaitExpired()).toEqual({ action: "forward", as: "SIGINT" });
   });
 
   test("an ack during the wait cancels it (Ctrl+C, the app saw it first)", () => {
     const g = gate();
-    expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 50 });
+    expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 250 });
     g.onAck(1010);
     expect(g.onWaitExpired()).toEqual({ action: "skip" });
+  });
+
+  test.each([
+    [0, 50],
+    [100, 50],
+    [240, 60],
+    [5000, 250],
+  ])("oxnode watch --kill-timeout=%i waits %i ms", (killTimeout, ms) => {
+    expect(watchSigintWait(killTimeout)).toBe(ms);
   });
 
   test("a recent ack skips at once", () => {
@@ -33,7 +49,7 @@ describe("SignalGate", () => {
   test("an old ack does not count", () => {
     const g = gate();
     g.onAck(1000);
-    expect(g.onSignal("SIGINT", 1200)).toEqual({ action: "wait", ms: 50 });
+    expect(g.onSignal("SIGINT", 1200)).toEqual({ action: "wait", ms: 250 });
   });
 
   test("the same signal within 500 ms is merged (npm forwards it too)", () => {
@@ -41,7 +57,7 @@ describe("SignalGate", () => {
     expect(g.onSignal("SIGTERM", 1000)).toEqual({ action: "forward", as: "SIGTERM" });
     expect(g.onSignal("SIGTERM", 1100)).toEqual({ action: "skip" });
     expect(g.onSignal("SIGTERM", 1700)).toEqual({ action: "forward", as: "SIGTERM" });
-    expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 50 });
+    expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 250 });
     expect(g.onSignal("SIGINT", 1002)).toEqual({ action: "skip" });
     expect(g.onWaitExpired()).toEqual({ action: "forward", as: "SIGINT" });
   });
@@ -90,6 +106,40 @@ describe("createSignalAck", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// `oxnode watch --kill-timeout=100` gets the SIGINT of a Ctrl+C. No real time passes here: a slow
+// machine takes longer to stop an app than this timeout.
+describe("gateSignals with a short --kill-timeout", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  const start = () => {
+    const forward = vi.fn();
+    const acks: (() => void)[] = [];
+    const ack = {
+      env: { OXNODE_SIGNAL_ACK: undefined },
+      onAck: (cb: () => void) => void acks.push(cb),
+      close() {},
+    };
+    const options = { nodeWatch: false, platform: "linux", waitMs: watchSigintWait(100) } as const;
+    gateSignals(new SignalGate(options), ack, forward).signal("SIGINT");
+    return { forward, ack: () => acks.forEach((cb) => cb()) };
+  };
+
+  test("an app that is busy for 38 ms gets no second SIGINT", () => {
+    const { forward, ack } = start();
+    vi.advanceTimersByTime(38);
+    ack();
+    vi.advanceTimersByTime(1000);
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  test("an app that did not get the SIGINT gets it before the timeout ends", () => {
+    const { forward } = start();
+    vi.advanceTimersByTime(99);
+    expect(forward.mock.calls).toEqual([["SIGINT"]]);
   });
 });
 

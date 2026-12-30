@@ -23,10 +23,13 @@ export interface LoaderBinding {
   ) => {
     /** `map` is a source map as JSON. Code that `load` compiled comes back as it is. */
     transformForRequire(path: string, source: string): { code: string; map?: string };
+    /** Only for `runsLast`: the same code for a file, `null` if it cannot be read. */
+    loadForRequire?(path: string): string | null;
   };
   createResolve: CreateResolve;
   /** Only for `runsLast`. */
   createLastResolve?: CreateResolve;
+  findForRequire?: CjsResolveBinding["findForRequire"];
   resolveForRequire?: CjsResolveBinding["resolveForRequire"];
   load: (
     url: string,
@@ -34,6 +37,8 @@ export interface LoaderBinding {
     nextLoad: (url: string, context?: any) => any,
     helperModuleName: string,
   ) => any;
+  /** Only for `runsLast`: `load` for the ES module in a file, `null` if it cannot be read. */
+  loadModule?: (url: string, helperModuleName: string) => string | null;
   transformsDep: CjsResolveBinding["transformsDep"];
   tsconfigPathCandidates: CjsResolveBinding["tsconfigPathCandidates"];
   enableWatchReport: () => void;
