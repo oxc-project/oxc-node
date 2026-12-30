@@ -316,6 +316,8 @@ jobs:
         shell: bash
       - name: Copy OXC Runtime
         run: pnpm --filter=@oxc-node/core export-oxc-runtime
+      - name: Bundle the loader
+        run: pnpm --filter=@oxc-node/core bundle
       - name: Test bindings
         run: pnpm test
         env:
@@ -422,6 +424,8 @@ jobs:
         shell: bash
       - name: Copy OXC Runtime
         run: pnpm --filter=@oxc-node/core export-oxc-runtime
+      - name: Bundle the loader
+        run: pnpm --filter=@oxc-node/core bundle
       - name: Set up QEMU
         if: ${{ !contains(matrix.target, 'aarch64') }}
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -475,6 +479,8 @@ jobs:
         shell: bash
       - name: Copy OXC Runtime
         run: pnpm --filter=@oxc-node/core export-oxc-runtime
+      - name: Bundle the loader
+        run: pnpm --filter=@oxc-node/core bundle
       - name: Test bindings
         run: pnpm test
         env:
@@ -557,6 +563,8 @@ jobs:
         run: git restore --source=HEAD -- packages/core
       - name: Copy OXC Runtime
         run: pnpm --filter=@oxc-node/core export-oxc-runtime
+      - name: Bundle the loader
+        run: pnpm --filter=@oxc-node/core bundle
       - name: Test bindings
         if: ${{ github.event_name == 'pull_request' }}
         run: pnpm test
