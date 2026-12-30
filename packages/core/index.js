@@ -902,6 +902,7 @@ module.exports.OxcTransformer = nativeBinding.OxcTransformer
 module.exports.createLastResolve = nativeBinding.createLastResolve
 module.exports.createResolve = nativeBinding.createResolve
 module.exports.enableWatchReport = nativeBinding.enableWatchReport
+module.exports.findForRequire = nativeBinding.findForRequire
 module.exports.freezeTransformDeps = nativeBinding.freezeTransformDeps
 module.exports.freezeTsconfig = nativeBinding.freezeTsconfig
 module.exports.getImportGlob = nativeBinding.getImportGlob

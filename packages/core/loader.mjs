@@ -285,6 +285,7 @@ export function installRequire({ addHook, binding, helpers, runsLast = false }) 
   const resolveFilename = Module._resolveFilename;
   Module._resolveFilename = createResolveFilename(resolveFilename, {
     createResolve: binding.createResolve,
+    findForRequire: binding.findForRequire,
     resolveForRequire: binding.resolveForRequire,
     resolveHelper: helpers.createRequireResolver(resolveFilename),
     takeWatchDependencies,

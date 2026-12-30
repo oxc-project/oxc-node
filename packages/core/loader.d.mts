@@ -27,6 +27,7 @@ export interface LoaderBinding {
   createResolve: CreateResolve;
   /** Only for `runsLast`. */
   createLastResolve?: CreateResolve;
+  findForRequire?: CjsResolveBinding["findForRequire"];
   resolveForRequire?: CjsResolveBinding["resolveForRequire"];
   load: (
     url: string,
