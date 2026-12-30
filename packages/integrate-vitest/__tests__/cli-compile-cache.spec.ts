@@ -33,6 +33,8 @@ const env = {
   OXC_ASYNC_HOOKS: undefined,
   // CI sets `OXC_LOG` globally, and its log goes to stderr.
   OXC_LOG: undefined,
+  // The one of a task that runs these tests.
+  VP_RUN_NODE_CLIENT_PATH: undefined,
 };
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "oxc-node-compile-cache-")));
@@ -179,6 +181,18 @@ describe.skipIf(!SYNC_HOOKS)("the compile cache of oxnode", () => {
       expect(all.stdout, all.stderr).toBe("first\n");
       expect(entries()).toEqual([]);
     });
+  });
+
+  test("a cached task of `vp run` ignores it", () => {
+    // `vp run` gives a tool the path of its client, which talks to it.
+    const client = join(root, "client.cjs");
+    const log = (name: string) => `${name}: (path) => console.log("${name}", path)`;
+    writeFileSync(
+      client,
+      `exports.load = () => ({ ${log("ignoreInput")}, ${log("ignoreOutput")} });\n`,
+    );
+    const { stdout, stderr } = oxnode([APP], { VP_RUN_NODE_CLIENT_PATH: client });
+    expect(stdout, stderr).toBe(`ignoreInput ${cache}\nignoreOutput ${cache}\nfirst\n`);
   });
 
   test("the processes that the app starts do not get it", () => {
