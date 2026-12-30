@@ -4,6 +4,8 @@
 import type * as util from "node:util";
 import type { WorkerOptions } from "node:worker_threads";
 
+import { ignoreInput, ignoreOutput } from "@voidzero-dev/vite-task-client";
+
 import { useCompileCache } from "./compile-cache.js";
 
 /**
@@ -101,7 +103,13 @@ export async function runInProcess(file: string): Promise<void> {
     dropForwardedInterrupt();
   }
   // Before `register`, so that the cache has the files of the loader too.
-  useCompileCache(main);
+  const cache = useCompileCache(main);
+  if (cache !== undefined) {
+    // For `vp run`, which runs a cached task again when a file that the task read is gone. These
+    // files do not change what the app does. Without `vp run`, this does nothing.
+    ignoreInput(cache);
+    ignoreOutput(cache);
+  }
   // `register` updates the exports of the built-in modules that were just changed.
   await import(register);
 

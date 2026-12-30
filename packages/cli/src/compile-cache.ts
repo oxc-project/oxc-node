@@ -12,8 +12,13 @@ const WRITE_AFTER_MS = [1_000, 10_000];
  * Turns the cache on for the app that starts with `file`, an absolute path. Does nothing where
  * there is no `node_modules` to keep it in, or where it does not help: a CI job starts without a
  * cache, and to fill one costs time. In coverage, a function from the cache has less detail.
+ *
+ * Returns the folder of the cache if this turned it on.
  */
-export function useCompileCache(file: string, env: NodeJS.ProcessEnv = process.env): void {
+export function useCompileCache(
+  file: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
   if (
     env.NODE_COMPILE_CACHE ||
     env.NODE_DISABLE_COMPILE_CACHE ||
@@ -50,9 +55,14 @@ export function useCompileCache(file: string, env: NodeJS.ProcessEnv = process.e
   if (isFirst) {
     removeOthers(months, month);
   }
-  for (const ms of WRITE_AFTER_MS) {
-    setTimeout(flushCompileCache, ms).unref();
-  }
+  // `vpx` of Vite+ calls this in a `--require` preload. On Node.js 26, a timer that starts there costs
+  // a small ES module 1 to 2 ms. A small app ends before this `setImmediate()` runs.
+  setImmediate(() => {
+    for (const ms of WRITE_AFTER_MS) {
+      setTimeout(flushCompileCache, ms).unref();
+    }
+  }).unref();
+  return months;
 }
 
 /** The nearest `node_modules` of the project of `file`: not one inside a package. */
