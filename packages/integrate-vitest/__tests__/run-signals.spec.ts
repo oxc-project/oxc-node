@@ -1,9 +1,10 @@
 import { constants } from "node:os";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
   createSignalAck,
   exitPlan,
+  gateSignals,
   SignalGate,
   usesNodeWatch,
   watchSigintWait,
@@ -105,6 +106,40 @@ describe("createSignalAck", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// `oxnode watch --kill-timeout=100` gets the SIGINT of a Ctrl+C. No real time passes here: a slow
+// machine takes longer to stop an app than this timeout.
+describe("gateSignals with a short --kill-timeout", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  const start = () => {
+    const forward = vi.fn();
+    const acks: (() => void)[] = [];
+    const ack = {
+      env: { OXNODE_SIGNAL_ACK: undefined },
+      onAck: (cb: () => void) => void acks.push(cb),
+      close() {},
+    };
+    const options = { nodeWatch: false, platform: "linux", waitMs: watchSigintWait(100) } as const;
+    gateSignals(new SignalGate(options), ack, forward).signal("SIGINT");
+    return { forward, ack: () => acks.forEach((cb) => cb()) };
+  };
+
+  test("an app that is busy for 38 ms gets no second SIGINT", () => {
+    const { forward, ack } = start();
+    vi.advanceTimersByTime(38);
+    ack();
+    vi.advanceTimersByTime(1000);
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  test("an app that did not get the SIGINT gets it before the timeout ends", () => {
+    const { forward } = start();
+    vi.advanceTimersByTime(99);
+    expect(forward.mock.calls).toEqual([["SIGINT"]]);
   });
 });
 
