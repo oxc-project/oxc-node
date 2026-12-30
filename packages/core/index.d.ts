@@ -172,6 +172,12 @@ export interface LoadFnOutput {
   responseURL?: string
 }
 
+/**
+ * The code that `load` returns for the ES module in the file of `url`. No call goes back to
+ * JavaScript, as this reads the file. `null` if it cannot: Node.js then has to report why.
+ */
+export declare function loadModule(url: string, helperModuleName?: string | undefined | null): string | null
+
 /** The code `transformModuleRunner` hands to `@oxc-node/core/importer`. */
 export interface ModuleRunnerOutput {
   code: string

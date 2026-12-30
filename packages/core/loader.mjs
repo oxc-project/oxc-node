@@ -33,6 +33,7 @@ export { isCompiledToCommonJs, runWithCommonJsLoader } from "./compiled-file.mjs
 // `getBuiltinModule`, and a copy of this file bundled to CommonJS has no `import.meta.url`.
 const builtin =
   process.getBuiltinModule?.bind(process) ?? NodeModule.createRequire(import.meta.url);
+const fs = builtin("node:fs");
 const { pathToFileURL } = builtin("node:url");
 const util = builtin("node:util");
 const workerThreads = builtin("node:worker_threads");
@@ -464,13 +465,57 @@ function callBinding(next, call) {
 }
 
 /**
+ * Whether Node.js' default load would do no more than read the file of this ES module. It also
+ * checks import attributes. A file of a package mostly stays as it is, which `load` decides.
+ *
+ * @param {string} url
+ * @param {{ format?: string | null, importAttributes: object, source?: unknown }} context
+ * @returns {boolean}
+ */
+function isPlainModule(url, context) {
+  return (
+    context.format === "module" &&
+    context.source == null &&
+    url.startsWith("file:") &&
+    !url.includes("/node_modules/") &&
+    Object.keys(context.importAttributes ?? {}).length === 0
+  );
+}
+
+// Node.js reads a module with `fs.readFileSync()`, which calls the next two. `mock-fs` replaces
+// functions below `fs`, and the last one here for as long as its files are in use. With `runsLast`,
+// these are Node.js' own functions: no other preload has run yet.
+const { readFileSync, openSync, readSync, createWriteStream } = fs;
+// An escaped slash or backslash, and a `%` that starts no escape.
+const REFUSED_ESCAPE = /%(?:2f|5c|(?![\da-f]{2}))/i;
+
+/**
+ * Whether Rust finds in the file what `fs.readFileSync()` returns. A program can replace the
+ * functions of `fs`, `--permission` only guards Node.js' own, and Node.js refuses some escapes.
+ *
+ * @param {string} url
+ * @returns {boolean}
+ */
+function canReadInRust(url) {
+  return (
+    fs.readFileSync === readFileSync &&
+    fs.openSync === openSync &&
+    fs.readSync === readSync &&
+    fs.createWriteStream === createWriteStream &&
+    !process.permission &&
+    url.startsWith("file:///") &&
+    !REFUSED_ESCAPE.test(url)
+  );
+}
+
+/**
  * The hooks for `module.registerHooks()`.
  *
  * @param {import("./loader.mjs").LoaderOptions} options
  * @returns {{ load: import("node:module").LoadHookSync, resolve: import("node:module").ResolveHookSync }}
  */
 function createSyncHooks({ binding, helpers, runsLast = false }) {
-  const { load: oxcLoad } = binding;
+  const { load: oxcLoad, loadModule } = binding;
   const oxcResolve = runsLast ? binding.createLastResolve : binding.createResolve;
 
   function resolve(specifier, context, nextResolve) {
@@ -488,6 +533,12 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
   function load(url, context, nextLoad) {
     if (isCommonJsRequire(context)) {
       return nextLoad(url, context);
+    }
+    if (runsLast && loadModule && isPlainModule(url, context) && canReadInRust(url)) {
+      const source = loadModule(url, helpers.moduleName);
+      if (source !== null) {
+        return { format: "module", source, responseURL: url, shortCircuit: true };
+      }
     }
     // `module.registerHooks()`'s synchronous default load reads every file it is asked
     // about — CommonJS included, where `module.register()`'s asynchronous one returns a

@@ -6064,21 +6064,7 @@ pub fn load<'env>(
 
     let loaded = next_load.call((url.clone(), Some(context)).into())?;
     // A hook of the program can resolve the first file that this loads.
-    let context_state = loader_context();
-    let (resolver, tsconfig_source) = match context_state.resolver_and_tsconfig.get() {
-        Some(initialized) => initialized,
-        None => {
-            let cwd = env::current_dir()?;
-            context_state.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd))
-        }
-    };
-
-    // `url` is a `file://` URL here. Auto discovery needs the plain absolute
-    // path: `find_tsconfig` bails out on anything that is not absolute, so
-    // handing it the URL would silently yield no config for every file.
-    let source_path = file_url_to_path(&url);
-    let tsconfig = tsconfig_source
-        .for_path(resolver, source_path.as_deref().unwrap_or_else(|| Path::new(url.as_str())));
+    let tsconfig = tsconfig_for_url(&url)?;
 
     match loaded {
         Either::A(output) => Ok(Either::A(transform_output(
@@ -6101,6 +6087,56 @@ pub fn load<'env>(
             })
             .map(Either::B),
     }
+}
+
+/// The code that `load` returns for the ES module in the file of `url`. No call goes back to
+/// JavaScript, as this reads the file. `null` if it cannot: Node.js then has to report why.
+#[cfg_attr(feature = "napi", napi)]
+pub fn load_module(
+    env: Env,
+    url: String,
+    helper_module_name: Option<String>,
+) -> Result<Option<String>> {
+    let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    let Some(file) = file_url_to_path(&url).and_then(|path| fs::read(path).ok()) else {
+        return Ok(None);
+    };
+    let source = Either::<String, &[u8]>::B(&file);
+    settle_maps_with_source(&env);
+    let tsconfig = tsconfig_for_url(&url)?;
+    let src_path = Path::new(url_path(&url));
+    if src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        return json_module(&source.to_source()?).map(Some);
+    }
+    let Transformed { output, .. } = oxc_transform(
+        src_path,
+        None,
+        &source,
+        tsconfig.as_ref().map(|tsconfig| &tsconfig.compiler_options),
+        Some(Module::Preserve),
+        false,
+        true,
+        helper_module_name.as_deref(),
+        None,
+    )?;
+    tracing::debug!("loaded {} format: module", url);
+    Ok(Some(code_with_inline_map(output, "")))
+}
+
+/// The `tsconfig.json` that governs the file of a `load` hook.
+fn tsconfig_for_url(url: &str) -> Result<Option<Arc<TsConfig>>> {
+    let context = loader_context();
+    let (resolver, tsconfig_source) = match context.resolver_and_tsconfig.get() {
+        Some(initialized) => initialized,
+        None => {
+            let cwd = env::current_dir()?;
+            context.resolver_and_tsconfig.get_or_init(|| init_resolver(cwd))
+        }
+    };
+    // Auto discovery needs the plain absolute path: `find_tsconfig` bails out on anything that is
+    // not absolute, so handing it the URL would silently yield no config for every file.
+    let source_path = file_url_to_path(url);
+    Ok(tsconfig_source.for_path(resolver, source_path.as_deref().unwrap_or_else(|| Path::new(url))))
 }
 
 /// Node.js does not read CommonJS modules for the `load` hook: its default load returns
