@@ -51,6 +51,13 @@ export declare class OxcTransformer {
    * (nodejs/node#68402).
    */
   transformForRequire(path: string, source: string | Uint8Array): RequireOutput
+  /**
+   * The code of `transform_for_require` for the file at `path`, with its source map appended.
+   * The source never goes to JavaScript and back, as this reads the file. A relative path is
+   * one from the working directory of this transformer. `null` if it cannot read the file:
+   * Node.js then has to report why.
+   */
+  loadForRequire(path: string): string | null
 }
 
 /**

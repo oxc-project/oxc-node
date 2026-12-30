@@ -23,6 +23,8 @@ export interface LoaderBinding {
   ) => {
     /** `map` is a source map as JSON. Code that `load` compiled comes back as it is. */
     transformForRequire(path: string, source: string): { code: string; map?: string };
+    /** Only for `runsLast`: the same code for a file, `null` if it cannot be read. */
+    loadForRequire?(path: string): string | null;
   };
   createResolve: CreateResolve;
   /** Only for `runsLast`. */

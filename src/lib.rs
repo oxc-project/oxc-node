@@ -686,9 +686,9 @@ fn scheme_len(text: &str) -> Option<usize> {
 /// with a working directory, and the repository's own tests call
 /// `transformAsync("foo.ts", ...)`.
 ///
-/// Only the tsconfig lookup uses this. The caller's original path still reaches
-/// the parser, `SourceType` detection and the source map, so nothing else the
-/// caller can observe changes.
+/// Only the tsconfig lookup and `load_for_require`, which reads the file, use this.
+/// The caller's original path still reaches the parser, `SourceType` detection and
+/// the source map, so nothing else the caller can observe changes.
 fn tsconfig_lookup_path<'a>(cwd: &Path, path: &'a Path) -> Cow<'a, Path> {
     if path.is_absolute() { Cow::Borrowed(path) } else { Cow::Owned(cwd.join(path)) }
 }
@@ -2586,6 +2586,26 @@ impl OxcTransformer {
         let output = self.transform(path, source)?;
         let map = output.map.map(|map| loader_map(map).to_json_string());
         Ok(RequireOutput { code: output.code, map })
+    }
+
+    /// The code of `transform_for_require` for the file at `path`, with its source map appended.
+    /// The source never goes to JavaScript and back, as this reads the file. A relative path is
+    /// one from the working directory of this transformer. `null` if it cannot read the file:
+    /// Node.js then has to report why.
+    #[cfg_attr(feature = "napi", napi)]
+    pub fn load_for_require(&self, env: Env, path: String) -> Result<Option<String>> {
+        let Ok(file) = fs::read(tsconfig_lookup_path(Path::new(&self.cwd), Path::new(&path)))
+        else {
+            return Ok(None);
+        };
+        let source = decode_source(&file);
+        if compiled_by_load_hook(&source) {
+            return Ok(Some(source.into_owned()));
+        }
+        settle_maps_with_source(&env);
+        let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+        let output = self.transform(path, Either::B(&file))?;
+        Ok(Some(code_with_inline_map(output, "")))
     }
 }
 
