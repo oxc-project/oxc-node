@@ -1,7 +1,13 @@
 import { constants } from "node:os";
 import { describe, expect, test, vi } from "vitest";
 
-import { createSignalAck, exitPlan, SignalGate, usesNodeWatch } from "../../cli/src/run.js";
+import {
+  createSignalAck,
+  exitPlan,
+  SignalGate,
+  usesNodeWatch,
+  watchSigintWait,
+} from "../../cli/src/run.js";
 
 const gate = (o: { nodeWatch?: boolean; platform?: NodeJS.Platform; terminal?: boolean } = {}) =>
   new SignalGate({
@@ -22,6 +28,15 @@ describe("SignalGate", () => {
     expect(g.onSignal("SIGINT", 1000)).toEqual({ action: "wait", ms: 250 });
     g.onAck(1010);
     expect(g.onWaitExpired()).toEqual({ action: "skip" });
+  });
+
+  test.each([
+    [0, 50],
+    [100, 50],
+    [240, 60],
+    [5000, 250],
+  ])("oxnode watch --kill-timeout=%i waits %i ms", (killTimeout, ms) => {
+    expect(watchSigintWait(killTimeout)).toBe(ms);
   });
 
   test("a recent ack skips at once", () => {

@@ -171,7 +171,15 @@ export type GateAction =
  * supervisor that signals only oxnode, such as PM2, may kill it 1.6 s later, so the app must not
  * lose much of that time.
  */
-export const SIGINT_WAIT_MS = 250;
+const SIGINT_WAIT_MS = 250;
+
+/**
+ * The same for `oxnode watch`, whose force kill timer starts with the signal: leave the app most of
+ * that time. But not under 50 ms, or a busy app gets a second SIGINT from one Ctrl+C. A timeout
+ * shorter than that ends before the wait, and the app is killed without the signal.
+ */
+export const watchSigintWait = (killTimeout: number) =>
+  Math.max(50, Math.min(SIGINT_WAIT_MS, killTimeout / 4));
 
 /** Decides whether a signal oxnode got goes on to the child. Pure: the caller owns the timers. */
 export class SignalGate {
