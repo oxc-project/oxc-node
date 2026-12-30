@@ -281,6 +281,89 @@ test("the REPL stays sloppy mode and still reports a plain syntax error", () => 
   expect(stdout).toMatch(/SyntaxError/);
 });
 
+test("a hashbang does not turn on strict mode, but a directive after it stays", () => {
+  // `.load` reads a whole script as one input. Oxc keeps the hashbang and writes its own
+  // `"use strict"` after it, so the hashbang must be skipped both when looking for the directive
+  // and when removing the generated one.
+  const dir = mkdtempSync(join(tmpdir(), "oxc-node-repl-hashbang-"));
+  try {
+    const sloppy = join(dir, "sloppy.js");
+    writeFileSync(sloppy, "#!/usr/bin/env node\nreplLeak = 1\n");
+    const plain = run(`.load ${sloppy}\n`, ["--interactive"]);
+    expect(plain.stdout + plain.stderr).toContain("1");
+    expect(plain.stdout + plain.stderr).not.toContain("ReferenceError");
+    const loaded = run(`.load ${sloppy}\n`);
+    expect(loaded.stdout + loaded.stderr).toContain("1");
+    expect(loaded.stdout + loaded.stderr).not.toContain("ReferenceError");
+
+    const strict = join(dir, "strict.js");
+    writeFileSync(strict, '#!/usr/bin/env node\n"use strict"\nreplLeak = 1\n');
+    const kept = run(`.load ${strict}\n`);
+    expect(kept.stdout + kept.stderr).toContain("ReferenceError: replLeak is not defined");
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test('a "use strict" divided by the next line is not a directive', () => {
+  // `"use strict"\n/ 2` is a division, so the string is not a directive and the input is sloppy.
+  const dir = mkdtempSync(join(tmpdir(), "oxc-node-repl-division-"));
+  try {
+    const file = join(dir, "division.js");
+    writeFileSync(file, '"use strict"\n/ 2; replLeak = 1\n');
+    const plain = run(`.load ${file}\n`, ["--interactive"]);
+    expect(plain.stdout + plain.stderr).toContain("1");
+    expect(plain.stdout + plain.stderr).not.toContain("ReferenceError");
+    const loaded = run(`.load ${file}\n`);
+    expect(loaded.stdout + loaded.stderr).toContain("1");
+    expect(loaded.stdout + loaded.stderr).not.toContain("ReferenceError");
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test('a "use strict" followed by ++ or -- on the next line stays a directive', () => {
+  // `++` and `--` cannot continue the line before, so a semicolon is inserted and the string is
+  // a directive: the undeclared assignment is an error, as in Node.js.
+  const dir = mkdtempSync(join(tmpdir(), "oxc-node-repl-update-"));
+  try {
+    for (const update of ["++", "--"]) {
+      const file = join(dir, "update.js");
+      writeFileSync(file, `"use strict"\n${update}globalThis.counter; replLeak = 1\n`);
+      const plain = run(`.load ${file}\n`, ["--interactive"]);
+      expect(plain.stdout + plain.stderr, update).toContain(
+        "ReferenceError: replLeak is not defined",
+      );
+      const loaded = run(`.load ${file}\n`);
+      expect(loaded.stdout + loaded.stderr, update).toContain(
+        "ReferenceError: replLeak is not defined",
+      );
+    }
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("a typed declaration that stops after an operator can span lines", () => {
+  // Oxc reports a plain `Unexpected token` at the end of `const n: number = 1 +`. The next line
+  // continues it, as it does for the untyped `const n = 1 +`.
+  const { stdout, stderr } = run(["const n: number = 1 +", "2", "n", ""].join("\n"));
+  expect(stdout + stderr).not.toContain("Missing initializer");
+  expect(stderr).toBe("");
+  expect(stdout).toContain("3");
+});
+
+test("an invalid token at the end of a typed declaration is still an error", () => {
+  // `@` gets the same `Unexpected token` at the end of the input, but Node.js rejects it at once,
+  // so it must not ask for another line.
+  const plain = run("const x = @\n1 + 1\n", ["--interactive"]);
+  expect(plain.stdout + plain.stderr).toContain("SyntaxError: Invalid or unexpected token");
+  expect(plain.stdout).toContain("2");
+  const { stdout, stderr } = run("const x: number = @\n1 + 1\n");
+  expect(stdout + stderr).toContain("SyntaxError");
+  expect(stdout).toContain("2");
+});
+
 describe.skipIf(!HAS_PTY)("in a terminal", () => {
   const home = mkdtempSync(join(tmpdir(), "oxc-node-repl-"));
   afterAll(() => rmSync(home, { force: true, recursive: true }));

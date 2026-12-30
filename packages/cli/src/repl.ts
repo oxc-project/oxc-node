@@ -7,7 +7,8 @@ import repl from "node:repl";
 
 // Every file that `transform` prints starts with this line, also when the input has none.
 // The REPL runs sloppy mode, so the line goes unless the user wrote the directive.
-const USE_STRICT = /^"use strict";\n/;
+// A hashbang stays at the start of the output, before the generated directive.
+const USE_STRICT = /^(#![\S\s]*?\n)?"use strict";\n/;
 
 // With `"module": "esnext"` (or `import { type T }`), Oxc appends `export {};` when every
 // import or export in the input was type-only and erased. Node.js' REPL evaluates scripts, so
@@ -38,7 +39,7 @@ const REGEX_PREFIX_KEYWORDS = new Set([
 // the string statements at the start, and the first of them that reads `use strict` counts.
 // It reads the input once from the start, so the time grows with the length of the input.
 function hasUseStrict(code: string): boolean {
-  let i = 0;
+  let i = skipHashbang(code);
   for (;;) {
     i = skipTrivia(code, i);
     const quote = code[i];
@@ -62,6 +63,16 @@ function hasUseStrict(code: string): boolean {
       return true;
     }
   }
+}
+
+// The index after a hashbang at the start of the input (after a byte order mark), or 0.
+function skipHashbang(code: string): number {
+  const start = code.charCodeAt(0) === 0xfeff ? 1 : 0;
+  if (!code.startsWith("#!", start)) {
+    return 0;
+  }
+  const end = code.indexOf("\n", start);
+  return end < 0 ? code.length : end + 1;
 }
 
 // The index after the white space and the comments that start at `i`.
@@ -94,8 +105,16 @@ function endOfStatement(code: string, i: number): number {
   if (i >= code.length) {
     return i;
   }
-  if (code[i] === "\n" && !"-+*%.[(,?=<>&|^".includes(code[skipTrivia(code, i)] ?? "")) {
-    return i + 1;
+  if (code[i] === "\n") {
+    const next = skipTrivia(code, i);
+    // `++` and `--` cannot follow a line break as postfix operators, so a semicolon is inserted
+    // and the string is a statement of its own. `/` on the next line divides, unless it opens a comment.
+    if (code.startsWith("++", next) || code.startsWith("--", next)) {
+      return i + 1;
+    }
+    if (!"-+*/%.[(,?=<>&|^".includes(code[next] ?? "")) {
+      return i + 1;
+    }
   }
   return -1;
 }
@@ -235,7 +254,7 @@ export function stripTypes(code: string): Input {
     try {
       let out = transform("repl.ts", source).source();
       if (!hasUseStrict(source)) {
-        out = out.replace(USE_STRICT, "");
+        out = out.replace(USE_STRICT, "$1");
       }
       if (!hasEmptyExport(source)) {
         out = out.replace(EMPTY_EXPORT, "$1");
@@ -260,7 +279,26 @@ function isUnfinished(message: string, code: string): boolean {
   if (message.includes("but found `EOF`")) {
     return true;
   }
-  return /Unterminated|Unexpected token/.test(message) && endsInTemplateOrComment(code);
+  if (/Unterminated|Unexpected token/.test(message) && endsInTemplateOrComment(code)) {
+    return true;
+  }
+  // Oxc reports a plain `Unexpected token` at the end of an input that stops after an operator,
+  // such as `const n: number = 1 +`, where the next line continues it. The same error at the end
+  // comes from a token that cannot start anything, such as `@`, which Node.js rejects at once.
+  return (
+    message.includes("Unexpected token") && !/^\s*:\s*\^/m.test(message) && endsWithOperator(code)
+  );
+}
+
+// Whether the input, without the white space and comments at its end, ends with an operator or an
+// opening bracket that needs more input, as `1 +`, `x.`, `a ?` or `foo(` do.
+function endsWithOperator(code: string): boolean {
+  const end = code.replace(/(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+$/, "");
+  if (/(?:=>|\?\.|[+\-*%=<>!&|^~?,.([{])$/.test(end)) {
+    // `++` and `--` after an operand are postfix and complete, as is a number such as `5.`.
+    return !/(?:\+\+|--)$/.test(end) && !/\d\.$/.test(end);
+  }
+  return /(?:^|[^\w$])(?:instanceof|in|typeof|void|delete|new|throw|extends)$/.test(end);
 }
 
 // Whether the input ends inside a template literal, in the `${ }` of one, in a block comment,
