@@ -1,5 +1,5 @@
 // Preloaded in a worker of an app that `oxnode` runs in its own process, when the app has changed
-// the variables that Node.js reads options from. `passHooksToWorkers()` in `src/in-process.ts`
+// the variables that Node.js reads options from. `passHooksToWorkers()` in `src/run-main.ts`
 // explains why. A `--require`, because the code of a worker with `eval` runs before an `--import`.
 const { getEnvironmentData, setEnvironmentData } = require("node:worker_threads");
 
