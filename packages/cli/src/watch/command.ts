@@ -103,8 +103,9 @@ export function runWatch(argv: string[], options: WatchOptions = {}): Promise<nu
         nodeWatch: false,
         platform: process.platform,
         terminal: sigintFromTerminal,
-        // The force kill timer starts with the signal: leave the app most of that time.
-        waitMs: Math.min(SIGINT_WAIT_MS, args.killTimeout / 4),
+        // The force kill timer starts with the signal: leave the app most of that time. A timeout
+        // below 50 ms is too short for that, and then the force kill comes first.
+        waitMs: Math.max(50, Math.min(SIGINT_WAIT_MS, args.killTimeout / 4)),
       }),
       ack,
       (sig) => child?.kill(sig),

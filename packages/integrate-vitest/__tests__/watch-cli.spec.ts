@@ -1372,6 +1372,24 @@ ${KEEP}`,
     expect(await isGone(Number(app)), "the app").toBe(true);
   });
 
+  // The app has no SIGINT handler: if it got the signal first, its server would lose its parent
+  // before oxnode looks for what the app started.
+  test.each([
+    [0, "SIGINT"],
+    [0, "SIGTERM"],
+    [20, "SIGINT"],
+  ] as const)(
+    "--kill-timeout=%i: %s to oxnode also ends what the app started",
+    async (timeout, signal) => {
+      const root = project(serverApp(await freePort(), "ignore"));
+      const o = startOxnode(["watch", `--kill-timeout=${timeout}`, "main.ts"], root);
+      const [, gc] = await o.waitFor(/^GC listening v1 (\d+)\n/m);
+      process.kill(o.child.pid!, signal);
+      expect(await o.exited).toEqual({ code: 0, signal: null });
+      expect(await isGone(Number(gc)), "the app's server").toBe(true);
+    },
+  );
+
   test("Ctrl+C: the app gets one SIGINT, and oxnode exits 0", async () => {
     const root = project({
       "package.json": ESM,
