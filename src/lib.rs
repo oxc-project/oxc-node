@@ -6089,32 +6089,24 @@ pub fn load<'env>(
     }
 }
 
-/// The code that `load` returns for an ES module, from the `source` that its `next_load` would
-/// return, or from the file of `url` without one. So no call goes back to JavaScript.
+/// The code that `load` returns for the ES module in the file of `url`. No call goes back to
+/// JavaScript, as this reads the file. `null` if it cannot: Node.js then has to report why.
 #[cfg_attr(feature = "napi", napi)]
 pub fn load_module(
     env: Env,
     url: String,
-    source: Option<Either<String, &[u8]>>,
     helper_module_name: Option<String>,
-) -> Result<String> {
-    let file;
-    let source = match source {
-        Some(source) => source,
-        None => {
-            let path = file_url_to_path(&url).ok_or_else(|| {
-                Error::new(Status::InvalidArg, format!("Not the URL of a file: {url}"))
-            })?;
-            file = fs::read(path)?;
-            Either::B(file.as_slice())
-        }
-    };
+) -> Result<Option<String>> {
     let _environment = LoaderEnvironmentGuard::from_env(&env)?;
+    let Some(file) = file_url_to_path(&url).and_then(|path| fs::read(path).ok()) else {
+        return Ok(None);
+    };
+    let source = Either::<String, &[u8]>::B(&file);
     settle_maps_with_source(&env);
     let tsconfig = tsconfig_for_url(&url)?;
     let src_path = Path::new(url_path(&url));
     if src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
-        return json_module(&source.to_source()?);
+        return json_module(&source.to_source()?).map(Some);
     }
     let Transformed { output, .. } = oxc_transform(
         src_path,
@@ -6128,7 +6120,7 @@ pub fn load_module(
         None,
     )?;
     tracing::debug!("loaded {} format: module", url);
-    Ok(code_with_inline_map(output, ""))
+    Ok(Some(code_with_inline_map(output, "")))
 }
 
 /// The `tsconfig.json` that governs the file of a `load` hook.

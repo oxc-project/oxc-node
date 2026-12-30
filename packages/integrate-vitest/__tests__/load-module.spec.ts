@@ -10,7 +10,8 @@ import { cleanEnv, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.j
 /**
  * The `load` hook used to have Node.js read each file, with a call from Rust back into JavaScript.
  * For an ES module, Rust now reads the file itself, in one call. That holds only when Node.js would
- * do no more than read the file, and what a program sees has to stay the same.
+ * do no more than read the file, and what a program sees has to stay the same. All other files go
+ * to `load`, which also reports a file that cannot be read.
  */
 afterAll(removeProjects);
 
@@ -34,13 +35,12 @@ describe("loadModule", () => {
       () => ({ format: "module", source: Buffer.from(text) }),
       "helpers",
     );
-    for (const source of [null, text, Buffer.from(text)]) {
-      expect(loaded).toEqual({
-        format: "module",
-        source: loadModule(url, source, "helpers"),
-        responseURL: url,
-      });
-    }
+    const source = loadModule(url, "helpers");
+    expect(loaded).toEqual({ format: "module", source, responseURL: url });
+  });
+
+  test("returns nothing for a file that it cannot read", () => {
+    expect(loadModule(pathToFileURL(join(root, "none.ts")).href, "helpers")).toBeNull();
   });
 });
 
@@ -51,22 +51,13 @@ import { createTaggedHelpers, installRequire, registerInThread } from ${JSON.str
 const require = createRequire(${JSON.stringify(new URL("register.mjs", CORE).href)});
 const binding = require("./index.js");
 const calls = [];
-const record = (call, url) => {
-  if (/\\/dep[.%]/.test(url)) calls.push(call);
+const record = (name) => (url, ...rest) => {
+  if (/dep[^/]*$/.test(url)) calls.push(name);
+  return binding[name](url, ...rest);
 };
 const options = {
   addHook: require("pirates").addHook,
-  binding: {
-    ...binding,
-    load(...args) {
-      record("load", args[0]);
-      return binding.load(...args);
-    },
-    loadModule(...args) {
-      record(args[1] == null ? "loadModule" : "loadModule with a source", args[0]);
-      return binding.loadModule(...args);
-    },
-  },
+  binding: { ...binding, load: record("load"), loadModule: record("loadModule") },
   helpers: createTaggedHelpers(binding),
   hookModule: { specifier: "@oxc-node/core/esm", parentURL: import.meta.url },
   runsLast: true,
@@ -100,11 +91,11 @@ process.on("exit", () => console.log(calls.join()));
     expect(run(main)).toBe("dep\nloadModule\n");
   });
 
-  test("goes to `load` when it does not compile", () => {
+  test("is read once when it does not compile", () => {
     const main = 'await import("./dep.ts").catch((error) => console.log(error.message));\n';
     const stdout = run(main, { "dep.ts": "export const = 1;\n" });
     expect(stdout).toContain("dep.ts");
-    expect(stdout).toMatch(/\nloadModule,load\n$/);
+    expect(stdout).toMatch(/\nloadModule\n$/);
   });
 
   test("goes to `load` when it cannot be read", () => {
@@ -128,7 +119,28 @@ process.on("exit", () => console.log(calls.join()));
       "(fs as any).readFileSync = (path: any, options: any) =>\n" +
       `  String(path).endsWith("/dep.ts") ? ${result} : readFileSync(path, options);\n` +
       'console.log((await import("./dep.ts")).value);\n';
-    expect(run(main)).toBe("mock\nloadModule with a source\n");
+    expect(run(main)).toBe("mock\nload\n");
+  });
+
+  test.each([
+    ["throws", 'throw Object.assign(new Error("read"), { code: "EIO" })', "EIO"],
+    ["returns invalid code", 'return "export const = 1;"', "GenericFailure"],
+    ["returns undefined", "return undefined", "ERR_INVALID_RETURN_PROPERTY_VALUE"],
+    ["returns null", "return null", "ERR_INVALID_RETURN_PROPERTY_VALUE"],
+  ])("is not read again after a replaced `fs` %s", (_name, body, code) => {
+    // As `mock.method()` of `node:test` with `times: 1`: a second read finds the file.
+    const main =
+      'import fs from "node:fs";\n' +
+      "const { readFileSync } = fs;\n" +
+      "let reads = 0;\n" +
+      "(fs as any).readFileSync = (path: any, options: any) => {\n" +
+      '  if (!String(path).endsWith("/dep.ts") || reads++ > 0) return readFileSync(path, options);\n' +
+      `  ${body};\n` +
+      "};\n" +
+      'await import("./dep.ts").catch((error) => console.log(error.code));\n' +
+      "console.log(reads);\n";
+    const files = { "dep.ts": 'console.log("real");\nexport const value: string = "dep";\n' };
+    expect(run(main, files)).toBe(`${code}\n1\nload\n`);
   });
 
   test("is what `fs` returns after an earlier preload replaced it", () => {
@@ -161,7 +173,7 @@ process.on("exit", () => console.log(calls.join()));
       '  (openSync as any)(String(path).endsWith("dep.ts") ? "./mock.ts" : path, ...rest);\n' +
       'console.log((await import("./dep.ts")).value);\n';
     const files = { "mock.ts": 'export const value: string = "mock";\n' };
-    expect(run(main, files)).toBe("mock\nloadModule with a source\n");
+    expect(run(main, files)).toBe("mock\nload\n");
   });
 
   // `mock-fs` replaces functions below `fs`, which nothing in the program can see, and this one.
@@ -173,14 +185,31 @@ process.on("exit", () => console.log(calls.join()));
       'await import("./dep.ts");\n' +
       "fs.createWriteStream = createWriteStream;\n" +
       'await import("./dep.ts?restored" as string);\n';
-    expect(run(main)).toBe("loadModule with a source,loadModule\n");
+    expect(run(main)).toBe("load,loadModule\n");
   });
 
-  // Node.js refuses some escapes, such as the one of a slash.
-  test("is read by Node.js when its URL has an escape", () => {
-    const main = 'import { value } from "./dep 1.ts";\nconsole.log(value);\n';
-    const files = { "dep 1.ts": 'export const value: string = "escape";\n' };
-    expect(run(main, files)).toBe("escape\nloadModule with a source\n");
+  test("can have escapes in its URL", () => {
+    const main = 'import { value } from "./dep õ 1.ts";\nconsole.log(value);\n';
+    const files = { "dep õ 1.ts": 'export const value: string = "escapes";\n' };
+    expect(run(main, files)).toBe("escapes\nloadModule\n");
+  });
+
+  test.each([
+    ["%2Fdep.ts", "ERR_INVALID_FILE_URL_PATH"],
+    ["/dep%zz.ts", "URIError"],
+  ])("goes to Node.js when that refuses an escape: %s", (path, error) => {
+    const main =
+      'import { registerHooks } from "node:module";\n' +
+      `const url = import.meta.resolve("./main.ts").replace("/main.ts", "${path}");\n` +
+      "registerHooks({\n" +
+      "  resolve: (specifier, context, nextResolve) =>\n" +
+      '    specifier === "refused"\n' +
+      '      ? { url, format: "module", shortCircuit: true }\n' +
+      "      : nextResolve(specifier, context),\n" +
+      "});\n" +
+      'await import("refused" as string).catch((error) => console.log(error.code ?? error.name));\n';
+    const files = { "dep%zz.ts": 'export const value: string = "real";\n' };
+    expect(run(main, files)).toBe(`${error}\nload\n`);
   });
 
   test("goes to Node.js with import attributes", () => {

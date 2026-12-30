@@ -34,12 +34,8 @@ export interface LoaderBinding {
     nextLoad: (url: string, context?: any) => any,
     helperModuleName: string,
   ) => any;
-  /** Only for `runsLast`: `load` for an ES module. It reads the file when `source` is `null`. */
-  loadModule?: (
-    url: string,
-    source: string | Uint8Array | null,
-    helperModuleName: string,
-  ) => string;
+  /** Only for `runsLast`: `load` for the ES module in a file, `null` if it cannot be read. */
+  loadModule?: (url: string, helperModuleName: string) => string | null;
   transformsDep: CjsResolveBinding["transformsDep"];
   tsconfigPathCandidates: CjsResolveBinding["tsconfigPathCandidates"];
   enableWatchReport: () => void;

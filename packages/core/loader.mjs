@@ -34,7 +34,7 @@ export { isCompiledToCommonJs, runWithCommonJsLoader } from "./compiled-file.mjs
 const builtin =
   process.getBuiltinModule?.bind(process) ?? NodeModule.createRequire(import.meta.url);
 const fs = builtin("node:fs");
-const { pathToFileURL, URL } = builtin("node:url");
+const { pathToFileURL } = builtin("node:url");
 const util = builtin("node:util");
 const workerThreads = builtin("node:worker_threads");
 
@@ -486,6 +486,8 @@ function isPlainModule(url, context) {
 // functions below `fs`, and the last one here for as long as its files are in use. With `runsLast`,
 // these are Node.js' own functions: no other preload has run yet.
 const { readFileSync, openSync, readSync, createWriteStream } = fs;
+// An escaped slash or backslash, and a `%` that starts no escape.
+const REFUSED_ESCAPE = /%(?:2f|5c|(?![\da-f]{2}))/i;
 
 /**
  * Whether Rust finds in the file what `fs.readFileSync()` returns. A program can replace the
@@ -502,7 +504,7 @@ function canReadInRust(url) {
     fs.createWriteStream === createWriteStream &&
     !process.permission &&
     url.startsWith("file:///") &&
-    !url.includes("%")
+    !REFUSED_ESCAPE.test(url)
   );
 }
 
@@ -532,13 +534,10 @@ function createSyncHooks({ binding, helpers, runsLast = false }) {
     if (isCommonJsRequire(context)) {
       return nextLoad(url, context);
     }
-    if (runsLast && loadModule && isPlainModule(url, context)) {
-      try {
-        const file = canReadInRust(url) ? null : fs.readFileSync(new URL(url));
-        const source = loadModule(url, file, helpers.moduleName);
+    if (runsLast && loadModule && isPlainModule(url, context) && canReadInRust(url)) {
+      const source = loadModule(url, helpers.moduleName);
+      if (source !== null) {
         return { format: "module", source, responseURL: url, shortCircuit: true };
-      } catch {
-        // The calls below fail in the same way, with the error to report.
       }
     }
     // `module.registerHooks()`'s synchronous default load reads every file it is asked

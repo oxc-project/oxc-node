@@ -173,10 +173,10 @@ export interface LoadFnOutput {
 }
 
 /**
- * The code that `load` returns for an ES module, from the `source` that its `next_load` would
- * return, or from the file of `url` without one. So no call goes back to JavaScript.
+ * The code that `load` returns for the ES module in the file of `url`. No call goes back to
+ * JavaScript, as this reads the file. `null` if it cannot: Node.js then has to report why.
  */
-export declare function loadModule(url: string, source?: string | Uint8Array | undefined | null, helperModuleName?: string | undefined | null): string
+export declare function loadModule(url: string, helperModuleName?: string | undefined | null): string | null
 
 /** The code `transformModuleRunner` hands to `@oxc-node/core/importer`. */
 export interface ModuleRunnerOutput {
