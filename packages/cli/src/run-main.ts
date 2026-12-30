@@ -82,7 +82,14 @@ export async function runMain([file, ...args]: string[], loader: Loader): Promis
   // with `execArgv`.
   process.execArgv = [...loader.execArgv];
   const main = resolvePath(file);
-  process.argv.splice(1, process.argv.length, main, ...args);
+  // One by one, because a call with thousands of arguments (`splice(…, ...args)`) can overflow the
+  // stack.
+  const { argv } = process;
+  argv.length = args.length + 2;
+  argv[1] = main;
+  for (const [index, arg] of args.entries()) {
+    argv[index + 2] = arg;
+  }
   // `resolveMainPath()` of Node.js, which runs before the loader adds its extensions.
   const found = (NodeModule.Module as unknown as ModuleInternals)._findPath(main, null, true);
   const mainURL = pathToFileURL(found ? realpathSync(found) : main).href;

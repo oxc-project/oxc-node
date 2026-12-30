@@ -12,6 +12,7 @@
     "__tests__/**/*.ts",
     "../cli/src/compile-cache.ts",
     "../cli/src/in-process.ts",
+    "../cli/src/run-main.ts",
     "../cli/src/run.ts",
     "../cli/src/watch/**/*.ts"
   ],
