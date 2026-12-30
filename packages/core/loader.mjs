@@ -315,11 +315,22 @@ export function installRequire({ addHook, binding, helpers, runsLast = false }) 
   // What `loadRequired` returned last. Node.js gives it to the hook here next.
   /** @type {string | undefined} */
   let compiled;
+  // Why that file does not compile.
+  /** @type {Error | undefined} */
+  let failure;
 
   addHook(
     (code, filename) => {
       if (code === compiled) {
         compiled = undefined;
+        if (failure) {
+          const error = failure;
+          failure = undefined;
+          // Between the `load` hook and the `require()` call are more frames than a stack has by
+          // default. From here, the stack has the call.
+          Error.captureStackTrace(error);
+          throw error;
+        }
         return code;
       }
       if (isComplete(code)) {
@@ -372,10 +383,13 @@ export function installRequire({ addHook, binding, helpers, runsLast = false }) 
       if (Module._extensions[extension] !== handlers[extension]) {
         return undefined;
       }
+      failure = undefined;
       try {
         compiled = transformer.loadForRequire(filename) ?? undefined;
       } catch (error) {
-        throw withRequireAsyncModuleCode(error);
+        // The hook above throws it, in place of this code.
+        failure = withRequireAsyncModuleCode(error);
+        compiled = `throw new Error(${JSON.stringify(failure.message)});`;
       }
       return compiled;
     };

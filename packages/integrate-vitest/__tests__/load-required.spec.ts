@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
 
-import { OxcTransformer } from "@oxc-node/core";
+import { OxcTransformer, setImportGlob } from "@oxc-node/core";
 
 import { cleanEnv, project, removeProjects, SYNC_HOOKS } from "./helpers/watch.js";
 
@@ -37,6 +37,28 @@ describe("loadForRequire", () => {
       ? `\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,${Buffer.from(map).toString("base64")}`
       : "";
     expect(transformer.loadForRequire(path)).toBe(code + inline);
+  });
+
+  test("reads a relative path from the working directory of the transformer", () => {
+    // From the one of this process, the path names the first file or none.
+    const source = 'exports.files = import.meta.glob("./*.ts");\n';
+    const cwd = project({
+      "dep.ts": "exports.wrong = 1;\n",
+      "app/dep.ts": source,
+      "app/other.ts": "",
+    });
+    const relative = new OxcTransformer(join(cwd, "app"), "helpers");
+    setImportGlob(true);
+    const previous = process.cwd();
+    process.chdir(cwd);
+    try {
+      const code = relative.loadForRequire("dep.ts");
+      expect(code).toContain("./other.ts");
+      expect(code).toContain(relative.transformForRequire("dep.ts", source).code);
+    } finally {
+      process.chdir(previous);
+      setImportGlob(false);
+    }
   });
 
   test("returns nothing for a file that it cannot read", () => {
@@ -117,6 +139,20 @@ process.on("exit", () => console.log(calls.join()));
 }
 `;
     expect(run(main, files)).toBe("5\nloadForRequire\n");
+  });
+
+  test.each([
+    ["top-level await", "export const value: number = await 1;\n"],
+    ["a syntax error", "export const = 1;\n"],
+  ])("does not hide the `require()` call when it has %s", (_name, source) => {
+    const main =
+      "\n" +
+      "try {\n" +
+      '  require("./dep.ts");\n' +
+      "} catch (error: any) {\n" +
+      "  console.log(/main\\.ts:\\d+/.exec(error.stack)?.[0]);\n" +
+      "}\n";
+    expect(run(main, { "dep.ts": source })).toBe("main.ts:3\nloadForRequire\n");
   });
 
   test("is read once when it does not compile", () => {
