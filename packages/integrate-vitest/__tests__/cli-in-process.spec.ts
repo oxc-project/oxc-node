@@ -281,6 +281,28 @@ if (isMainThread) {
   });
 });
 
+describe.skipIf(!SYNC_HOOKS)("runMain", () => {
+  test("an app can have more arguments than fit on the stack", () => {
+    // Not from the command line, where the limit depends on the operating system.
+    writeFileSync(
+      join(root, "module", "count.js"),
+      `import { argv } from "node:process";\nconsole.log(argv.length, argv[1], argv.at(-1));\n`,
+    );
+    const start = join(root, "module", "start.js");
+    writeFileSync(
+      start,
+      `import { runMain } from ${JSON.stringify(new URL("../../cli/src/run-main.ts", import.meta.url).href)};
+const args = Array.from({ length: 200_000 }, (_, index) => String(index));
+await runMain(["count.js", ...args], {
+  execArgv: [], load: async () => {}, entry: import.meta.filename, workerEnv: "",
+});
+`,
+    );
+    const { stdout, stderr } = oxnode("module", [], {}, start);
+    expect(stdout, stderr).toBe(`200002 ${join(root, "module", "count.js")} 199999\n`);
+  });
+});
+
 describe("runsInProcess", () => {
   const runs = (args: string[], options: Parameters<typeof runsInProcess>[1] = {}) =>
     runsInProcess(args, { env: {}, execArgv: [], pid: 2, version: "26.2.0", ...options });
