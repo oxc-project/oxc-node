@@ -9,6 +9,7 @@ import { runChild, usesNodeWatch } from "./run.js";
 import { runWatch } from "./watch/command.js";
 
 const [node, app, ...stdArgs] = process.argv;
+const replPreload = new URL(`./repl.js`, import.meta.url).href;
 
 /**
  * Matches the files of a `watch:glob` report, and the folders its walk enters, as
@@ -57,11 +58,18 @@ class MainCommand extends Command {
       this.args.push(`--help`);
     }
     const register = import.meta.resolve("@oxc-node/core/register");
-    // With no args this is the REPL. oxnode exits from `runChild` the way the child did.
+    // With no args and a terminal Node.js starts its own REPL; preload `repl.js` so it removes
+    // types from each input. Without a terminal Node.js runs stdin as a script, as before.
+    const preload = this.args.length === 0 && process.stdin.isTTY ? [`--import`, replPreload] : [];
+    // oxnode exits from `runChild` the way the child did.
     return new Promise<never>(() => {
-      runChild(process.execPath, [`--enable-source-maps`, `--import`, register, ...this.args], {
-        nodeWatch: usesNodeWatch(this.args),
-      });
+      runChild(
+        process.execPath,
+        [`--enable-source-maps`, `--import`, register, ...preload, ...this.args],
+        {
+          nodeWatch: usesNodeWatch(this.args),
+        },
+      );
     });
   }
 }
